@@ -30,6 +30,8 @@ MOTOR_URL = os.environ.get("HARNESS_VIVO_EVAL_MOTOR", "http://127.0.0.1:8080").r
 OUT_ROOT = Path(os.environ.get("HARNESS_VIVO_EVAL_SALIDA") or Path.home() / ".cache/harness-vivo") / "ab_hpd7_vs_hpd8"
 E5_ONNX = os.environ.get("HARNESS_VIVO_MEMORIA_ONNX", str(Path.home() / ".cache/harness-vivo/e5-small-761b726"))
 CARGA_TIMEOUT_S = int(os.environ.get("HARNESS_VIVO_EVAL_CARGA_S", "240"))
+if not Path(E5_ONNX).is_dir():
+    print(f"aviso: sin memoria E5 ({E5_ONNX} no existe); el harness corre sin recuperación vectorial", file=sys.stderr)
 
 
 def health_motor() -> dict:
@@ -624,7 +626,7 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
         **os.environ,
         "HARNESS_VIVO_MOTOR_URL": f"{MOTOR_URL}/v1",
         "HARNESS_VIVO_MODELO": model_id,
-        "HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX,
+        **({"HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX} if Path(E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
         "HARNESS_VIVO_DESACTIVAR": "revision",
     }
