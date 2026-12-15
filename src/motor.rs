@@ -877,7 +877,7 @@ impl MotorIntegrado {
                     } else {
                         serde_json::from_slice(&leer_http_acotado(resp, MAX_RESPUESTA).await?)?
                     };
-                    normalizar_respuesta(&mut v, usar_nativas, &nativa.herramientas);
+                    normalizar_respuesta(&mut v, modelo, usar_nativas, &nativa.herramientas);
                     let extraida = extraer_respuesta_local(&v, usar_nativas, &nativa.herramientas)
                         .context("el motor local no devolvió contenido textual")?;
                     Ok(RespuestaAcotada {
@@ -1418,7 +1418,7 @@ fn herramientas_anthropic(lista: &[HerramientaNativa]) -> Vec<Value> {
         .collect()
 }
 
-fn normalizar_nombre_nativo(nombre: &str) -> String {
+pub(crate) fn normalizar_nombre_nativo(nombre: &str) -> String {
     if let Some(alias) = nombre.strip_prefix("comando__") {
         format!("comando.{alias}")
     } else {
@@ -1605,200 +1605,15 @@ pub(crate) fn texto_razonamiento(v: &Value) -> Option<String> {
     Some(t[..fin].to_owned())
 }
 
-/// Modelos sin analizador de razonamiento en el servidor (Qwen3 con plantilla que abre `<think>` en el prompt,
-/// DeepSeek-R1, QwQ) dejan el razonamiento dentro de `content`. Se pasa a `reasoning_content` para que no termine como
-/// respuesta de `finalizar` ni tape una llamada, y para que JEPA y las conductas lo vean igual que con Qwen4.
-pub(crate) fn normalizar_pensamiento(v: &mut Value) {
-    let cortada = v
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-        == Some("length");
-    let Some(m) = v.pointer_mut("/choices/0/message") else {
-        return;
-    };
-    let Some(contenido) = m.get("content").and_then(Value::as_str) else {
-        return;
-    };
-    let t = contenido.trim_start();
-    let (pensado, resto) = if let Some(sin) = t.strip_prefix("<think>") {
-        match sin.find("</think>") {
-            Some(i) => (&sin[..i], &sin[i + "</think>".len()..]),
-            // Sin cierre: solo si el tope de salida lo cortó; si no, se deja como vino.
-            None if cortada => (sin, ""),
-            None => return,
-        }
-    } else if let Some(i) = t.find("</think>")
-        && !t[..i].contains("<think>")
-    {
-        // La plantilla abrió `<think>` en el prompt: llega solo el cierre.
-        (&t[..i], &t[i + "</think>".len()..])
-    } else {
-        return;
-    };
-    let (pensado, resto) = (pensado.trim().to_owned(), resto.trim().to_owned());
-    let ya_hay = ["reasoning_content", "reasoning"]
-        .iter()
-        .any(|k| m[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
-    if !ya_hay && !pensado.is_empty() {
-        m["reasoning_content"] = Value::String(pensado);
-    }
-    m["content"] = Value::String(resto);
-}
-
-/// Marcas especiales con que otros modelos dejan sus llamadas en `content` cuando el servidor no las convierte en
-/// `tool_calls`: Mistral (`[TOOL_CALLS]`), Llama 3.x (`<|python_tag|>` y `<function=NOMBRE>{json}</function>`) y
-/// Granite (`<|tool_call|>`).
-const MARCAS_LLAMADA: &[&str] = &[
-    "[TOOL_CALLS]",
-    "<|python_tag|>",
-    "<|tool_call|>",
-    "<function=",
-];
-
-/// Fines de turno que algunos servidores dejan pegados al final de `content`.
-const FINES_DE_TURNO: &[&str] = &[
-    "<|eom_id|>",
-    "<|eot_id|>",
-    "<|end_of_text|>",
-    "<|im_end|>",
-    "</s>",
-];
-
-fn nombre_conocido(nombre: &str, herramientas: &[HerramientaNativa]) -> bool {
-    if matches!(nombre, "finalizar" | "continuar" | "esperar_hijo") || herramientas.is_empty() {
-        return !nombre.trim().is_empty();
-    }
-    let norm = normalizar_nombre_nativo(nombre);
-    herramientas.iter().any(|h| {
-        h.nombre == nombre
-            || nombre_herramienta_nativa(&h.nombre) == nombre
-            || normalizar_nombre_nativo(&h.nombre) == norm
-    })
-}
-
-/// `{"name", "arguments" | "parameters" | "args"}` (o envuelto en `{"function": {...}}`) a una llamada nativa.
-fn objeto_a_llamada(o: &Value, herramientas: &[HerramientaNativa]) -> Option<Value> {
-    let o = o.get("function").filter(|f| f.is_object()).unwrap_or(o);
-    let nombre = o.get("name").and_then(Value::as_str)?.trim();
-    if !nombre_conocido(nombre, herramientas) {
-        return None;
-    }
-    let args = ["arguments", "parameters", "args"]
-        .iter()
-        .find_map(|k| o.get(*k))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let args = match args {
-        Value::String(s) => s,
-        Value::Object(_) => args.to_string(),
-        Value::Null => "{}".into(),
-        _ => return None,
-    };
-    Some(json!({"type": "function", "function": {"name": nombre, "arguments": args}}))
-}
-
-/// Uno o varios JSON seguidos (separados por espacios, `,` o `;`) que ocupan todo el texto.
-fn jsons_seguidos(texto: &str) -> Option<Vec<Value>> {
-    let mut valores = Vec::new();
-    let mut resto = texto.trim();
-    while !resto.is_empty() {
-        let mut flujo = serde_json::Deserializer::from_str(resto).into_iter::<Value>();
-        let v = flujo.next()?.ok()?;
-        resto = resto[flujo.byte_offset()..]
-            .trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ';');
-        match v {
-            Value::Array(a) => valores.extend(a),
-            otro => valores.push(otro),
-        }
-    }
-    (!valores.is_empty()).then_some(valores)
-}
-
-/// Las llamadas que un modelo dejó en `content` con alguna de `MARCAS_LLAMADA`, y la prosa que las precede. Solo si la
-/// marca abre el resto del mensaje hasta el final y cada llamada es a una herramienta del catálogo: nunca secuestra
-/// prosa que solo menciona el formato.
-fn llamadas_en_texto(
-    contenido: &str,
-    herramientas: &[HerramientaNativa],
-) -> Option<(String, Vec<Value>)> {
-    let mut t = contenido.trim();
-    while let Some(sin) = FINES_DE_TURNO.iter().find_map(|f| t.strip_suffix(f)) {
-        t = sin.trim_end();
-    }
-    let (i, marca) = MARCAS_LLAMADA
-        .iter()
-        .filter_map(|m| t.find(m).map(|i| (i, *m)))
-        .min()?;
-    let prosa = t[..i].trim().to_owned();
-    let cuerpo = &t[i..];
-    let mut llamadas = Vec::new();
-    if marca == "<function=" {
-        // Llama 3.1: `<function=NOMBRE>{json}</function>`, una o varias seguidas.
-        let mut resto = cuerpo;
-        while !resto.is_empty() {
-            let r = resto.strip_prefix("<function=")?;
-            let (nombre, r) = r.split_once('>')?;
-            let (args, r) = r.split_once("</function>")?;
-            let args: Value = serde_json::from_str(args.trim())
-                .ok()
-                .filter(Value::is_object)?;
-            llamadas.push(objeto_a_llamada(
-                &json!({"name": nombre, "arguments": args}),
-                herramientas,
-            )?);
-            resto = r.trim_start();
-        }
-    } else {
-        for parte in cuerpo.split(marca).map(str::trim).filter(|p| !p.is_empty()) {
-            if parte.starts_with('{') || parte.starts_with('[') {
-                for o in jsons_seguidos(parte)? {
-                    llamadas.push(objeto_a_llamada(&o, herramientas)?);
-                }
-            } else if marca == "[TOOL_CALLS]" {
-                // Mistral reciente: `[TOOL_CALLS]nombre[ARGS]{json}`.
-                let (nombre, args) = parte.split_once("[ARGS]")?;
-                let args: Value = serde_json::from_str(args.trim())
-                    .ok()
-                    .filter(Value::is_object)?;
-                llamadas.push(objeto_a_llamada(
-                    &json!({"name": nombre, "arguments": args}),
-                    herramientas,
-                )?);
-            } else {
-                return None;
-            }
-        }
-    }
-    (!llamadas.is_empty()).then_some((prosa, llamadas))
-}
-
-/// Adapta la respuesta de cualquier modelo a la forma que el resto del harness espera (razonamiento aparte,
-/// llamadas en `tool_calls`), antes de extraer la decisión.
+/// Adapta la respuesta del modelo a la forma que espera el resto del harness, según el dialecto de su familia
+/// (`oop::dialecto`).
 pub(crate) fn normalizar_respuesta(
     v: &mut Value,
+    modelo: &str,
     nativas_activas: bool,
     herramientas: &[HerramientaNativa],
 ) {
-    normalizar_pensamiento(v);
-    if !nativas_activas {
-        return;
-    }
-    let Some(m) = v.pointer_mut("/choices/0/message") else {
-        return;
-    };
-    if m["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
-        return;
-    }
-    if let Some(contenido) = m["content"].as_str()
-        && let Some((prosa, llamadas)) = llamadas_en_texto(contenido, herramientas)
-    {
-        m["content"] = if prosa.is_empty() {
-            Value::Null
-        } else {
-            Value::String(prosa)
-        };
-        m["tool_calls"] = Value::Array(llamadas);
-    }
+    crate::oop::dialecto::dialecto_para(modelo).normalizar(v, nativas_activas, herramientas);
 }
 
 fn extraer_respuesta_local(
@@ -3383,7 +3198,7 @@ mod pruebas_ergonomia_modelos {
         let cat = catalogo_ergonomia();
         // DeepSeek-R1 y QwQ: `<think>…</think>` completo al principio.
         let mut v = respuesta_con("<think>\nreviso el archivo\n</think>\n\nListo: 42.", "stop");
-        normalizar_respuesta(&mut v, true, &cat);
+        normalizar_respuesta(&mut v, "", true, &cat);
         assert_eq!(texto_razonamiento(&v).as_deref(), Some("reviso el archivo"));
         match parsear(&extraer_respuesta_local(&v, true, &cat).unwrap().texto).unwrap() {
             Decision::Finalizar { respuesta } => assert_eq!(respuesta, "Listo: 42."),
@@ -3391,7 +3206,7 @@ mod pruebas_ergonomia_modelos {
         }
         // Qwen3 con la plantilla que abre `<think>` en el prompt: solo llega el cierre.
         let mut v = respuesta_con("pienso un poco</think>Hecho.", "stop");
-        normalizar_pensamiento(&mut v);
+        crate::oop::dialecto::normalizar_pensamiento(&mut v);
         assert_eq!(
             v["choices"][0]["message"]["reasoning_content"],
             "pienso un poco"
@@ -3400,24 +3215,24 @@ mod pruebas_ergonomia_modelos {
         // Si el servidor ya separó el razonamiento, se conserva y solo se limpia `content`.
         let mut v = respuesta_con("<think>copia</think>Hecho.", "stop");
         v["choices"][0]["message"]["reasoning_content"] = json!("original");
-        normalizar_pensamiento(&mut v);
+        crate::oop::dialecto::normalizar_pensamiento(&mut v);
         assert_eq!(v["choices"][0]["message"]["reasoning_content"], "original");
         assert_eq!(v["choices"][0]["message"]["content"], "Hecho.");
         // Sin cierre: cortado por el tope, todo era razonamiento; terminado normal, se deja como vino.
         let mut v = respuesta_con("<think>todavía pensando", "length");
-        normalizar_pensamiento(&mut v);
+        crate::oop::dialecto::normalizar_pensamiento(&mut v);
         assert_eq!(v["choices"][0]["message"]["content"], "");
         assert_eq!(
             v["choices"][0]["message"]["reasoning_content"],
             "todavía pensando"
         );
         let mut v = respuesta_con("<think>raro", "stop");
-        normalizar_pensamiento(&mut v);
+        crate::oop::dialecto::normalizar_pensamiento(&mut v);
         assert_eq!(v["choices"][0]["message"]["content"], "<think>raro");
         // Prosa normal, sin marcas: intacta.
         let mut v = respuesta_con("La etiqueta <think> abre el razonamiento.", "stop");
         let antes = v.clone();
-        normalizar_pensamiento(&mut v);
+        crate::oop::dialecto::normalizar_pensamiento(&mut v);
         assert_eq!(v, antes);
     }
 
@@ -3436,7 +3251,7 @@ mod pruebas_ergonomia_modelos {
         ];
         for c in casos {
             let mut v = respuesta_con(c, "stop");
-            normalizar_respuesta(&mut v, true, &cat);
+            normalizar_respuesta(&mut v, "", true, &cat);
             match parsear(&extraer_respuesta_local(&v, true, &cat).unwrap().texto).unwrap() {
                 Decision::Herramienta { nombre, argumentos } => {
                     assert_eq!(nombre, "leer_archivo", "{c}");
@@ -3450,7 +3265,7 @@ mod pruebas_ergonomia_modelos {
             r#"Primero miro los dos. [TOOL_CALLS][{"name":"leer_archivo","arguments":{"ruta":"a.rs"}},{"name":"leer_archivo","arguments":{"ruta":"b.rs"}}]"#,
             "stop",
         );
-        normalizar_respuesta(&mut v, true, &cat);
+        normalizar_respuesta(&mut v, "", true, &cat);
         let e = extraer_respuesta_local(&v, true, &cat).unwrap();
         assert_eq!(e.en_cola.len(), 1);
         assert_eq!(e.texto_asistente.as_deref(), Some("Primero miro los dos."));
@@ -3470,7 +3285,7 @@ mod pruebas_ergonomia_modelos {
             "<|python_tag|>print('hola')",
         ] {
             let mut v = respuesta_con(c, "stop");
-            normalizar_respuesta(&mut v, true, &cat);
+            normalizar_respuesta(&mut v, "", true, &cat);
             assert!(v["choices"][0]["message"]["tool_calls"].is_null(), "{c}");
             assert!(
                 matches!(

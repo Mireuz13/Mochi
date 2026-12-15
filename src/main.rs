@@ -838,6 +838,7 @@ async fn main() -> Result<()> {
             }
             None => Arc::new(harness_vivo::mcp::RegistroMcp::vacio()),
         };
+        harness_vivo::servidor::detectar_modelo_de_arranque().await;
         let estado = harness_vivo::servidor::EstadoServidor::nuevo(ruta, proyecto.clone(), mcp)
             .con_laya(selector.laya_onnx.clone(), selector.laya_plazo_ms)
             .con_memoria(
