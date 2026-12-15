@@ -24,9 +24,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-BIN_HV = Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo"
-MOTOR_URL = "http://127.0.0.1:8080"
-OUT_ROOT = Path.home() / ".cache/harness-vivo/ab_hpd7_vs_hpd8"
+# Rutas por defecto = el equipo de Eduardo; en otra máquina (Colab) se cambian por entorno.
+BIN_HV = Path(os.environ.get("HARNESS_VIVO_BIN") or Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo")
+MOTOR_URL = os.environ.get("HARNESS_VIVO_EVAL_MOTOR", "http://127.0.0.1:8080").rstrip("/")
+OUT_ROOT = Path(os.environ.get("HARNESS_VIVO_EVAL_SALIDA") or Path.home() / ".cache/harness-vivo") / "ab_hpd7_vs_hpd8"
+E5_ONNX = os.environ.get("HARNESS_VIVO_MEMORIA_ONNX", str(Path.home() / ".cache/harness-vivo/e5-small-761b726"))
+CARGA_TIMEOUT_S = int(os.environ.get("HARNESS_VIVO_EVAL_CARGA_S", "240"))
 
 
 def health_motor() -> dict:
@@ -34,7 +37,7 @@ def health_motor() -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def cargar_modelo(model_id: str, timeout_s: int = 240) -> dict:
+def cargar_modelo(model_id: str, timeout_s: int = CARGA_TIMEOUT_S) -> dict:
     cur = health_motor()
     if cur.get("loaded") and cur.get("model") == model_id:
         return cur
@@ -621,7 +624,7 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
         **os.environ,
         "HARNESS_VIVO_MOTOR_URL": f"{MOTOR_URL}/v1",
         "HARNESS_VIVO_MODELO": model_id,
-        "HARNESS_VIVO_MEMORIA_ONNX": str(Path.home() / ".cache/harness-vivo/e5-small-761b726"),
+        "HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX,
         "HARNESS_VIVO_REVISION": "/dev/null",
         "HARNESS_VIVO_DESACTIVAR": "revision",
     }
