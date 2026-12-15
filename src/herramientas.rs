@@ -1194,6 +1194,13 @@ pub fn editar_archivo(args: &Value, cwd: &str) -> R<String> {
     let de_windows =
         crudo.contains("\r\n") && crudo.matches('\n').count() == crudo.matches("\r\n").count();
     let texto = saltos_universales(&crudo);
+    // Un `texto_viejo` vacío "aparece" entre cada par de caracteres: con todas=true metía `texto_nuevo`
+    // entre todas las letras del archivo (2026-12-15). Solo tiene sentido en un archivo vacío.
+    if viejo.is_empty() && !texto.is_empty() {
+        return err(
+            "texto_viejo está vacío: indica el texto exacto a reemplazar, o usa escribir_archivo para reescribir el archivo entero",
+        );
+    }
     let n = texto.matches(viejo.as_str()).count();
     let Value::String(nuevo) = vn else {
         if n == 0 {
@@ -1820,6 +1827,24 @@ mod pruebas {
             leer_archivo(&serde_json::json!({"ruta": "/x/.ssh/id"}), &cwd),
             Err(Fallo::Herramienta(_))
         ));
+    }
+
+    #[test]
+    fn texto_viejo_vacio_no_toca_un_archivo_con_contenido() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().to_string_lossy().into_owned();
+        let ruta = d.path().join("v.txt");
+        for todas in [false, true] {
+            std::fs::write(&ruta, "abc\n").unwrap();
+            let e = serde_json::json!({"ruta": "v.txt", "texto_viejo": "", "texto_nuevo": "X", "todas": todas});
+            assert!(editar_archivo(&e, &cwd).is_err());
+            assert_eq!(std::fs::read_to_string(&ruta).unwrap(), "abc\n");
+        }
+        // En un archivo vacío sí se puede: deja el texto nuevo.
+        std::fs::write(&ruta, "").unwrap();
+        let e = serde_json::json!({"ruta": "v.txt", "texto_viejo": "", "texto_nuevo": "X"});
+        assert!(editar_archivo(&e, &cwd).is_ok());
+        assert_eq!(std::fs::read_to_string(&ruta).unwrap(), "X");
     }
 
     #[test]
