@@ -15,7 +15,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +22,8 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+import eval_reanudar as R
 
 # Rutas por defecto = el equipo de Eduardo; en otra máquina (Colab) se cambian por entorno.
 BIN_HV = Path(os.environ.get("HARNESS_VIVO_BIN") or Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo")
@@ -614,16 +615,22 @@ def interruptores(activar: str = "", desactivar: str = "") -> dict:
 
 
 def correr_brazo(
-    model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int = 8798, activar: str = "", desactivar: str = ""
+    model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int = 8798, activar: str = "", desactivar: str = "",
+    reanudar: bool = False,
 ) -> dict:
+    arm_dir = OUT_ROOT / etiqueta
+    config = {"modelo": model_id, "etiqueta": etiqueta, "activar": activar, "desactivar": desactivar}
+    if reanudar and (hecho := R.brazo_terminado(arm_dir, config)):
+        print(f"\n=== {etiqueta}: ya estaba terminado, se reanuda con su resumen ===", flush=True)
+        return hecho
     print(f"\n=== Cargando modelo {model_id} ({etiqueta}) ===", flush=True)
     h = cargar_modelo(model_id)
     print(f"Motor listo: {h}", flush=True)
 
-    arm_dir = OUT_ROOT / etiqueta
-    if arm_dir.exists():
-        shutil.rmtree(arm_dir)
-    arm_dir.mkdir(parents=True, exist_ok=True)
+    hechas = R.preparar_brazo(arm_dir, config, reanudar)
+    sufijo = R.sufijo_sesion(hechas)
+    if hechas:
+        print(f"  se reanuda: {len(hechas)}/16 tareas ya estaban hechas", flush=True)
     db_path = arm_dir / "estado.sqlite"
     tok_path = arm_dir / "servidor.token"
     srv_log = arm_dir / "servidor.log"
@@ -670,13 +677,16 @@ def correr_brazo(
         stdout=srv_log.open("a", encoding="utf-8"),
         stderr=subprocess.STDOUT,
     )
-    resultados = []
+    resultados = list(hechas)
+    ya = {r["id"] for r in hechas}
     try:
         tok = _esperar_hv(base_url, tok_path)
         for idx, t in enumerate(tareas, 1):
+            if t["id"] in ya:
+                continue
             t0 = time.monotonic()
             resp = _http_hv(
-                f"{base_url}/api/sesiones/ab-{etiqueta}-{t['id']}/mensajes",
+                f"{base_url}/api/sesiones/ab-{etiqueta}-{t['id']}{sufijo}/mensajes",
                 tok,
                 "POST",
                 {
@@ -709,6 +719,8 @@ def correr_brazo(
                 f"pipe={met.get('pipe_total',0)} dur={dur:5.1f}s | {orac.get('detalle','')[:60]}",
                 flush=True,
             )
+            R.anotar(arm_dir, config, resultados)
+            R.tras_tarea(arm_dir)
     finally:
         srv.terminate()
         try:
@@ -763,6 +775,7 @@ def correr_brazo(
         "resultados": resultados,
     }
     (arm_dir / "resumen.json").write_text(json.dumps(resumen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    R.tras_tarea(arm_dir)
     return resumen
 
 
@@ -785,12 +798,14 @@ def main() -> None:
     ap.add_argument("--solo-b", action="store_true")
     ap.add_argument("--brazos", help="lista JSON de brazos con sus interruptores; reemplaza a --modelo-a/--modelo-b")
     ap.add_argument("--salida", default="comparacion.json", help="nombre del resumen comparado dentro de la carpeta de salida")
+    ap.add_argument("--reanudar", action="store_true", help="sigue brazos y tareas ya hechos en vez de empezar de cero")
     args = ap.parse_args()
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     if args.brazos:
         comp = {
-            b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], activar=b.get("activar", ""), desactivar=b.get("desactivar", ""))
+            b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], activar=b.get("activar", ""), desactivar=b.get("desactivar", ""),
+                                        reanudar=args.reanudar)
             for b in leer_brazos(args.brazos)
         }
         (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -800,9 +815,9 @@ def main() -> None:
         return
     comp = {}
     if not args.solo_b:
-        comp["hpd7"] = correr_brazo(args.modelo_a, "hpd7")
+        comp["hpd7"] = correr_brazo(args.modelo_a, "hpd7", reanudar=args.reanudar)
     if not args.solo_a:
-        comp["hpd8_auto"] = correr_brazo(args.modelo_b, "hpd8_auto")
+        comp["hpd8_auto"] = correr_brazo(args.modelo_b, "hpd8_auto", reanudar=args.reanudar)
 
     if "hpd7" in comp and "hpd8_auto" in comp:
         (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
