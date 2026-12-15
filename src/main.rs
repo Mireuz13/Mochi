@@ -1277,9 +1277,9 @@ async fn main() -> Result<()> {
                 ensure!(
                     matches!(
                         argumentos.first().map(String::as_str),
-                        Some("entrenar" | "ciclo" | "preparar-inkling")
+                        Some("entrenar" | "ciclo")
                     ),
-                    "--perfil exporta ejemplos para entrenar, preparar Inkling o ejecutar un ciclo"
+                    "--perfil exporta ejemplos para entrenar o ejecutar un ciclo"
                 );
                 ensure!(
                     !argumentos
@@ -1309,10 +1309,8 @@ async fn main() -> Result<()> {
                         selector.politica()?,
                         incluir_directos,
                     )?;
-                } else if argumentos.first().is_some_and(|a| a == "preparar-inkling")
-                    || argumentos.iter().any(|a| a == "--evaluar-reserva")
-                {
-                    aprendizaje::exportar_inkling(&db, &perfil, &datos)?;
+                } else if argumentos.iter().any(|a| a == "--evaluar-reserva") {
+                    aprendizaje::exportar_sin_contextuales(&db, &perfil, &datos)?;
                 } else {
                     aprendizaje::exportar(&db, &perfil, &datos)?;
                 }

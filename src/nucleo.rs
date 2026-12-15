@@ -1803,7 +1803,8 @@ mod pruebas {
             "herramienta",
             &json!({"nombre":"leer_archivo","argumentos":{"ruta":"SPEC.md","desde":1},"salida":"spec"}).to_string(),
         )?;
-        let (filas, regs) = filas_retirar_de_tarea(&db, &tarea, "inkling", None, Some(&proyecto))?;
+        let (filas, regs) =
+            filas_retirar_de_tarea(&db, &tarea, "modelo-local", None, Some(&proyecto))?;
         assert_eq!(regs.len(), 1);
         assert_eq!(filas.len(), 2);
         assert_eq!(filas[0].id, "leer:SPEC.md");
@@ -1876,7 +1877,7 @@ mod pruebas {
             &proyecto,
             MotorConfig::Polystrata {
                 url: "http://127.0.0.1:28081".into(),
-                modelo: "inkling-v5_2".into(),
+                modelo: "modelo-local-v5_2".into(),
             },
             24_000,
             true,
@@ -2026,32 +2027,32 @@ mod pruebas {
         // Separación de alcances: acciones.* bajo `modelos/<modelo>/nucleo`, memoria/contexto bajo `usuario/nucleo`.
         assert!(
             almacen
-                .ruta_datos(Cabeza::AccionesTope, "inkling-v5_2")
+                .ruta_datos(Cabeza::AccionesTope, "modelo-local-v5_2")
                 .is_file()
         );
         assert!(
             almacen
-                .ruta_datos(Cabeza::AccionesEstrategia, "inkling-v5_2")
+                .ruta_datos(Cabeza::AccionesEstrategia, "modelo-local-v5_2")
                 .is_file()
         );
         assert!(
             almacen
-                .ruta_datos(Cabeza::MemoriaEscribir, "inkling-v5_2")
+                .ruta_datos(Cabeza::MemoriaEscribir, "modelo-local-v5_2")
                 .is_file()
         );
         assert!(
             almacen
-                .ruta_datos(Cabeza::MemoriaRecuperar, "inkling-v5_2")
+                .ruta_datos(Cabeza::MemoriaRecuperar, "modelo-local-v5_2")
                 .is_file()
         );
         assert!(
             almacen
-                .ruta_datos(Cabeza::ContextoRetirar, "inkling-v5_2")
+                .ruta_datos(Cabeza::ContextoRetirar, "modelo-local-v5_2")
                 .is_file()
         );
         assert!(
             almacen
-                .ruta_datos(Cabeza::ContextoComponer, "inkling-v5_2")
+                .ruta_datos(Cabeza::ContextoComponer, "modelo-local-v5_2")
                 .is_file()
         );
         Ok(())
@@ -2069,7 +2070,7 @@ mod pruebas {
             &proyecto,
             MotorConfig::Polystrata {
                 url: "http://127.0.0.1:28081".into(),
-                modelo: "inkling-v5_2".into(),
+                modelo: "modelo-local-v5_2".into(),
             },
             24_000,
             true,

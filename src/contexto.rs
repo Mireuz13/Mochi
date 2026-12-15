@@ -6110,7 +6110,7 @@ mod pruebas_e5_y_fijar_spec {
         let db = Almacen::abrir(&dir.path().join("estado.sqlite")).unwrap();
         let motor = MotorConfig::Polystrata {
             url: "http://127.0.0.1:8080/v1".into(),
-            modelo: "inkling-test".into(),
+            modelo: "modelo-local-test".into(),
         };
         let perfil = db
             .crear_raiz("demo", &proyecto, motor, 24_000, true, false)
@@ -6213,7 +6213,7 @@ mod pruebas_e5_y_fijar_spec {
         let db = Almacen::abrir(&dir.path().join("estado.sqlite")).unwrap();
         let motor = MotorConfig::Polystrata {
             url: "http://127.0.0.1:8080/v1".into(),
-            modelo: "inkling-test".into(),
+            modelo: "modelo-local-test".into(),
         };
         let perfil = db
             .crear_raiz("demo", &proyecto, motor, 24_000, true, false)

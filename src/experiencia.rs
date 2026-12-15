@@ -2106,9 +2106,9 @@ mod pruebas {
                 "Una tarea parecida se completó en 30 pasos con este orden: x.".into(),
             ),
         );
-        x.guardar("t1", "inkling", &d)?;
+        x.guardar("t1", "modelo-local", &d)?;
         x.guardar_habilidad(
-            "inkling",
+            "modelo-local",
             "rust",
             "t1",
             "1. Lee la SPEC entera antes de escribir código.",
@@ -2127,7 +2127,7 @@ mod pruebas {
             [],
             |r| r.get(0),
         )?;
-        assert_eq!(de.as_deref(), Some("inkling"));
+        assert_eq!(de.as_deref(), Some("modelo-local"));
         assert_eq!(x.heredar("qwen")?, 0, "solo la primera vez");
         let dueno: String = x.db.query_row(
             "SELECT modelo FROM experiencias WHERE clave='contrato:servidor_bind'",

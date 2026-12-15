@@ -2489,7 +2489,7 @@ mod pruebas {
             let inf = almacen
                 .cerrar_tarea(&CierreTareaNucleo {
                     tarea: format!("t{t}"),
-                    modelo: "inkling-v5".into(),
+                    modelo: "modelo-local-v5".into(),
                     fallos: 1,
                     discretas,
                     ..Default::default()
