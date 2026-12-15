@@ -697,7 +697,7 @@ pub(crate) fn preparar_con_progreso(
     let mut pasos_retirados = Vec::new();
     let mut ventana_inicio = 0;
     let mut fijados_retiro: Vec<i64> = Vec::new();
-    let mut atencion_jepa: Option<&'static str> = None;
+    let mut atencion_jepa: Option<(&'static str, &'static str)> = None;
     if modo_nativo {
         // Los pasos del tramo salen del contexto por bloques y no de a uno: así el prefijo de la
         // conversación cambia una vez cada `PASOS_NATIVOS_BLOQUE` pasos y la caché KV sirve en los demás.
@@ -822,7 +822,9 @@ pub(crate) fn preparar_con_progreso(
         if crate::mejoras::activa("razonamiento_cortado_fuera") {
             use crate::oop::razonamiento_historial as historial;
             let senal = crate::oop::jepa::evaluar_atencion(db, tarea)?;
-            atencion_jepa = senal.directiva;
+            if crate::mejoras::activa("atencion_jepa") {
+                atencion_jepa = senal.etiqueta.zip(senal.directiva);
+            }
             historial::filtrar(&mut pasos_nativos, &historial::cadena(), senal.frena_bucle);
         }
     }
@@ -1622,9 +1624,10 @@ pub(crate) fn preparar_con_progreso(
             // Los demás avisos piden seguir trabajando, y en este turno ya no se puede.
             avisos_nativos.retain(|a| a.starts_with(CIERRE_RECHAZADO));
             avisos_nativos.push(AVISO_DE_CIERRE.into());
-        } else if let Some(dir) = atencion_jepa
+        } else if let Some((etiqueta, dir)) = atencion_jepa
             && avisos_nativos.is_empty()
         {
+            crate::oop::jepa::registrar_atencion_entregada(db, tarea, etiqueta)?;
             avisos_nativos.push(dir.to_owned());
         } else if avisos_nativos.is_empty()
             && let Some((aviso_conducta, lat_conducta)) =

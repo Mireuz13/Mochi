@@ -9,9 +9,12 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - Fuera también `hpd_lora.py exportar-gguf` (adaptador `inkling2_loop`) y la base Inkling por defecto de `colab_entrenar.py`: `--modelo-base` ahora es obligatorio y `descargar` ya no exporta ni fusiona GGUF. `fusionar-gguf` sigue, para un adaptador GGUF de la misma arquitectura que la base.
 - `editar_archivo` con `texto_viejo` vacío y `todas=true` metía `texto_nuevo` entre cada letra del archivo; ahora se rechaza salvo en un archivo vacío.
 - `conductas --contrastar-modelos` atribuye cada tarea al modelo con que corrió (columna nueva `tareas.modelo`, que el worker llena en el primer paso). Antes usaba el modelo actual del perfil y, si la consola cambiaba de modelo, las tareas anteriores pasaban al nuevo. Las tareas anteriores a la columna siguen usando el perfil. La base no cambia de versión: un binario anterior la sigue abriendo.
+- JEPA: la directiva de atención se anotaba como dada aunque otro aviso del turno la dejara fuera, y eso la silenciaba 6 pasos sin que el modelo la viera. Ahora la señal guarda solo la `propuesta` y la entrega queda en un `aviso_jepa`, que es lo que cuenta para el enfriamiento y el diagnóstico.
+- JEPA: el entrenamiento dejaba fuera las ventanas cambiadas por un freno pero no las cambiadas por una directiva de atención, y el adaptador FiLM aprendía de todas. Ahora los dos excluyen las mismas ventanas que `jepa_nucleo_entrenar.py`.
+- Interruptor nuevo `atencion_jepa` (encendido): apaga solo la directiva de atención, para medirla en una A/B sin tocar el resto de JEPA.
 - Suites A/B configurables por entorno y `--modelo-a/--modelo-b` en la de estrés; cuaderno de Colab L4 en `notebooks/`.
 - README de 394 a 82 líneas; el detalle pasó a `docs/detalle.md`.
-- En una VM Ubuntu sin GPU, con `--no-default-features`: 502 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
+- En una VM Ubuntu sin GPU, con `--no-default-features`: 504 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
 
 ## N38 — Conductas a erradicar y contraste entre LoRAs
 - `PolaridadConducta::{Construir, Erradicar}` y 4 anti-conductas (`erradicar_sobrediagnostico_auditoria`, `erradicar_pipe_enmascarador`, `erradicar_edicion_ciega`, `erradicar_paralisis_relectura`).

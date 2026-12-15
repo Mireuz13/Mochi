@@ -205,6 +205,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "al cerrar cada tarea nucleo_jepa aprende en qué se equivocó con el modelo en uso (un sesgo por régimen, mezclado según cuánto acierte)",
     ),
     (
+        "atencion_jepa",
+        "cuando nucleo_jepa ve parálisis de lectura o un atasco de compilación (p ≥ 0,65), una línea al final del turno le dice al modelo qué hacer; como mucho una cada 6 pasos. Apagarla deja todo lo demás de JEPA igual, para medirla sola",
+    ),
+    (
         "razonamiento_cortado_fuera",
         "no devolver al modelo un razonamiento que el motor cortó sin que escribiera nada, ni uno copiado de un paso anterior",
     ),

@@ -469,6 +469,12 @@ fn recopilar_jepa(db: &Almacen) -> Result<ResumenJepaVivo> {
             por_regimen.insert(clase, n);
         }
     }
+    // Desde N39 la señal guarda solo la `propuesta`; la directiva que llegó al modelo queda en `aviso_jepa`.
+    intervenciones_atencion += db.db.query_row(
+        "SELECT COUNT(*) FROM eventos WHERE tipo='aviso_jepa' AND json_extract(contenido,'$.atencion') IS NOT NULL",
+        [],
+        |r| r.get::<_, i64>(0),
+    )?;
     let mut vistos = BTreeMap::<String, ResumenAdaptadorJepa>::new();
     {
         let mut q = db.db.prepare(
