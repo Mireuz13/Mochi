@@ -1173,6 +1173,86 @@ def lanzar(ajustes_ruta) -> int:
     return 0
 
 
+def brazos_de(e, nombre) -> tuple[str, int, list[str]] | None:
+    """Carpeta, tareas por brazo y brazos de una suite según los ajustes; None si no va a correr."""
+    aj, est = e["ajustes"], e["pasos"][nombre].get("estado")
+    if est == "saltado":
+        return None
+    modelos = e.get("modelos")   # None hasta copiar los modelos: se cuenta como si estuvieran
+    raiz = {"estres": ("ab_estres_duro", 8), "pareado": ("ab_hpd7_vs_hpd8", 16)}
+    if nombre in ("ab_pareado", "estres_duro"):
+        if not aj["correr_ab_pareado" if nombre == "ab_pareado" else "correr_estres_duro"]:
+            return None
+        if aj["modelo_a"] == aj["modelo_b"] or (modelos is not None and not {aj["modelo_a"], aj["modelo_b"]} <= set(modelos)):
+            return None
+        sub, n = raiz["pareado" if nombre == "ab_pareado" else "estres"]
+        return sub, n, ["hpd7", "hpd8_auto"]
+    quien, suite = nombre.split("_", 1)
+    sub, n = raiz[suite]
+    if quien == "jepa":
+        if not aj["correr_ab_jepa"] or suite not in aj["suites_jepa"]:
+            return None
+        return sub, n, list(aj["brazos_jepa"])
+    if not aj["comparar_con_main"] or suite not in aj["suites_main"]:
+        return None
+    if e["pasos"]["compilar_main"].get("estado") in ("falló", "saltado"):
+        return None
+    return sub, n, [quien]
+
+
+def progreso(e) -> dict:
+    """Tareas hechas de las previstas, a partir de progreso.json de cada brazo (lo que escriben las suites)."""
+    hechas = total = 0
+    duraciones: list[float] = []
+    actual = None
+    for nombre in SUITES:
+        plan = brazos_de(e, nombre)
+        if not plan:
+            continue
+        sub, n, brazos = plan
+        est = e["pasos"][nombre].get("estado")
+        h_paso = 0
+        for b in brazos:
+            prog = leer_json(os.path.join(BASE_EVAL, sub, b, "progreso.json"), {}) or {}
+            lista = prog.get("hechas") or []
+            h_paso += min(len(lista), n)
+            duraciones += [r["duracion_s"] for r in lista if isinstance(r.get("duracion_s"), (int, float))]
+            if est == "corriendo" and actual is None and len(lista) < n:
+                actual = {"paso": NOMBRES[nombre], "brazo": b, "tarea": len(lista) + 1, "de": n}
+        hechas += h_paso
+        total += h_paso if est == "falló" else n * len(brazos)
+    media = sum(duraciones) / len(duraciones) if duraciones else None
+    falta = total - hechas
+    return {"hechas": hechas, "total": total, "pct": round(100 * hechas / total, 1) if total else 0.0,
+            "media_s": round(media, 1) if media else None, "falta_s": round(falta * media) if media else None,
+            "actual": actual}
+
+
+def estado_vivo() -> str:
+    """Lo que muestra la celda de estado en vivo: cabecera, avance, paso actual, últimas líneas del log y Drive."""
+    e = leer_json(ESTADO)
+    texto = resumen()
+    if not e:
+        return json.dumps({"hay": False, "activa": False, "texto": texto})
+    activa = corrida_activa()
+    t = ahora()
+    corriendo = [n for n in e["orden"] if e["pasos"][n].get("estado") == "corriendo"]
+    paso = corriendo[0] if corriendo and activa else None
+    n_pasos = sum(1 for n in e["orden"] if e["pasos"][n].get("estado") != "saltado")
+    hechos = sum(1 for n in e["orden"] if e["pasos"][n].get("estado") in ("hecho", "falló"))
+    lp = e["pasos"][paso].get("log") if paso else None
+    lineas = texto.splitlines()
+    return json.dumps({
+        "hay": True, "activa": activa, "cab": lineas[0], "texto": texto,
+        "transcurrido": duracion(t - e["inicio"]) if activa else None,
+        "paso": NOMBRES[paso] if paso else None,
+        "paso_dur": duracion(t - e["pasos"][paso]["inicio"]) if paso and e["pasos"][paso].get("inicio") else None,
+        "pasos_hechos": hechos, "pasos_total": n_pasos,
+        "progreso": progreso(e), "cola": cola(lp, 3, 160) if lp else [],
+        "drive": next((l for l in lineas if l.startswith("Drive:")), ""),
+    }, ensure_ascii=False)
+
+
 def resumen(como_json=False):
     e = leer_json(ESTADO)
     activa = corrida_activa()
@@ -1328,6 +1408,7 @@ def main() -> int:
             s.add_argument("--candado-fd", type=int)
     s = sub.add_parser("estado")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--vivo", action="store_true")
     s = sub.add_parser("sincronizar")
     s.add_argument("--motivo", default="tarea")
     s.add_argument("carpeta", nargs="?")   # la carpeta del brazo que pasa la suite; no hace falta
@@ -1339,7 +1420,7 @@ def main() -> int:
     if a.cmd == "correr":
         return correr(a.ajustes, a.candado_fd)
     if a.cmd == "estado":
-        print(resumen(a.json))
+        print(estado_vivo() if a.vivo else resumen(a.json))
         return 0
     if a.cmd == "sincronizar":
         r = sincronizar(a.motivo)
