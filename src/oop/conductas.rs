@@ -1831,7 +1831,7 @@ fn extraer_evidencias_por_modelo(
 
         let mut eventos: Vec<(String, i64, String)> = Vec::new();
         {
-            let mut q = db.db.prepare(
+            let mut q = db.db.prepare_cached(
                 "SELECT tipo, fecha, contenido FROM eventos WHERE tarea=?1 ORDER BY id ASC",
             )?;
             let rows = q.query_map([tid.as_str()], |r| {
@@ -2168,6 +2168,8 @@ pub enum EstadoErradicacion {
     EnDescenso,
     Persistente,
     Empeoro,
+    /// Ni la base ni el candidato la muestran: no hay nada que erradicar (antes salía como `Erradicada`).
+    Ausente,
     SinDatos,
 }
 
@@ -2279,6 +2281,8 @@ fn construir_informe_contraste(
         let delta = mc.tasa_incidencia - mb.tasa_incidencia;
         let estado = if mb.tareas_totales == 0 || mc.tareas_totales == 0 {
             EstadoErradicacion::SinDatos
+        } else if mc.tareas_afectadas == 0 && mb.tareas_afectadas == 0 {
+            EstadoErradicacion::Ausente
         } else if mc.tareas_afectadas == 0 {
             EstadoErradicacion::Erradicada
         } else if delta <= -0.05 {
@@ -2342,14 +2346,20 @@ pub fn contrastar_modelos_en_almacen(db: &Almacen, ventana: usize) -> Result<Inf
             orden_reciente.push(modelo.clone());
         }
     }
-    let cand = orden_reciente
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "sin_modelo".into());
-    let base = orden_reciente
-        .get(1)
-        .cloned()
-        .unwrap_or_else(|| cand.clone());
+    // Con un solo modelo en la ventana el "contraste" comparaba ese modelo consigo mismo y daba todo
+    // PERSISTENTE con delta 0, como si el candidato no hubiera cambiado nada.
+    let (Some(cand), Some(base)) = (
+        orden_reciente.first().cloned(),
+        orden_reciente.get(1).cloned(),
+    ) else {
+        anyhow::bail!(
+            "la ventana de {} tareas tiene {} modelo(s) ({}); hacen falta dos para contrastar \
+             (amplía --ultimas o usa --contrastar <DB_CANDIDATO>)",
+            tareas.len(),
+            orden_reciente.len(),
+            orden_reciente.join(", ")
+        );
+    };
     let ids_b = por_modelo.get(&base).cloned().unwrap_or_default();
     let ids_c = por_modelo.get(&cand).cloned().unwrap_or_default();
     construir_informe_contraste(base, &ids_b, &evs, cand, &ids_c, &evs)
@@ -2368,6 +2378,7 @@ pub fn formatear_contraste_texto(inf: &InformeContrasteLoRA) -> String {
             EstadoErradicacion::EnDescenso => "EN DESCENSO",
             EstadoErradicacion::Persistente => "PERSISTENTE",
             EstadoErradicacion::Empeoro => "EMPEORÓ",
+            EstadoErradicacion::Ausente => "AUSENTE",
             EstadoErradicacion::SinDatos => "sin datos",
         };
         s.push_str(&format!(
@@ -3016,5 +3027,16 @@ mod pruebas {
         assert_eq!(sobre.base.tareas_afectadas, 2);
         assert_eq!(sobre.candidato.tareas_afectadas, 0);
         assert_eq!(sobre.estado, EstadoErradicacion::Erradicada);
+        // Lo que ninguno de los dos hizo no cuenta como erradicado.
+        let ciega = contr
+            .filas
+            .iter()
+            .find(|f| f.conducta_id == "erradicar_edicion_ciega")
+            .unwrap();
+        assert_eq!(ciega.base.tareas_afectadas, 0);
+        assert_eq!(ciega.estado, EstadoErradicacion::Ausente);
+        // Con un solo modelo en la base no hay contraste posible: error, no un informe de delta 0.
+        let err = contrastar_modelos_en_almacen(&db_v8, 25).unwrap_err();
+        assert!(err.to_string().contains("hacen falta dos"), "{err}");
     }
 }
