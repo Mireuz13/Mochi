@@ -7,9 +7,10 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - `conductas`: una anti-conducta que no aparece en ningún modelo queda `AUSENTE` (antes salía como `ERRADICADA`); `--contrastar-modelos` con un solo modelo en la ventana avisa en vez de compararlo consigo mismo.
 - Fuera Inkling: `lora preparar-inkling` / `fusionar-inkling` y su export; `--perfil` queda para `entrenar` y `ciclo`.
 - Fuera también `hpd_lora.py exportar-gguf` (adaptador `inkling2_loop`) y la base Inkling por defecto de `colab_entrenar.py`: `--modelo-base` ahora es obligatorio y `descargar` ya no exporta ni fusiona GGUF. `fusionar-gguf` sigue, para un adaptador GGUF de la misma arquitectura que la base.
+- `editar_archivo` con `texto_viejo` vacío y `todas=true` metía `texto_nuevo` entre cada letra del archivo; ahora se rechaza salvo en un archivo vacío.
 - Suites A/B configurables por entorno y `--modelo-a/--modelo-b` en la de estrés; cuaderno de Colab L4 en `notebooks/`.
 - README de 394 a 82 líneas; el detalle pasó a `docs/detalle.md`.
-- En una VM Ubuntu sin GPU, con `--no-default-features`: 500 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
+- En una VM Ubuntu sin GPU, con `--no-default-features`: 501 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
 
 ## N38 — Conductas a erradicar y contraste entre LoRAs
 - `PolaridadConducta::{Construir, Erradicar}` y 4 anti-conductas (`erradicar_sobrediagnostico_auditoria`, `erradicar_pipe_enmascarador`, `erradicar_edicion_ciega`, `erradicar_paralisis_relectura`).
