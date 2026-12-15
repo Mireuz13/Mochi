@@ -28,6 +28,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import socket
 import subprocess
 import sys
 import tarfile
@@ -300,6 +301,18 @@ def terminar_arbol(raiz: int, incluir_raiz=False) -> None:
 
 # ---------------------------------------------------------------- Drive
 
+def puerto_libre(desde=8090, hasta=8199) -> int:
+    """Un puerto que nadie escucha en ninguna dirección (en Colab el 8080 ya lo ocupa otro servicio)."""
+    for p in range(desde, hasta + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("0.0.0.0", p))
+                return p
+            except OSError:
+                continue
+    raise Fallo(f"no encontré un puerto libre entre {desde} y {hasta}")
+
+
 def drive_montado() -> bool:
     if DRIVE_FALSO:
         return os.path.islink(PUNTO_DRIVE)
@@ -522,6 +535,7 @@ class Corrida:
         self.configs: dict[str, str] = {}
         self.bin_hv = self.bin_main = None
         self.servidor = None
+        self.puerto = 8080   # el de PolyStrata; servidor_levantar elige uno libre
         self.features = ["--no-default-features"]
         self.e5 = os.path.join(HOME, ".cache", "harness-vivo", "e5-small-761b726")
         self.trazas = os.path.join(CONTENT, "trazas_drive")
@@ -792,31 +806,36 @@ class Corrida:
         mid = self.aj["modelo_jepa"] if self.aj["modelo_jepa"] in self.configs else self.presentes[0]
         log = os.path.join(CONTENT, "polystrata-server.log")
         self.e["pasos"]["servidor"]["log"] = log
+        self.puerto = puerto_libre()
+        self.e["puerto_servidor"] = self.puerto
+        self.guardar()
         self.servidor = subprocess.Popen(
             [os.path.join(self.poly, "terminal", ".venv", "bin", "python"), os.path.join(self.poly, "terminal", "serve", "server.py"),
-             "--engine", "strata", "--config", self.configs[mid], "--port", "8080"],
+             "--engine", "strata", "--config", self.configs[mid], "--port", str(self.puerto)],
             cwd=os.path.join(self.poly, "terminal"), stdout=open(log, "a"), stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL)
         escribir_json(os.path.join(DIR, "servidor.json"), {"pid": self.servidor.pid})
         t0 = ahora()
         while True:
             try:
-                with urllib.request.urlopen("http://127.0.0.1:8080/health", timeout=10) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.puerto}/health", timeout=10) as r:
                     h = json.loads(r.read())
-                break
+                if self.servidor.poll() is None:
+                    break
             except Exception:   # noqa: BLE001
-                if self.servidor.poll() is not None:
-                    raise Fallo(f"el servidor se cayó: mira {log}")
-                if ahora() - t0 > 600:
-                    raise Fallo("el servidor no respondió en 10 minutos")
-                time.sleep(5)
+                pass
+            if self.servidor.poll() is not None:
+                raise Fallo(f"el servidor se cayó (puerto {self.puerto}): " + " | ".join(cola(log, 3, 200)))
+            if ahora() - t0 > 600:
+                raise Fallo("el servidor no respondió en 10 minutos")
+            time.sleep(5)
         self.entorno_suites()
         return f"modelo cargado: {h.get('model', h)}"
 
     def entorno_suites(self):
         os.environ.update({
             "HARNESS_VIVO_BIN": self.bin_hv,
-            "HARNESS_VIVO_EVAL_MOTOR": "http://127.0.0.1:8080",
+            "HARNESS_VIVO_EVAL_MOTOR": f"http://127.0.0.1:{self.puerto}",
             "HARNESS_VIVO_EVAL_SALIDA": BASE_EVAL,
             "HARNESS_VIVO_EVAL_CARGA_S": str(self.aj["carga_timeout_s"]),
             "HARNESS_VIVO_EVAL_TRAS_TAREA": f"{sys.executable} {ESTE} sincronizar --motivo tarea",
