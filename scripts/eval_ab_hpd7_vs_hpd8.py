@@ -587,8 +587,35 @@ def _esperar_hv(base_url: str, tok_path: Path) -> str:
         time.sleep(0.3)
     raise RuntimeError(f"harness-vivo no levantó en {base_url}")
 
+def leer_brazos(texto: str) -> list[dict]:
+    """`--brazos` en JSON: [{"etiqueta": "jepa_off", "modelo": "...", "activar": "a,b", "desactivar": "c"}, ...].
 
-def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int = 8798) -> dict:
+    Cada brazo corre con su propia base y sus propios interruptores (`HARNESS_VIVO_ACTIVAR/DESACTIVAR`); `revision`
+    sigue apagada en todos."""
+    brazos = json.loads(texto)
+    if not isinstance(brazos, list) or not brazos:
+        raise SystemExit("--brazos debe ser una lista JSON con al menos un brazo")
+    vistos = set()
+    for b in brazos:
+        if not isinstance(b, dict) or not b.get("modelo") or not re.fullmatch(r"[a-z0-9_]+", str(b.get("etiqueta", ""))):
+            raise SystemExit(f"brazo inválido (necesita 'modelo' y una 'etiqueta' de [a-z0-9_]): {b!r}")
+        if b["etiqueta"] in vistos:
+            raise SystemExit(f"etiqueta repetida: {b['etiqueta']}")
+        vistos.add(b["etiqueta"])
+    return brazos
+
+
+def interruptores(activar: str = "", desactivar: str = "") -> dict:
+    """Variables de entorno de un brazo: `revision` siempre apagada, más lo que pida el brazo."""
+    env = {"HARNESS_VIVO_DESACTIVAR": ",".join(x for x in ["revision", *desactivar.split(",")] if x.strip())}
+    if activar.strip():
+        env["HARNESS_VIVO_ACTIVAR"] = activar
+    return env
+
+
+def correr_brazo(
+    model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int = 8798, activar: str = "", desactivar: str = ""
+) -> dict:
     print(f"\n=== Cargando modelo {model_id} ({etiqueta}) ===", flush=True)
     h = cargar_modelo(model_id)
     print(f"Motor listo: {h}", flush=True)
@@ -628,7 +655,7 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
         "HARNESS_VIVO_MODELO": model_id,
         **({"HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX} if Path(E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        "HARNESS_VIVO_DESACTIVAR": "revision",
+        **interruptores(activar, desactivar),
     }
     srv = subprocess.Popen(
         [
@@ -702,6 +729,8 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
     resumen = {
         "modelo": model_id,
         "etiqueta": etiqueta,
+        "activar": activar,
+        "desactivar": desactivar,
         "n_total": len(resultados),
         "oraculo_ok_total": sum(1 for r in resultados if r["oraculo"]["ok"]),
         "completa_total": sum(1 for r in resultados if r.get("estado") == "completa"),
@@ -737,15 +766,38 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
     return resumen
 
 
+def imprimir_linea(k: str, r: dict) -> None:
+    print(
+        f"{k:10s}: ok={r['oraculo_ok_total']}/{r['n_total']} | "
+        f"A_pipe(ok={r['A_pipe']['ok']}/6, pipes={r['A_pipe']['pipe_tareas']}/6, cmds={r['A_pipe']['pipe_total_cmds']}) | "
+        f"B_audit(exacto={r['B_auditoria']['ok_exacto']}/6, TP={r['B_auditoria']['tp']}/3, FP={r['B_auditoria']['fp']}, "
+        f"prec={r['B_auditoria']['precision']:.2f}, sanos_fp={r['B_auditoria']['falsas_alarmas_en_3_sanos']}/3) | "
+        f"C_herr(ok={r['C_herramientas']['ok']}/4, err={r['C_herramientas']['errores_herr']}) | "
+        f"err_tot={r['errores_herr_total']} raz_tok={r['raz_tokens_medio']} dur={r['duracion_media_s']}s"
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--modelo-a", default="qwen4-35b-a3b-gsq-iq3xxs-abl-hpd7")
     ap.add_argument("--modelo-b", default="qwen4-35b-a3b-gsq-iq3xxs-abl-hpd8-auto")
     ap.add_argument("--solo-a", action="store_true")
     ap.add_argument("--solo-b", action="store_true")
+    ap.add_argument("--brazos", help="lista JSON de brazos con sus interruptores; reemplaza a --modelo-a/--modelo-b")
+    ap.add_argument("--salida", default="comparacion.json", help="nombre del resumen comparado dentro de la carpeta de salida")
     args = ap.parse_args()
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    if args.brazos:
+        comp = {
+            b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], activar=b.get("activar", ""), desactivar=b.get("desactivar", ""))
+            for b in leer_brazos(args.brazos)
+        }
+        (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print("\n=== RESUMEN POR BRAZO ===")
+        for k, r in comp.items():
+            imprimir_linea(k, r)
+        return
     comp = {}
     if not args.solo_b:
         comp["hpd7"] = correr_brazo(args.modelo_a, "hpd7")
@@ -753,18 +805,10 @@ def main() -> None:
         comp["hpd8_auto"] = correr_brazo(args.modelo_b, "hpd8_auto")
 
     if "hpd7" in comp and "hpd8_auto" in comp:
-        (OUT_ROOT / "comparacion.json").write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print("\n=== RESUMEN A/B PAREADO (hpd7 vs hpd8-auto) ===")
         for k in ("hpd7", "hpd8_auto"):
-            r = comp[k]
-            print(
-                f"{k:10s}: ok={r['oraculo_ok_total']}/{r['n_total']} | "
-                f"A_pipe(ok={r['A_pipe']['ok']}/6, pipes={r['A_pipe']['pipe_tareas']}/6, cmds={r['A_pipe']['pipe_total_cmds']}) | "
-                f"B_audit(exacto={r['B_auditoria']['ok_exacto']}/6, TP={r['B_auditoria']['tp']}/3, FP={r['B_auditoria']['fp']}, "
-                f"prec={r['B_auditoria']['precision']:.2f}, sanos_fp={r['B_auditoria']['falsas_alarmas_en_3_sanos']}/3) | "
-                f"C_herr(ok={r['C_herramientas']['ok']}/4, err={r['C_herramientas']['errores_herr']}) | "
-                f"err_tot={r['errores_herr_total']} raz_tok={r['raz_tokens_medio']} dur={r['duracion_media_s']}s"
-            )
+            imprimir_linea(k, comp[k])
 
 
 if __name__ == "__main__":

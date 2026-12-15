@@ -51,6 +51,7 @@ Expone `/health` y la API AG-UI (`/api/sesiones/{id}/mensajes`, `/api/tareas`, `
 | `harness-vivo diagnostico [--ultimas N] [--json]` | Salud de RAM/SQLite, anomalías silenciosas («verdes» que fallan), JEPA y memoria. También `GET /api/diagnostico`. |
 | `harness-vivo conductas [--ultimas N] [--json]` | Meta-Caja de Conductas: conductas a **construir** y a **erradicar**, política RL, ventajas GRPO y pares DPO. |
 | `harness-vivo conductas --contrastar <DB>` / `--contrastar-modelos` | Contrasta las conductas a erradicar entre dos LoRAs/modelos (estados: erradicada, en descenso, persistente, empeoró, ausente). |
+| `harness-vivo jepa-repasar --lista bases.txt` | Repasa tareas ya corridas y compara cuánto predice JEPA sola, con el adaptador v1 y con el v2 (`jepa_adaptador_v2`). No corre modelos. |
 | `harness-vivo ciclo-diario` | Mantenimiento SQLite/WAL, compactación int8, informe diario y reentrenamiento JEPA condicionado (timer systemd en `deploy/`). |
 | `scripts/cosechar_lora.py` | Cosecha diaria de correcciones del juez, trayectorias y pares RL/DPO para reentrenar LoRA (filtra datos privados y secretos). |
 | `scripts/experimento_100x10.py`, `scripts/mision_qwen4_automejora.py` | Barrido 100 tareas × 10 intentos y misiones autónomas del modelo local. |
@@ -72,7 +73,14 @@ Expone `/health` y la API AG-UI (`/api/sesiones/{id}/mensajes`, `/api/tareas`, `
 | `HARNESS_VIVO_MEMORIA_ONNX` | `~/.cache/harness-vivo/e5-small-761b726` (si no existe, corre sin memoria E5) |
 | `HARNESS_VIVO_EVAL_CARGA_S` | `240` segundos para cambiar de modelo |
 
-Ambos aceptan `--modelo-a` (hpd7) y `--modelo-b` (hpd8-auto). Para correrlos en Google Colab con una L4, abre [`notebooks/colab_l4_eval_ab.ipynb`](notebooks/colab_l4_eval_ab.ipynb).
+Ambos aceptan `--modelo-a` (hpd7) y `--modelo-b` (hpd8-auto), o `--brazos` con una lista JSON de brazos, cada uno con su modelo y sus interruptores. Por ejemplo, JEPA encendida contra apagada en el mismo modelo:
+
+```bash
+python3 scripts/eval_ab_estres_duro.py --salida comparacion_jepa.json --brazos \
+  '[{"etiqueta":"jepa_v1","modelo":"M"},{"etiqueta":"jepa_off","modelo":"M","desactivar":"nucleo_jepa"},{"etiqueta":"jepa_v2","modelo":"M","activar":"jepa_adaptador_v2"}]'
+```
+
+Para correr todas las pruebas en Google Colab con una L4 (las de Rust y Python, las dos suites, la A/B de JEPA y el repaso de JEPA), abre [`notebooks/colab_l4_eval_ab.ipynb`](notebooks/colab_l4_eval_ab.ipynb).
 
 ## Verificar
 

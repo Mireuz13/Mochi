@@ -12,9 +12,11 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - JEPA: la directiva de atención se anotaba como dada aunque otro aviso del turno la dejara fuera, y eso la silenciaba 6 pasos sin que el modelo la viera. Ahora la señal guarda solo la `propuesta` y la entrega queda en un `aviso_jepa`, que es lo que cuenta para el enfriamiento y el diagnóstico.
 - JEPA: el entrenamiento dejaba fuera las ventanas cambiadas por un freno pero no las cambiadas por una directiva de atención, y el adaptador FiLM aprendía de todas. Ahora los dos excluyen las mismas ventanas que `jepa_nucleo_entrenar.py`.
 - Interruptor nuevo `atencion_jepa` (encendido): apaga solo la directiva de atención, para medirla en una A/B sin tocar el resto de JEPA.
-- Suites A/B configurables por entorno y `--modelo-a/--modelo-b` en la de estrés; cuaderno de Colab L4 en `notebooks/`.
+- JEPA, adaptador v2 (interruptor experimental `jepa_adaptador_v2`, apagado): corrige el prior de cada modelo con conteos que olvidan un 10 % por tarea, aprende una temperatura, entrena el FiLM con AdaGrad y mezcla tres expertos (red, red con prior, red con prior + temperatura + FiLM) con Hedge de parte fija. En las pruebas con un modelo que siempre se atasca, la pérdida en la tarea siguiente baja de 1,07 (v1) a 0,54 tras una tarea, y tras tres (0,04) ya es menor que la de la v1 tras diez (0,25). Guarda su estado en `adaptador_jepa_v2`, aparte de la v1, y no entra al prompt.
+- `harness-vivo jepa-repasar --lista`: repasa tareas ya corridas en orden y mide, antes de aprender de cada una, la red sola, la v1 y la v2 (log-loss, acierto, Brier), por modelo. `diagnostico` muestra también el adaptador v2.
+- Suites A/B configurables por entorno, `--modelo-a/--modelo-b` en la de estrés y `--brazos` en las dos (cada brazo con su modelo y sus interruptores). El cuaderno de Colab L4 (`notebooks/`) corre todas las pruebas: Rust y Python, las dos suites, la A/B de JEPA (v1, apagada, v2 y sin atención) y el repaso de JEPA.
 - README de 394 a 82 líneas; el detalle pasó a `docs/detalle.md`.
-- En una VM Ubuntu sin GPU, con `--no-default-features`: 504 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
+- En una VM Ubuntu sin GPU, con `--no-default-features`: 512 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
 
 ## N38 — Conductas a erradicar y contraste entre LoRAs
 - `PolaridadConducta::{Construir, Erradicar}` y 4 anti-conductas (`erradicar_sobrediagnostico_auditoria`, `erradicar_pipe_enmascarador`, `erradicar_edicion_ciega`, `erradicar_paralisis_relectura`).
