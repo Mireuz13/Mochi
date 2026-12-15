@@ -2,6 +2,14 @@
 
 Versiones internas del harness (la versión del crate sigue en `0.1.0`). Mediciones y reglas de aprobación en `docs/mvp.md`.
 
+## N39 — Sandbox portable, contraste sin falsos positivos y sin Inkling
+- Sandbox: `/bin`, `/sbin`, `/lib` y `/lib64` se montan como están en el sistema (antes se suponía el esquema de Arch y en Debian/Ubuntu fallaba `execvp /usr/bin/true`), y se monta `/etc/alternatives` (cc, python3).
+- `conductas`: una anti-conducta que no aparece en ningún modelo queda `AUSENTE` (antes salía como `ERRADICADA`); `--contrastar-modelos` con un solo modelo en la ventana avisa en vez de compararlo consigo mismo.
+- Fuera Inkling: `lora preparar-inkling` / `fusionar-inkling` y su export; `--perfil` queda para `entrenar` y `ciclo`.
+- Suites A/B configurables por entorno y `--modelo-a/--modelo-b` en la de estrés; cuaderno de Colab L4 en `notebooks/`.
+- README de 394 a 82 líneas; el detalle pasó a `docs/detalle.md`.
+- En una VM Ubuntu sin GPU, con `--no-default-features`: 500 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
+
 ## N38 — Conductas a erradicar y contraste entre LoRAs
 - `PolaridadConducta::{Construir, Erradicar}` y 4 anti-conductas (`erradicar_sobrediagnostico_auditoria`, `erradicar_pipe_enmascarador`, `erradicar_edicion_ciega`, `erradicar_paralisis_relectura`).
 - `harness-vivo conductas --contrastar <DB>` / `--contrastar-modelos`.
