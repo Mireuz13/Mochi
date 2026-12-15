@@ -6,9 +6,7 @@ Subcomandos:
     (`nativa`, `con_control`, `predecir_control`), evaluación separada por vista sobre la
     partición `reserva` sin fugas y selección del mejor checkpoint por `eval_loss_nativa`.
     Soporta `--solo-validar` en CPU para auditar el dataset antes de gastar GPU.
-  - `exportar-gguf`: convierte `adapter_model.safetensors` a un adaptador GGUF nativo
-    `inkling2_loop` (24 capas o `--solo-nucleo` capas 6..17).
-  - `fusionar-gguf`: fusiona el adaptador GGUF directamente sobre `Caveling-2-Mini-Q4_K_M.gguf`
+  - `fusionar-gguf`: fusiona un adaptador LoRA GGUF sobre su GGUF base (misma arquitectura)
     conservando exactamente los tipos cuantizados y el resto de los bytes.
 """
 from __future__ import annotations
@@ -20,7 +18,6 @@ import json
 import math
 import os
 import random
-import re
 import shutil
 import subprocess
 import tempfile
@@ -30,23 +27,11 @@ from typing import Any
 try:
     import torch as _torch_mod
     import torch.nn as _nn_mod
-except ImportError:  # Permite importar el módulo y validar/exportar sin PyTorch instalado.
+except ImportError:  # Permite importar el módulo y validar sin PyTorch instalado.
     _torch_mod = None
     _nn_mod = None
 
 VISTAS_HPD = ("nativa", "con_control", "predecir_control")
-
-NOMBRES_ATENCION_INKLING = {
-    "q_proj.linear": "attn_q",
-    "k_proj.linear": "attn_k",
-    "v_proj.linear": "attn_v",
-    "o_proj.linear": "attn_output",
-    "o_proj.gate_proj": "attn_gate",
-}
-
-RE_CLAVE_LORA = re.compile(
-    r"(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?layers\.(\d+)\.self_attn\.(.+)\.lora_([AB])\.weight"
-)
 
 
 def cargar_dataset_hpd(ruta: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
@@ -114,7 +99,7 @@ def tokenizar_ejemplo_hpd(
     if tools:
         kwargs["tools"] = tools
 
-    # Intenta la plantilla nativa de Inkling/Caveling con `return_assistant_tokens_mask` y `reasoning_effort`.
+    # Intenta la plantilla nativa de Caveling con `return_assistant_tokens_mask` y `reasoning_effort`.
     try:
         encoded = tokenizer.apply_chat_template(
             messages,
@@ -305,7 +290,7 @@ def resolver_capa_jepa(model: Any, capa: str = "auto") -> tuple[Any, str]:
 
     Regla `"auto"`:
       - Si el modelo tiene >= 18 capas transformer de lenguaje, usa la capa física `17`
-        (fin del núcleo en bucle `6..17` de Caveling 2 Mini / `inkling2_loop`).
+        (fin del núcleo en bucle `6..17` de Caveling 2 Mini).
       - Si tiene < 18 capas (modelos sintéticos/pequeños), usa la última capa del bloque transformer.
       - Si no hay `ModuleList` de bloques, busca la norma final (`norm`, `ln_f`, `final_layernorm`).
     """
@@ -852,71 +837,6 @@ def crear_trainer_hpd(
     return trainer, jepa_info
 
 
-def mapear_tensores_lora_a_gguf(
-    matrices: dict[str, Any],
-    *,
-    solo_nucleo: bool = False,
-) -> dict[str, Any]:
-    """Mapea tensores PEFT safetensors de Caveling/Inkling 2 Mini a nombres GGUF `inkling2_loop`."""
-    mapped: dict[str, Any] = {}
-    for name, tensor in matrices.items():
-        match = RE_CLAVE_LORA.fullmatch(name)
-        if match is None or match[2] not in NOMBRES_ATENCION_INKLING:
-            raise ValueError(f"Proyección LoRA inesperada para inkling2_loop: {name}")
-        native_name = f"blk.{match[1]}.{NOMBRES_ATENCION_INKLING[match[2]]}.weight.lora_{match[3].lower()}"
-        if native_name in mapped:
-            raise ValueError(f"Proyección LoRA duplicada: {native_name}")
-        mapped[native_name] = tensor
-
-    layers = range(6, 18) if solo_nucleo else range(24)
-    expected = {
-        f"blk.{layer}.{proj}.weight.lora_{mat}"
-        for layer in layers
-        for proj in NOMBRES_ATENCION_INKLING.values()
-        for mat in "ab"
-    }
-    if mapped.keys() != expected:
-        faltan = sorted(expected - mapped.keys())[:5]
-        sobran = sorted(mapped.keys() - expected)[:5]
-        raise ValueError(
-            f"Conjunto de matrices LoRA incompleto ({len(mapped)}/{len(expected)}): "
-            f"faltan={faltan}, sobran={sobran}"
-        )
-    return mapped
-
-
-def exportar_adaptador_gguf(adapter_dir: Path, salida_gguf: Path, *, solo_nucleo: bool = False) -> dict[str, Any]:
-    from gguf import GGUFType, GGUFWriter, Keys
-    from safetensors.numpy import load_file
-
-    if salida_gguf.exists():
-        raise FileExistsError(f"El GGUF de salida ya existe: {salida_gguf}")
-    config = json.loads((adapter_dir / "adapter_config.json").read_text(encoding="utf-8"))
-    if config.get("peft_type") != "LORA" or config.get("use_rslora") or config.get("rank_pattern"):
-        raise ValueError("Se esperaba un adaptador LoRA estándar con un único rango y alpha.")
-    matrices = load_file(adapter_dir / "adapter_model.safetensors")
-    mapped = mapear_tensores_lora_a_gguf(matrices, solo_nucleo=solo_nucleo)
-
-    salida_gguf.parent.mkdir(parents=True, exist_ok=True)
-    writer = GGUFWriter(salida_gguf, "inkling2_loop")
-    writer.add_type(GGUFType.ADAPTER)
-    writer.add_string(Keys.Adapter.TYPE, "lora")
-    writer.add_float32(Keys.Adapter.LORA_ALPHA, float(config["lora_alpha"]))
-    for name, data in sorted(mapped.items()):
-        writer.add_tensor(name, data)
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
-    return {
-        "adaptador_gguf": str(salida_gguf),
-        "arquitectura": "inkling2_loop",
-        "matrices": len(mapped),
-        "lora_alpha": float(config["lora_alpha"]),
-        "solo_nucleo": solo_nucleo,
-    }
-
-
 def fusionar_adaptador_gguf(
     base_gguf: Path,
     adapter_gguf: Path,
@@ -924,7 +844,7 @@ def fusionar_adaptador_gguf(
     *,
     solo_nucleo: bool = False,
 ) -> dict[str, Any]:
-    """Fusiona un adaptador LoRA GGUF sobre Caveling-2-Mini GGUF preservando tipos cuantizados."""
+    """Fusiona un adaptador LoRA GGUF sobre un GGUF base de la misma arquitectura preservando tipos cuantizados."""
     import numpy as np
     from gguf import GGUFReader, dequantize, quantize
 
@@ -1282,12 +1202,7 @@ def main() -> None:
     p_tr.add_argument("--jepa-cuello", type=int, default=576, help="Dimensión cuello de botella del predictor JEPA (d_model // 4)")
     p_tr.add_argument("--jepa-capa", type=str, default="auto", help="Capa objetivo del forward hook JEPA ('auto' usa capa 17 si hay >=18 capas)")
 
-    p_exp = sub.add_parser("exportar-gguf", help="Convierte el adaptador PEFT a GGUF `inkling2_loop`.")
-    p_exp.add_argument("adaptador", type=Path)
-    p_exp.add_argument("salida_gguf", type=Path)
-    p_exp.add_argument("--solo-nucleo", action="store_true")
-
-    p_fus = sub.add_parser("fusionar-gguf", help="Fusiona el adaptador GGUF sobre Caveling-2-Mini GGUF.")
+    p_fus = sub.add_parser("fusionar-gguf", help="Fusiona un adaptador LoRA GGUF sobre su GGUF base.")
     p_fus.add_argument("base_gguf", type=Path)
     p_fus.add_argument("adaptador_gguf", type=Path)
     p_fus.add_argument("destino_gguf", type=Path)
@@ -1296,8 +1211,6 @@ def main() -> None:
     args = parser.parse_args()
     if args.comando == "entrenar":
         _entrenar(args)
-    elif args.comando == "exportar-gguf":
-        print(json.dumps(exportar_adaptador_gguf(args.adaptador, args.salida_gguf, solo_nucleo=args.solo_nucleo), indent=2))
     elif args.comando == "fusionar-gguf":
         print(json.dumps(fusionar_adaptador_gguf(args.base_gguf, args.adaptador_gguf, args.destino_gguf, solo_nucleo=args.solo_nucleo), indent=2))
 

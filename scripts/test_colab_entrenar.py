@@ -62,7 +62,7 @@ class ColabEntrenarTests(unittest.TestCase):
                 _crear_hpd_jsonl(datos)
                 parser = argparse.ArgumentParser()
                 ce._agregar_args_entrenamiento(parser)
-                args = parser.parse_args(["--modo", "hpd", "--datos", str(datos), "--etiqueta", "t1"])
+                args = parser.parse_args(["--modelo-base", "unsloth/modelo-base", "--modo", "hpd", "--datos", str(datos), "--etiqueta", "t1"])
                 with self.assertRaises(ce.ErrorColabPipeline):
                     ce._cmd_lanzar(args)
         finally:
@@ -106,8 +106,8 @@ class ColabEntrenarTests(unittest.TestCase):
         base = argparse.Namespace(
             modo="hpd",
             etiqueta="cav-v1",
-            modelo_base=ce.MODELO_BASE_DEFECTO,
-            revision=ce.REVISION_DEFECTO,
+            modelo_base="unsloth/modelo-base",
+            revision=None,
             backend="unsloth",
             steps=64,
             lr=5e-5,
