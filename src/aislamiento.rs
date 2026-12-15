@@ -25,8 +25,10 @@ fn bwrap() -> String {
 /// gastaba pasos buscando la causa (2026-12-13: 40 de 256 pasos en un repo de 7.862 archivos por los certificados):
 /// certificados raíz (TLS), `localhost`, el nombre del usuario y los datos del hardware (`/sys`, como Flatpak). Y la zona horaria:
 /// adentro era UTC, así que una prueba con fechas podía pasar ahí y fallar en el equipo (2026-12-14).
-const PUBLICOS: [&str; 14] = [
+/// `/etc/alternatives`: en Debian/Ubuntu `cc`, `python3` o `gcc` son enlaces que pasan por ahí; sin él no arrancaban.
+const PUBLICOS: [&str; 15] = [
     "/etc/localtime",
+    "/etc/alternatives",
     "/etc/ssl/certs",
     "/etc/ssl/cert.pem",
     "/etc/ssl/openssl.cnf",
@@ -51,15 +53,6 @@ pub fn base() -> Vec<String> {
         "--ro-bind",
         "/usr",
         "/usr",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
         "--proc",
         "/proc",
         "--dev",
@@ -88,8 +81,44 @@ pub fn base() -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    args.extend(enlaces_raiz());
     for p in PUBLICOS {
         args.extend(["--ro-bind-try", p, p].map(str::to_owned));
+    }
+    args
+}
+
+/// Enlaces de `/bin`, `/sbin`, `/lib` y `/lib64` copiados del sistema. Antes eran fijos al estilo Arch
+/// (`/lib64 -> usr/lib`); en Debian/Ubuntu `/lib64 -> usr/lib64`, el cargador dinámico no aparecía y
+/// toda la sandbox fallaba con `execvp /usr/bin/true: No such file or directory`.
+fn enlaces_raiz() -> Vec<String> {
+    let mut args = Vec::new();
+    for (enlace, defecto) in [
+        ("/bin", Some("usr/bin")),
+        ("/sbin", None),
+        ("/lib", Some("usr/lib")),
+        ("/lib64", Some("usr/lib")),
+    ] {
+        let destino = std::fs::read_link(enlace)
+            .ok()
+            .map(|d| d.to_string_lossy().into_owned())
+            // Solo enlaces que apunten dentro de /usr (lo único montado); otro destino quedaría colgando.
+            .filter(|d| {
+                let rel = d.trim_start_matches('/');
+                rel == "usr" || rel.starts_with("usr/")
+            })
+            .or_else(|| {
+                // Sistemas sin /usr fusionado: /lib64 real con el cargador adentro.
+                (Path::new(enlace).is_dir() && defecto.is_some()).then(|| String::new())
+            })
+            .or_else(|| defecto.map(str::to_owned));
+        match destino {
+            Some(d) if d.is_empty() => {
+                args.extend(["--ro-bind".to_owned(), enlace.to_owned(), enlace.to_owned()])
+            }
+            Some(d) => args.extend(["--symlink".to_owned(), d, enlace.to_owned()]),
+            None => {}
+        }
     }
     args
 }
