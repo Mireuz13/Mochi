@@ -5253,6 +5253,7 @@ pub(crate) const TIPOS_SOLO_TRAZA: &[&str] = &[
     "modo_revision",
     "senal_jepa",
     "adaptador_jepa",
+    "adaptador_jepa_v2",
     "aviso_jepa",
     "contrato_intermedio",
     "cierre_sugerido",

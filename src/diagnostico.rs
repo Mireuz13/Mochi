@@ -7,7 +7,7 @@
 //! (`GET /api/diagnostico`).
 
 use crate::{
-    oop::adaptador_regimen::EstadoAdaptador,
+    oop::{adaptador_regimen::EstadoAdaptador, adaptador_regimen_v2::AdaptadorV2},
     persistencia::{Almacen, EstadisticasMantenimiento},
     tipos::{ahora, cortar},
 };
@@ -490,6 +490,25 @@ fn recopilar_jepa(db: &Almacen) -> Result<ResumenJepaVivo> {
                         modelo: est.modelo.clone(),
                         evidencia: est.evidencia,
                         peso: est.peso(),
+                        tareas: est.tareas,
+                    });
+            }
+        }
+        // `jepa_adaptador_v2`: el peso es el de los dos expertos que adaptan (todo lo que no es la red sola).
+        let mut q = db.db.prepare(
+            "SELECT contenido FROM eventos WHERE tipo='adaptador_jepa_v2' ORDER BY id DESC LIMIT 64",
+        )?;
+        let rows = q.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            if let Ok(est) = serde_json::from_str::<AdaptadorV2>(&r?) {
+                let peso = (1.0 - est.pesos()[0]).clamp(1e-9, 1.0 - 1e-9);
+                let modelo = format!("{} (v2)", est.modelo);
+                vistos
+                    .entry(modelo.clone())
+                    .or_insert_with(|| ResumenAdaptadorJepa {
+                        modelo,
+                        evidencia: (peso / (1.0 - peso)).ln(),
+                        peso,
                         tareas: est.tareas,
                     });
             }

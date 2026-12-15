@@ -67,6 +67,15 @@ enum Comando {
         #[arg(long)]
         excluir: Vec<String>,
     },
+    /// Repasa las tareas de esas trazas en el orden en que corrieron y compara, antes de que aprendan de cada una,
+    /// cómo predicen JEPA solo, el adaptador v1 y el v2 (`jepa_adaptador_v2`). No corre modelos. Solo lectura.
+    JepaRepasar {
+        /// Archivo de texto con una ruta SQLite por línea.
+        #[arg(long)]
+        lista: PathBuf,
+        #[arg(long)]
+        excluir: Vec<String>,
+    },
     /// `guardia_final` a mano sobre una tarea terminada (necesita el interruptor `guardia_final`).
     GuardiaFinal { tarea: String },
     /// Crea un harness hijo con memoria, herramientas y skills heredadas.
@@ -755,6 +764,19 @@ async fn main() -> Result<()> {
         }
         return mostrar(serde_json::json!({"tareas": tareas, "bases_ilegibles": ilegibles}));
     }
+    if let Comando::JepaRepasar { lista, excluir } = &c.comando {
+        let mut trazas = Vec::new();
+        for ruta in std::fs::read_to_string(lista)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
+            trazas.extend(harness_vivo::oop::jepa_trazas::exportar(
+                std::path::Path::new(ruta.trim()),
+                excluir,
+            )?);
+        }
+        return mostrar(harness_vivo::oop::jepa_trazas::repasar(&trazas));
+    }
     if let Comando::ProbarContrato {
         proyecto,
         base,
@@ -1371,6 +1393,7 @@ async fn main() -> Result<()> {
         Comando::Revertir { perfil } => aprendizaje::revertir(&db, &perfil),
         Comando::ProbarContrato { .. }
         | Comando::JepaExportar { .. }
+        | Comando::JepaRepasar { .. }
         | Comando::Servir { .. }
         | Comando::Evolucionar { .. } => {
             unreachable!("se atiende antes de abrir el estado")

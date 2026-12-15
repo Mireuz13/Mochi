@@ -40,6 +40,9 @@ fn tarea_atascada(db: &mut Almacen, sesion: &str, n: usize) -> Tarea {
 
 #[test]
 fn aprende_al_cerrar_tareas_y_corrige_la_prediccion_siguiente() {
+    // Esta prueba es de la v1: `cargo test` prende todas las experimentales (`.cargo/config.toml`), así que se apaga
+    // la v2, que tiene su propia prueba. Único test de este binario: nadie lee los interruptores antes.
+    unsafe { std::env::set_var("HARNESS_VIVO_DESACTIVAR", "jepa_adaptador_v2") };
     let dir = tempfile::tempdir().unwrap();
     let proyecto = dir.path().join("p");
     std::fs::create_dir(&proyecto).unwrap();

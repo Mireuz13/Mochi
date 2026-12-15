@@ -11,6 +11,7 @@
 //! - `harness::HarnessOop`: valida en Rust toda propuesta del selector y degrada con seguridad.
 
 pub mod adaptador_regimen;
+pub mod adaptador_regimen_v2;
 pub mod aduana;
 pub mod conductas;
 pub mod harness;

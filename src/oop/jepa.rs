@@ -11,6 +11,7 @@
 //! ([`super::jepa_trazas`]). Historia de lo que se probó y se quitó (avisos al modelo, ONNX, cabeza por modelo): `docs/mvp.md`.
 
 use super::adaptador_regimen::{EstadoAdaptador, VentanaObservada, softmax};
+use super::adaptador_regimen_v2::AdaptadorV2;
 use super::razonamiento_historial::{YaPensado, cortado};
 use crate::{
     footguns,
@@ -531,7 +532,7 @@ impl NucleoJepa {
     /// JEPA actuó: si actuar funciona los bucles escasean, el adaptador baja su probabilidad y JEPA actúa menos.
     /// Ventanas para que el adaptador aprenda. Como en el entrenador (`jepa_nucleo_entrenar.py`), se dejan fuera
     /// las ventanas cuyo futuro cae después de una intervención de JEPA: ese futuro lo cambió el propio aviso.
-    fn ventanas_observadas(
+    pub(crate) fn ventanas_observadas(
         &self,
         pasos: &[(ObservacionPasoJepa, BanderasPaso)],
         intervenidos: &[usize],
@@ -549,6 +550,64 @@ impl NucleoJepa {
                 regimen: etiquetar_regimen_futuro(&banderas, t),
             })
             .collect()
+    }
+}
+
+/// El adaptador del modelo en uso: la v1 o, con el interruptor `jepa_adaptador_v2`, la v2. Cada versión guarda su
+/// propio estado, así que cambiar el interruptor no las mezcla.
+#[derive(Debug, Clone)]
+pub(crate) enum Adaptador {
+    V1(EstadoAdaptador),
+    V2(AdaptadorV2),
+}
+
+impl Adaptador {
+    pub(crate) fn nuevo(v2: bool, modelo: &str, red: &str) -> Self {
+        if v2 {
+            Self::V2(AdaptadorV2::nuevo(modelo, red))
+        } else {
+            Self::V1(EstadoAdaptador::nuevo(modelo, red))
+        }
+    }
+
+    fn de(db: &Almacen, modelo: &str, red: &str) -> Result<Self> {
+        Ok(if crate::mejoras::activa("jepa_adaptador_v2") {
+            Self::V2(AdaptadorV2::de(db, modelo, red)?)
+        } else {
+            Self::V1(EstadoAdaptador::de(db, modelo, red)?)
+        })
+    }
+
+    fn ya_aprendio(&self, db: &Almacen, tarea: &str) -> Result<bool> {
+        match self {
+            Self::V1(_) => EstadoAdaptador::ya_aprendio(db, tarea),
+            Self::V2(_) => AdaptadorV2::ya_aprendio(db, tarea),
+        }
+    }
+
+    pub(crate) fn mezclar(
+        &self,
+        base: &[f64; NUM_REGIMENES],
+        x: &ObservacionPasoJepa,
+    ) -> [f64; NUM_REGIMENES] {
+        match self {
+            Self::V1(e) => e.mezclar(base, x),
+            Self::V2(e) => e.mezclar(base, x),
+        }
+    }
+
+    pub(crate) fn aprender(&mut self, ventanas: &[VentanaObservada]) {
+        match self {
+            Self::V1(e) => e.aprender(ventanas),
+            Self::V2(e) => e.aprender(ventanas),
+        }
+    }
+
+    fn guardar(&self, db: &Almacen, tarea: &Tarea) -> Result<()> {
+        match self {
+            Self::V1(e) => e.guardar(db, tarea),
+            Self::V2(e) => e.guardar(db, tarea),
+        }
     }
 }
 
@@ -585,7 +644,7 @@ pub fn predecir(db: &Almacen, tarea: &Tarea) -> Result<Option<PrediccionRegimen>
     if !crate::mejoras::activa("adaptacion_film") {
         return Ok(Some(base));
     }
-    let adaptador = EstadoAdaptador::de(db, &modelo_de(db, tarea)?, &nucleo.huella)?;
+    let adaptador = Adaptador::de(db, &modelo_de(db, tarea)?, &nucleo.huella)?;
     Ok(Some(PrediccionRegimen::de(adaptador.mezclar(
         &base.probabilidades,
         &ventana[VENTANA_JEPA - 1],
@@ -714,10 +773,13 @@ pub fn aprender_de_tarea(db: &Almacen, tarea_id: &str) -> Result<()> {
         &secuencia_desde_eventos(&eventos, tarea.max_pasos),
         &pasos_intervenidos(&eventos),
     );
-    if ventanas.is_empty() || EstadoAdaptador::ya_aprendio(db, tarea_id)? {
+    if ventanas.is_empty() {
         return Ok(());
     }
-    let mut estado = EstadoAdaptador::de(db, &modelo_de(db, &tarea)?, &nucleo.huella)?;
+    let mut estado = Adaptador::de(db, &modelo_de(db, &tarea)?, &nucleo.huella)?;
+    if estado.ya_aprendio(db, tarea_id)? {
+        return Ok(());
+    }
     estado.aprender(&ventanas);
     estado.guardar(db, &tarea)
 }
@@ -756,6 +818,7 @@ pub fn resumen_estado() -> Value {
         "fuente_mundo": std::env::var(ENV_JEPA).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "binario".into()),
         "world_sha256": nucleo.cabeza.world_sha256.get(..16),
         "adaptador": crate::mejoras::activa("adaptacion_film"),
+        "adaptador_v2": crate::mejoras::activa("jepa_adaptador_v2"),
         "umbral_bucle": UMBRAL_BUCLE,
     })
 }

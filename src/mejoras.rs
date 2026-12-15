@@ -205,6 +205,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "al cerrar cada tarea nucleo_jepa aprende en qué se equivocó con el modelo en uso (un sesgo por régimen, mezclado según cuánto acierte)",
     ),
     (
+        "jepa_adaptador_v2",
+        "adaptacion_film v2: prior por modelo con olvido, temperatura, FiLM con AdaGrad y mezcla de tres expertos (estado aparte de la v1)",
+    ),
+    (
         "atencion_jepa",
         "cuando nucleo_jepa ve parálisis de lectura o un atasco de compilación (p ≥ 0,65), una línea al final del turno le dice al modelo qué hacer; como mucho una cada 6 pasos. Apagarla deja todo lo demás de JEPA igual, para medirla sola",
     ),
@@ -264,6 +268,7 @@ pub const EXPERIMENTALES: &[&str] = &[
     "laboratorio_efimero",
     "memoria_bf",
     "laya_aduana",
+    "jepa_adaptador_v2",
 ];
 
 fn lista(variable: &str) -> Vec<String> {
