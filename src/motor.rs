@@ -867,11 +867,12 @@ impl MotorIntegrado {
                         .send()
                         .await?
                         .error_for_status()?;
-                    let v: Value = if vigilar {
+                    let mut v: Value = if vigilar {
                         leer_sse(resp, MAX_RESPUESTA_SSE).await?
                     } else {
                         serde_json::from_slice(&leer_http_acotado(resp, MAX_RESPUESTA).await?)?
                     };
+                    normalizar_respuesta(&mut v, usar_nativas, &nativa.herramientas);
                     let extraida = extraer_respuesta_local(&v, usar_nativas, &nativa.herramientas)
                         .context("el motor local no devolvió contenido textual")?;
                     Ok(RespuestaAcotada {
@@ -1599,6 +1600,202 @@ pub(crate) fn texto_razonamiento(v: &Value) -> Option<String> {
     Some(t[..fin].to_owned())
 }
 
+/// Modelos sin analizador de razonamiento en el servidor (Qwen3 con plantilla que abre `<think>` en el prompt,
+/// DeepSeek-R1, QwQ) dejan el razonamiento dentro de `content`. Se pasa a `reasoning_content` para que no termine como
+/// respuesta de `finalizar` ni tape una llamada, y para que JEPA y las conductas lo vean igual que con Qwen4.
+pub(crate) fn normalizar_pensamiento(v: &mut Value) {
+    let cortada = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("length");
+    let Some(m) = v.pointer_mut("/choices/0/message") else {
+        return;
+    };
+    let Some(contenido) = m.get("content").and_then(Value::as_str) else {
+        return;
+    };
+    let t = contenido.trim_start();
+    let (pensado, resto) = if let Some(sin) = t.strip_prefix("<think>") {
+        match sin.find("</think>") {
+            Some(i) => (&sin[..i], &sin[i + "</think>".len()..]),
+            // Sin cierre: solo si el tope de salida lo cortó; si no, se deja como vino.
+            None if cortada => (sin, ""),
+            None => return,
+        }
+    } else if let Some(i) = t.find("</think>")
+        && !t[..i].contains("<think>")
+    {
+        // La plantilla abrió `<think>` en el prompt: llega solo el cierre.
+        (&t[..i], &t[i + "</think>".len()..])
+    } else {
+        return;
+    };
+    let (pensado, resto) = (pensado.trim().to_owned(), resto.trim().to_owned());
+    let ya_hay = ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|k| m[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
+    if !ya_hay && !pensado.is_empty() {
+        m["reasoning_content"] = Value::String(pensado);
+    }
+    m["content"] = Value::String(resto);
+}
+
+/// Marcas especiales con que otros modelos dejan sus llamadas en `content` cuando el servidor no las convierte en
+/// `tool_calls`: Mistral (`[TOOL_CALLS]`), Llama 3.x (`<|python_tag|>` y `<function=NOMBRE>{json}</function>`) y
+/// Granite (`<|tool_call|>`).
+const MARCAS_LLAMADA: &[&str] = &[
+    "[TOOL_CALLS]",
+    "<|python_tag|>",
+    "<|tool_call|>",
+    "<function=",
+];
+
+/// Fines de turno que algunos servidores dejan pegados al final de `content`.
+const FINES_DE_TURNO: &[&str] = &[
+    "<|eom_id|>",
+    "<|eot_id|>",
+    "<|end_of_text|>",
+    "<|im_end|>",
+    "</s>",
+];
+
+fn nombre_conocido(nombre: &str, herramientas: &[HerramientaNativa]) -> bool {
+    if matches!(nombre, "finalizar" | "continuar" | "esperar_hijo") || herramientas.is_empty() {
+        return !nombre.trim().is_empty();
+    }
+    let norm = normalizar_nombre_nativo(nombre);
+    herramientas.iter().any(|h| {
+        h.nombre == nombre
+            || nombre_herramienta_nativa(&h.nombre) == nombre
+            || normalizar_nombre_nativo(&h.nombre) == norm
+    })
+}
+
+/// `{"name", "arguments" | "parameters" | "args"}` (o envuelto en `{"function": {...}}`) a una llamada nativa.
+fn objeto_a_llamada(o: &Value, herramientas: &[HerramientaNativa]) -> Option<Value> {
+    let o = o.get("function").filter(|f| f.is_object()).unwrap_or(o);
+    let nombre = o.get("name").and_then(Value::as_str)?.trim();
+    if !nombre_conocido(nombre, herramientas) {
+        return None;
+    }
+    let args = ["arguments", "parameters", "args"]
+        .iter()
+        .find_map(|k| o.get(*k))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let args = match args {
+        Value::String(s) => s,
+        Value::Object(_) => args.to_string(),
+        Value::Null => "{}".into(),
+        _ => return None,
+    };
+    Some(json!({"type": "function", "function": {"name": nombre, "arguments": args}}))
+}
+
+/// Uno o varios JSON seguidos (separados por espacios, `,` o `;`) que ocupan todo el texto.
+fn jsons_seguidos(texto: &str) -> Option<Vec<Value>> {
+    let mut valores = Vec::new();
+    let mut resto = texto.trim();
+    while !resto.is_empty() {
+        let mut flujo = serde_json::Deserializer::from_str(resto).into_iter::<Value>();
+        let v = flujo.next()?.ok()?;
+        resto = resto[flujo.byte_offset()..]
+            .trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == ';');
+        match v {
+            Value::Array(a) => valores.extend(a),
+            otro => valores.push(otro),
+        }
+    }
+    (!valores.is_empty()).then_some(valores)
+}
+
+/// Las llamadas que un modelo dejó en `content` con alguna de `MARCAS_LLAMADA`, y la prosa que las precede. Solo si la
+/// marca abre el resto del mensaje hasta el final y cada llamada es a una herramienta del catálogo: nunca secuestra
+/// prosa que solo menciona el formato.
+fn llamadas_en_texto(
+    contenido: &str,
+    herramientas: &[HerramientaNativa],
+) -> Option<(String, Vec<Value>)> {
+    let mut t = contenido.trim();
+    while let Some(sin) = FINES_DE_TURNO.iter().find_map(|f| t.strip_suffix(f)) {
+        t = sin.trim_end();
+    }
+    let (i, marca) = MARCAS_LLAMADA
+        .iter()
+        .filter_map(|m| t.find(m).map(|i| (i, *m)))
+        .min()?;
+    let prosa = t[..i].trim().to_owned();
+    let cuerpo = &t[i..];
+    let mut llamadas = Vec::new();
+    if marca == "<function=" {
+        // Llama 3.1: `<function=NOMBRE>{json}</function>`, una o varias seguidas.
+        let mut resto = cuerpo;
+        while !resto.is_empty() {
+            let r = resto.strip_prefix("<function=")?;
+            let (nombre, r) = r.split_once('>')?;
+            let (args, r) = r.split_once("</function>")?;
+            let args: Value = serde_json::from_str(args.trim())
+                .ok()
+                .filter(Value::is_object)?;
+            llamadas.push(objeto_a_llamada(
+                &json!({"name": nombre, "arguments": args}),
+                herramientas,
+            )?);
+            resto = r.trim_start();
+        }
+    } else {
+        for parte in cuerpo.split(marca).map(str::trim).filter(|p| !p.is_empty()) {
+            if parte.starts_with('{') || parte.starts_with('[') {
+                for o in jsons_seguidos(parte)? {
+                    llamadas.push(objeto_a_llamada(&o, herramientas)?);
+                }
+            } else if marca == "[TOOL_CALLS]" {
+                // Mistral reciente: `[TOOL_CALLS]nombre[ARGS]{json}`.
+                let (nombre, args) = parte.split_once("[ARGS]")?;
+                let args: Value = serde_json::from_str(args.trim())
+                    .ok()
+                    .filter(Value::is_object)?;
+                llamadas.push(objeto_a_llamada(
+                    &json!({"name": nombre, "arguments": args}),
+                    herramientas,
+                )?);
+            } else {
+                return None;
+            }
+        }
+    }
+    (!llamadas.is_empty()).then_some((prosa, llamadas))
+}
+
+/// Adapta la respuesta de cualquier modelo a la forma que el resto del harness espera (razonamiento aparte,
+/// llamadas en `tool_calls`), antes de extraer la decisión.
+pub(crate) fn normalizar_respuesta(
+    v: &mut Value,
+    nativas_activas: bool,
+    herramientas: &[HerramientaNativa],
+) {
+    normalizar_pensamiento(v);
+    if !nativas_activas {
+        return;
+    }
+    let Some(m) = v.pointer_mut("/choices/0/message") else {
+        return;
+    };
+    if m["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
+        return;
+    }
+    if let Some(contenido) = m["content"].as_str()
+        && let Some((prosa, llamadas)) = llamadas_en_texto(contenido, herramientas)
+    {
+        m["content"] = if prosa.is_empty() {
+            Value::Null
+        } else {
+            Value::String(prosa)
+        };
+        m["tool_calls"] = Value::Array(llamadas);
+    }
+}
+
 fn extraer_respuesta_local(
     v: &Value,
     nativas_activas: bool,
@@ -1647,6 +1844,12 @@ fn extraer_respuesta_local(
                 rutas_sobrescritas.insert(r.to_owned());
             }
         }
+        // Escrituras idénticas (misma herramienta y mismos argumentos) repetidas en el turno: aplicar dos veces una
+        // edición cuyo texto nuevo contiene al viejo duplicaría el cambio.
+        let mut escrituras_vistas: Vec<(String, Value)> = Vec::new();
+        if primera_es_escritura {
+            escrituras_vistas.push((nombre.clone(), args.clone()));
+        }
         let mut hay_bash_en_cola = false;
         let (mut en_cola, mut orden_cola, mut cola_lecturas, mut cola_escrituras, mut descartadas) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1672,6 +1875,9 @@ fn extraer_respuesta_local(
                 cola_lecturas.push(resumen);
             } else if escritura
                 && !hay_bash_en_cola
+                && !escrituras_vistas
+                    .iter()
+                    .any(|(vn, va)| *vn == n && *va == a)
                 && en_cola.len() < MAX_EN_COLA
                 && let Some(ruta_dst) = a["ruta"].as_str().map(str::trim).filter(|s| !s.is_empty())
                 && !rutas_sobrescritas.contains(ruta_dst)
@@ -1681,6 +1887,7 @@ fn extraer_respuesta_local(
                 if n == "escribir_archivo" {
                     rutas_sobrescritas.insert(ruta_dst.to_owned());
                 }
+                escrituras_vistas.push((n.clone(), a.clone()));
                 en_cola.push(Decision::Herramienta {
                     nombre: n,
                     argumentos: a,
@@ -2054,6 +2261,7 @@ fn extraer_tool_call_xml(contenido: &str, herramientas: &[HerramientaNativa]) ->
         let args = obj
             .get("arguments")
             .or_else(|| obj.get("args"))
+            .or_else(|| obj.get("parameters"))
             .cloned()
             .unwrap_or_else(|| json!({}));
         let args = match args {
@@ -2129,6 +2337,7 @@ fn valor_a_decision(v: Value) -> Option<Decision> {
     let args = obj
         .get("arguments")
         .or_else(|| obj.get("args"))
+        .or_else(|| obj.get("parameters"))
         .cloned()
         .unwrap_or_else(|| json!({}));
     let json = llamada_a_decision(nombre, args)?;
@@ -3113,5 +3322,151 @@ mod pruebas_escape_bucle {
         assert_eq!(super::temperatura_escape_bucle(2), Some((0.80, 175, 0.8)));
         assert_eq!(super::temperatura_escape_bucle(3), Some((1.00, 212, 1.2)));
         assert_eq!(super::temperatura_escape_bucle(5), Some((1.00, 286, 1.2)));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_ergonomia_modelos {
+    use super::*;
+
+    fn catalogo_ergonomia() -> Vec<HerramientaNativa> {
+        ["leer_archivo", "editar_archivo", "bash", "finalizar"]
+            .iter()
+            .map(|n| HerramientaNativa {
+                nombre: (*n).into(),
+                descripcion: String::new(),
+                parametros: json!({"type": "object"}),
+            })
+            .collect()
+    }
+
+    fn respuesta_con(contenido: &str, fin: &str) -> Value {
+        json!({"choices": [{"finish_reason": fin, "message": {"content": contenido}}]})
+    }
+
+    #[test]
+    fn el_razonamiento_en_content_pasa_a_reasoning_y_no_termina_como_respuesta() {
+        let cat = catalogo_ergonomia();
+        // DeepSeek-R1 y QwQ: `<think>…</think>` completo al principio.
+        let mut v = respuesta_con("<think>\nreviso el archivo\n</think>\n\nListo: 42.", "stop");
+        normalizar_respuesta(&mut v, true, &cat);
+        assert_eq!(texto_razonamiento(&v).as_deref(), Some("reviso el archivo"));
+        match parsear(&extraer_respuesta_local(&v, true, &cat).unwrap().texto).unwrap() {
+            Decision::Finalizar { respuesta } => assert_eq!(respuesta, "Listo: 42."),
+            otro => panic!("{otro:?}"),
+        }
+        // Qwen3 con la plantilla que abre `<think>` en el prompt: solo llega el cierre.
+        let mut v = respuesta_con("pienso un poco</think>Hecho.", "stop");
+        normalizar_pensamiento(&mut v);
+        assert_eq!(
+            v["choices"][0]["message"]["reasoning_content"],
+            "pienso un poco"
+        );
+        assert_eq!(v["choices"][0]["message"]["content"], "Hecho.");
+        // Si el servidor ya separó el razonamiento, se conserva y solo se limpia `content`.
+        let mut v = respuesta_con("<think>copia</think>Hecho.", "stop");
+        v["choices"][0]["message"]["reasoning_content"] = json!("original");
+        normalizar_pensamiento(&mut v);
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], "original");
+        assert_eq!(v["choices"][0]["message"]["content"], "Hecho.");
+        // Sin cierre: cortado por el tope, todo era razonamiento; terminado normal, se deja como vino.
+        let mut v = respuesta_con("<think>todavía pensando", "length");
+        normalizar_pensamiento(&mut v);
+        assert_eq!(v["choices"][0]["message"]["content"], "");
+        assert_eq!(
+            v["choices"][0]["message"]["reasoning_content"],
+            "todavía pensando"
+        );
+        let mut v = respuesta_con("<think>raro", "stop");
+        normalizar_pensamiento(&mut v);
+        assert_eq!(v["choices"][0]["message"]["content"], "<think>raro");
+        // Prosa normal, sin marcas: intacta.
+        let mut v = respuesta_con("La etiqueta <think> abre el razonamiento.", "stop");
+        let antes = v.clone();
+        normalizar_pensamiento(&mut v);
+        assert_eq!(v, antes);
+    }
+
+    #[test]
+    fn entiende_las_llamadas_en_texto_de_mistral_llama_y_granite() {
+        let cat = catalogo_ergonomia();
+        let casos = [
+            // Mistral clásico y reciente.
+            r#"[TOOL_CALLS][{"name": "leer_archivo", "arguments": {"ruta": "a.rs"}}]"#,
+            r#"[TOOL_CALLS]leer_archivo[ARGS]{"ruta": "a.rs"}"#,
+            // Llama 3.x: `parameters` en vez de `arguments`, con el fin de turno pegado.
+            r#"<|python_tag|>{"name": "leer_archivo", "parameters": {"ruta": "a.rs"}}<|eom_id|>"#,
+            r#"<function=leer_archivo>{"ruta": "a.rs"}</function>"#,
+            // Granite.
+            r#"<|tool_call|>[{"name": "leer_archivo", "arguments": {"ruta": "a.rs"}}]"#,
+        ];
+        for c in casos {
+            let mut v = respuesta_con(c, "stop");
+            normalizar_respuesta(&mut v, true, &cat);
+            match parsear(&extraer_respuesta_local(&v, true, &cat).unwrap().texto).unwrap() {
+                Decision::Herramienta { nombre, argumentos } => {
+                    assert_eq!(nombre, "leer_archivo", "{c}");
+                    assert_eq!(argumentos["ruta"], "a.rs", "{c}");
+                }
+                otro => panic!("{c}: {otro:?}"),
+            }
+        }
+        // Varias llamadas: la primera se ejecuta y las lecturas siguientes quedan en cola, como con tool_calls nativas.
+        let mut v = respuesta_con(
+            r#"Primero miro los dos. [TOOL_CALLS][{"name":"leer_archivo","arguments":{"ruta":"a.rs"}},{"name":"leer_archivo","arguments":{"ruta":"b.rs"}}]"#,
+            "stop",
+        );
+        normalizar_respuesta(&mut v, true, &cat);
+        let e = extraer_respuesta_local(&v, true, &cat).unwrap();
+        assert_eq!(e.en_cola.len(), 1);
+        assert_eq!(e.texto_asistente.as_deref(), Some("Primero miro los dos."));
+    }
+
+    #[test]
+    fn la_prosa_que_cita_un_formato_de_llamada_no_se_secuestra() {
+        let cat = catalogo_ergonomia();
+        for c in [
+            // La marca no llega hasta el final del mensaje.
+            r#"Llama usa <function=leer_archivo>{"ruta": "a.rs"}</function> para llamar herramientas."#,
+            // Herramienta que no está en el catálogo.
+            r#"[TOOL_CALLS][{"name": "borrar_todo", "arguments": {}}]"#,
+            // Una de dos llamadas no es válida: no se ejecuta ninguna.
+            r#"[TOOL_CALLS][{"name": "leer_archivo", "arguments": {"ruta": "a"}}, {"name": "x", "arguments": {}}]"#,
+            // Código Python, no una llamada.
+            "<|python_tag|>print('hola')",
+        ] {
+            let mut v = respuesta_con(c, "stop");
+            normalizar_respuesta(&mut v, true, &cat);
+            assert!(v["choices"][0]["message"]["tool_calls"].is_null(), "{c}");
+            assert!(
+                matches!(
+                    parsear(&extraer_respuesta_local(&v, true, &cat).unwrap().texto).unwrap(),
+                    Decision::Finalizar { .. }
+                ),
+                "{c}"
+            );
+        }
+        // Sin herramientas nativas el texto sigue al contrato JSON de siempre, y `parameters` también vale ahí.
+        assert!(matches!(
+            parsear(r#"{"name": "leer_archivo", "parameters": {"ruta": "a.rs"}}"#).unwrap(),
+            Decision::Herramienta { ref nombre, .. } if nombre == "leer_archivo"
+        ));
+    }
+
+    #[test]
+    fn una_edicion_repetida_identica_en_el_turno_se_aplica_una_vez() {
+        let cat = catalogo_ergonomia();
+        let edicion = r#"{"ruta":"a.rs","texto_viejo":"fn a()","texto_nuevo":"fn a() {}\nfn a()"}"#;
+        let v = json!({"choices": [{"message": {"tool_calls": [
+            {"function": {"name": "editar_archivo", "arguments": edicion}},
+            {"function": {"name": "editar_archivo", "arguments": edicion}},
+            {"function": {"name": "editar_archivo", "arguments": r#"{"ruta":"a.rs","texto_viejo":"x","texto_nuevo":"y"}"#}},
+            {"function": {"name": "editar_archivo", "arguments": r#"{"ruta":"a.rs","texto_viejo":"x","texto_nuevo":"y"}"#}}
+        ]}}]});
+        let e = extraer_respuesta_local(&v, true, &cat).unwrap();
+        assert_eq!(e.en_cola.len(), 1, "{:?}", e.en_cola);
+        assert!(
+            matches!(&e.en_cola[0], Decision::Herramienta { argumentos, .. } if argumentos["texto_viejo"] == "x")
+        );
     }
 }
