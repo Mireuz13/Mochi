@@ -36,6 +36,8 @@ El motor `demo` responde un acuse fijo y sirve para probar la instalación. La b
 
 Usa el identificador que publica tu servidor de modelos. Codex y Claude procesan el contexto del perfil en su servicio.
 
+Con un llama.cpp arrancado con `--jinja`, si la plantilla del modelo sabe llamar herramientas, el harness usa herramientas nativas. Si el servidor deja el razonamiento (`<think>`) o las llamadas (formatos de Mistral, Llama 3.x o Granite) dentro del texto, el harness las separa igual.
+
 ## Servicio HTTP
 
 ```bash

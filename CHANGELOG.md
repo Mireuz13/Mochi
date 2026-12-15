@@ -15,8 +15,13 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - JEPA, adaptador v2 (interruptor experimental `jepa_adaptador_v2`, apagado): corrige el prior de cada modelo con conteos que olvidan un 10 % por tarea, aprende una temperatura, entrena el FiLM con AdaGrad y mezcla tres expertos (red, red con prior, red con prior + temperatura + FiLM) con Hedge de parte fija. En las pruebas con un modelo que siempre se atasca, la pérdida en la tarea siguiente baja de 1,07 (v1) a 0,54 tras una tarea, y tras tres (0,04) ya es menor que la de la v1 tras diez (0,25). Guarda su estado en `adaptador_jepa_v2`, aparte de la v1, y no entra al prompt.
 - `harness-vivo jepa-repasar --lista`: repasa tareas ya corridas en orden y mide, antes de aprender de cada una, la red sola, la v1 y la v2 (log-loss, acierto, Brier), por modelo. `diagnostico` muestra también el adaptador v2.
 - Suites A/B configurables por entorno, `--modelo-a/--modelo-b` en la de estrés y `--brazos` en las dos (cada brazo con su modelo y sus interruptores). El cuaderno de Colab L4 (`notebooks/`) corre todas las pruebas: Rust y Python, las dos suites, la A/B de JEPA (v1, apagada, v2 y sin atención) y el repaso de JEPA.
+- Otros modelos: el razonamiento que llega en el texto (`<think>…</think>`, o solo el cierre como en Qwen3) pasa a `reasoning_content`. Antes DeepSeek-R1, QwQ o Qwen3 podían cerrar la tarea con su razonamiento como respuesta, y JEPA y las conductas no lo veían.
+- Otros modelos: las llamadas que Mistral (`[TOOL_CALLS]`), Llama 3.x (`<|python_tag|>`, `<function=…>`) y Granite (`<|tool_call|>`) dejan en el texto se convierten en llamadas reales, solo si llegan hasta el final del mensaje y son a herramientas del catálogo. `parameters` vale como `arguments`.
+- Un llama.cpp con `--jinja` cuya plantilla sabe llamar herramientas usa herramientas nativas; antes solo el fork de Strata.
+- Un lote de escrituras con `path` o `file_path` en vez de `ruta` se descartaba entero salvo la primera; ahora se reparan los alias antes de armar el lote. Una escritura idéntica repetida en el mismo turno se aplica una vez.
+- La memoria del proceso compara sin tildes, como ya hacía la de SQLite: "edicion rapida" encuentra "edición rápida".
 - README de 394 a 82 líneas; el detalle pasó a `docs/detalle.md`.
-- En una VM Ubuntu sin GPU, con `--no-default-features`: 512 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
+- En una VM Ubuntu sin GPU, con `--no-default-features`: 519 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
 
 ## N38 — Conductas a erradicar y contraste entre LoRAs
 - `PolaridadConducta::{Construir, Erradicar}` y 4 anti-conductas (`erradicar_sobrediagnostico_auditoria`, `erradicar_pipe_enmascarador`, `erradicar_edicion_ciega`, `erradicar_paralisis_relectura`).

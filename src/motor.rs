@@ -253,6 +253,20 @@ fn cache_capacidades() -> &'static RwLock<MapaCapacidades> {
 
 /// Capacidades del motor para una configuración: usa lo sondeado una vez en la sesión si existe,
 /// o el perfil por defecto de la familia del motor.
+/// Si el `/props` de un llama.cpp acepta herramientas nativas: el fork de Strata lo anuncia con
+/// `strata_native_tools`, y el llama.cpp de siempre arrancado con `--jinja` con `chat_template_caps` cuando la plantilla del
+/// modelo sabe llamar herramientas (Llama 3.x, Mistral, Hermes, Qwen, Granite…). Sin esto cualquier modelo que no sea el
+/// de Strata quedaba en el contrato JSON en texto, que los modelos chicos siguen peor.
+fn llama_cpp_con_herramientas(props: &Value) -> bool {
+    [
+        "/capabilities/strata_native_tools",
+        "/chat_template_caps/supports_tool_calls",
+        "/chat_template_caps/supports_tools",
+    ]
+    .iter()
+    .any(|p| props.pointer(p).and_then(Value::as_bool) == Some(true))
+}
+
 pub fn capacidades_de_config(config: &MotorConfig) -> CapacidadesMotor {
     match config {
         MotorConfig::Polystrata { url, modelo } => {
@@ -412,11 +426,7 @@ impl Motor for MotorIntegrado {
                         }
                     } else {
                         caps.ventana_tokens = entero(&datos, "/default_generation_settings/n_ctx");
-                        if datos
-                            .pointer("/capabilities/strata_native_tools")
-                            .and_then(Value::as_bool)
-                            == Some(true)
-                        {
+                        if llama_cpp_con_herramientas(&datos) {
                             caps.herramientas_nativas = true;
                         }
                         if datos
@@ -576,12 +586,7 @@ impl Motor for MotorIntegrado {
                     {
                         caps.soporta_latente = true;
                     }
-                    if datos
-                        .pointer("/capabilities/strata_native_tools")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                        || prev_nativas == Some(true)
-                    {
+                    if llama_cpp_con_herramientas(&datos) || prev_nativas == Some(true) {
                         caps.herramientas_nativas = true;
                     }
                 }
@@ -1833,12 +1838,7 @@ fn extraer_respuesta_local(
         // sobrescritura de la misma ruta se descarta para que no se pisen. Las `editar_archivo`
         // sobre la misma ruta SÍ se permiten (ediciones sucesivas son el caso normal).
         let mut rutas_sobrescritas = std::collections::HashSet::<String>::new();
-        if primera_es_escritura
-            && let Some(r) = args["ruta"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
+        if primera_es_escritura && let Some(r) = ruta_de_escritura(&nombre, &args) {
             rutas_escritas.insert(r.to_owned());
             if nombre == "escribir_archivo" {
                 rutas_sobrescritas.insert(r.to_owned());
@@ -1848,7 +1848,11 @@ fn extraer_respuesta_local(
         // edición cuyo texto nuevo contiene al viejo duplicaría el cambio.
         let mut escrituras_vistas: Vec<(String, Value)> = Vec::new();
         if primera_es_escritura {
-            escrituras_vistas.push((nombre.clone(), args.clone()));
+            escrituras_vistas.push((
+                nombre.clone(),
+                crate::footguns::reparar_alias(&nombre, &args)
+                    .map_or_else(|| args.clone(), |(v, _)| v),
+            ));
         }
         let mut hay_bash_en_cola = false;
         let (mut en_cola, mut orden_cola, mut cola_lecturas, mut cola_escrituras, mut descartadas) =
@@ -1857,6 +1861,9 @@ fn extraer_respuesta_local(
             let Some((n, a, _, orden_l)) = interpretar_llamada(l, herramientas) else {
                 continue;
             };
+            // Los alias en inglés (`path`, `file_path`, `content`…) se reparan aquí, como hará el trabajador al
+            // ejecutarla: sin esto un lote de escrituras de un modelo que no usa `ruta` se descartaba entero.
+            let a = crate::footguns::reparar_alias(&n, &a).map_or(a, |(v, _)| v);
             let resumen = resumen_llamada(&n, &a);
             let lectura = SOLO_LECTURA.contains(&n.as_str()) && a.is_object();
             let escritura =
@@ -1879,13 +1886,13 @@ fn extraer_respuesta_local(
                     .iter()
                     .any(|(vn, va)| *vn == n && *va == a)
                 && en_cola.len() < MAX_EN_COLA
-                && let Some(ruta_dst) = a["ruta"].as_str().map(str::trim).filter(|s| !s.is_empty())
-                && !rutas_sobrescritas.contains(ruta_dst)
-                && !(n == "escribir_archivo" && rutas_escritas.contains(ruta_dst))
+                && let Some(ruta_dst) = ruta_de_escritura(&n, &a)
+                && !rutas_sobrescritas.contains(&ruta_dst)
+                && !(n == "escribir_archivo" && rutas_escritas.contains(&ruta_dst))
             {
-                rutas_escritas.insert(ruta_dst.to_owned());
+                rutas_escritas.insert(ruta_dst.clone());
                 if n == "escribir_archivo" {
-                    rutas_sobrescritas.insert(ruta_dst.to_owned());
+                    rutas_sobrescritas.insert(ruta_dst);
                 }
                 escrituras_vistas.push((n.clone(), a.clone()));
                 en_cola.push(Decision::Herramienta {
@@ -1956,6 +1963,16 @@ fn extraer_respuesta_local(
         orden_argumentos: Vec::new(),
         orden_argumentos_cola: Vec::new(),
     })
+}
+
+/// La ruta de una escritura, también si el modelo la nombró `path`, `file_path`…
+fn ruta_de_escritura(nombre: &str, args: &Value) -> Option<String> {
+    let reparados = crate::footguns::reparar_alias(nombre, args);
+    reparados.as_ref().map_or(args, |(v, _)| v)["ruta"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Nombre interno de la decisión que representa una respuesta cortada por `max_tokens`.
@@ -3329,6 +3346,23 @@ mod pruebas_escape_bucle {
 mod pruebas_ergonomia_modelos {
     use super::*;
 
+    #[test]
+    fn un_llama_cpp_con_plantilla_de_herramientas_usa_herramientas_nativas() {
+        assert!(llama_cpp_con_herramientas(
+            &json!({"capabilities": {"strata_native_tools": true}})
+        ));
+        assert!(llama_cpp_con_herramientas(
+            &json!({"chat_template_caps": {"supports_tools": true, "supports_tool_calls": true}})
+        ));
+        // Sin `--jinja` o con una plantilla que no sabe llamar herramientas, sigue el contrato JSON en texto.
+        assert!(!llama_cpp_con_herramientas(
+            &json!({"chat_template_caps": {"supports_tool_calls": false}})
+        ));
+        assert!(!llama_cpp_con_herramientas(
+            &json!({"default_generation_settings": {"n_ctx": 8192}})
+        ));
+    }
+
     fn catalogo_ergonomia() -> Vec<HerramientaNativa> {
         ["leer_archivo", "editar_archivo", "bash", "finalizar"]
             .iter()
@@ -3451,6 +3485,20 @@ mod pruebas_ergonomia_modelos {
             parsear(r#"{"name": "leer_archivo", "parameters": {"ruta": "a.rs"}}"#).unwrap(),
             Decision::Herramienta { ref nombre, .. } if nombre == "leer_archivo"
         ));
+    }
+
+    #[test]
+    fn un_lote_de_escrituras_con_path_en_ingles_no_se_descarta() {
+        let cat = catalogo_ergonomia();
+        let v = json!({"choices": [{"message": {"tool_calls": [
+            {"function": {"name": "editar_archivo", "arguments": r#"{"file_path":"a.rs","old_string":"x","new_string":"y"}"#}},
+            {"function": {"name": "editar_archivo", "arguments": r#"{"file_path":"b.rs","old_string":"x","new_string":"y"}"#}}
+        ]}}]});
+        let e = extraer_respuesta_local(&v, true, &cat).unwrap();
+        assert_eq!(e.en_cola.len(), 1, "{:?}", e.aviso);
+        assert!(
+            matches!(&e.en_cola[0], Decision::Herramienta { argumentos, .. } if argumentos["ruta"] == "b.rs")
+        );
     }
 
     #[test]
