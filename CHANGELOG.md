@@ -20,8 +20,11 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - Un llama.cpp con `--jinja` cuya plantilla sabe llamar herramientas usa herramientas nativas; antes solo el fork de Strata.
 - Un lote de escrituras con `path` o `file_path` en vez de `ruta` se descartaba entero salvo la primera; ahora se reparan los alias antes de armar el lote. Una escritura idéntica repetida en el mismo turno se aplica una vez.
 - La memoria del proceso compara sin tildes, como ya hacía la de SQLite: "edicion rapida" encuentra "edición rápida".
+- `oop::dialecto`: un `Dialecto` por familia de modelos (qwen, deepseek, mistral, llama, granite y uno genérico) lleva su razonamiento y sus llamadas a una sola forma. Cada familia acepta solo sus propias marcas; sumar un modelo es sumar su familia con sus pruebas.
+- Sin modelo indicado, el harness pregunta al servidor (`GET /models`) qué modelo sirve, en vez de asumir Qwen4. Antes, con otro modelo, JEPA y la experiencia aprendían a nombre de Qwen4 y se le aplicaba el perfil de Qwen4.
+- Cuaderno de Colab: cada modelo en su carpeta de Drive (`MyDrive/modelos/<id>/`, por defecto `qwen4-hpd8-auto`), con su propia tabla n-gram si la trae. Si falta un modelo, las A/B entre modelos se saltan solas y la A/B de JEPA corre con el que está.
 - README de 394 a 82 líneas; el detalle pasó a `docs/detalle.md`.
-- En una VM Ubuntu sin GPU, con `--no-default-features`: 519 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
+- En una VM Ubuntu sin GPU, con `--no-default-features`: 525 pruebas pasan, 1 falla por el entorno (registro de cargo sin red), 2 ignoradas.
 
 ## N38 — Conductas a erradicar y contraste entre LoRAs
 - `PolaridadConducta::{Construir, Erradicar}` y 4 anti-conductas (`erradicar_sobrediagnostico_auditoria`, `erradicar_pipe_enmascarador`, `erradicar_edicion_ciega`, `erradicar_paralisis_relectura`).
