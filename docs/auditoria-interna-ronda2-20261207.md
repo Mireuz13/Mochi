@@ -1,0 +1,76 @@
+# Auditoría Interna Ronda 2 — Bugs Reales Verificados y Resueltos en `harness-vivo` (2026-12-07)
+
+Hallazgos verificados línea por línea en el código actual (`src/`) y contrastados contra `54` trazas SQLite reales de `det8` y `cmp-*`. Agrupados en **4 lotes priorizados** por severidad real.
+
+> **Estado final (2026-12-07):** **43/43 grupos de bugs RESUELTOS Y VERIFICADOS** con pruebas de regresión dedicadas (`tests/auditoria_ronda2.rs` + pruebas unitarias en `trabajador.rs`, `contrato.rs`, `checkpoints.rs`, `progreso.rs`, `cierre.rs`, `contexto.rs`, `oop/herramientas.rs`, más `scripts/verificacion_formulas.py §F` F1–F6 VERIFICADO). Suite completa: **325/325 pruebas en verde, 0 advertencias de compilación**, binario release promovido en `target/release/harness-vivo` (`compuerta_gpu.py` ABIERTA).
+
+---
+
+## Lote 1 — Seguridad Crítica y Escape de Sandbox (7 bugs)
+
+| # | Sev | Ubicación | Bug real y reproducción |
+|---|---|---|---|
+| **S1** | **CRÍTICO** | `src/trabajador.rs:2707-2745` (`GuardiaContextoError`) | Corre en el **host** sobre cualquier salida `bash` (incluso exitosa) y lee archivos con `fs::read_to_string` comprobando solo `starts_with(&raiz)`, **sin** validar `herramientas::ruta`/`PROTEGIDAS_RE`. `printf '.env:4:1: error: x\n'` exfiltra 21 líneas del `.env`/`.key` real al modelo. |
+| **S2** | **CRÍTICO** | `src/trabajador.rs:1808-1842`, `src/herramientas.rs:159-192` | `aislamiento.rs` monta `.git` en `--ro-bind`, pero `escribir_archivo`/`editar_archivo` corren en el host y no bloquean `.git/hooks/*` ni `.git/config`, permitiendo sobrescribir `core.fsmonitor`/hooks (y `checkpoints.rs:607` salta `.git`, así que tampoco lo revierte). |
+| **S3** | **CRÍTICO** | `src/checkpoints.rs:660-698`, `380-388`, `518-526` | Si `src` es reemplazado por un symlink fuera del proyecto, `espejar` ejecuta `remove_file(&raiz.join(rel))` siguiendo el symlink intermedio y borra archivos externos en el host. Además borra antes de validar y propaga `Err` saltándose la restauración de `respaldo`. |
+| **S4** | **CRÍTICO** | `src/oop/herramientas.rs:1256-1402` (`PlantillaComandoAcotado`) | Ejecuta en host sin `bwrap`/`env_clear`; `validar_argumento_acotado` omite todo argumento que empiece con `'-'` (`diff --from-file=/etc/passwd`, `rg --pre=sh`, `git -C/etc`, `python3 -c...` vía `{{flag}}` o `-cCODE`); rutas inexistentes bajo symlink de directorio saltan `canonicalize()`; y `git`/`cargo`/`rustc`/`pytest` pueden declararse `solo_lectura=true`. |
+| **S5** | **ALTO** | `src/aislamiento.rs:247-274` | Al enmascarar `.git/`, si supera `10.000` entradas (trivial por `.git/objects/`) hace `break` y devuelve `Ok` (**fail-open**), dejando `.git/credentials` o `*.key` legibles dentro de `bwrap`. |
+| **S6** | **ALTO** | `src/herramientas.rs:1118-1211`, `src/interactivo.rs:579-612, 751-937`, `src/servidor.rs:827-833` | Bypasses de `bash_protegido` (`ls .ssh`, `source .env`, `dd if=~/.ssh/id_rsa`, `cat .e''nv`), bypass de confirmación MCP omitiendo `"argumentos"` (`Value::Null` no inyecta `__solo_lectura:false`), vetos con mayúsculas muertos en `ClasificadorEstandar`, `rm  -rf /` / `rm -fr /` burlan veto literal, y sandbox `/tmp` en `GestorProcesos` no enmascara `.env`/`*.key` ni `.git` RO. |
+| **S7** | **ALTO** | `src/contrato.rs:719-755, 1040-1049` | `ejemplos_http` no valida caracteres de `e.ruta` y `guion_programa` lo interpola dentro de comillas dobles bash (`"http://127.0.0.1:$P{}"`), permitiendo expansión `$var` / `$(cmd)` desde una SPEC. |
+
+---
+
+## Lote 2 — Caché KV, Corrección del Bucle y Cierres (12 bugs)
+
+| # | Sev | Ubicación | Bug real y reproducción |
+|---|---|---|---|
+| **K1** | **CRÍTICO** | `src/contexto.rs:861-938`, `src/experiencia.rs:362-377, 768-782` | **Invalidación garantizada de caché KV Paso 0 → Paso 1:** Paso 0 renderiza `vista = V` en memoria tras hacer `UPDATE vista=vista+1` en SQLite; Paso 1 re-lee SQLite y renderiza `vista = V+1`, cambiando `messages[0]` en el 100 % de tareas con `experiencia` activa. |
+| **K2** | **CRÍTICO** | `src/contexto.rs:2429-2443, 3002-3031` | `es_comprobacion` trata `python3 -c 'print(1)'`, `test -f Cargo.toml` o `bash -c 'ls'` como compilación/prueba verde, permitiendo cerrar código Rust roto tras un `cargo build` fallido y marcando errores abiertos como "resueltos". |
+| **K3** | **CRÍTICO** | `src/progreso.rs:50-66, 101-110` | `Racha::anotar` no limpia la nota `[harness] ... evento #<id>` añadida por `GuardiaRepeticionSalida`. Cada repetición de una búsqueda vacía trae un `#<id>` único, inserta en `self.textos`, retorna `nueva=true` y **resetea `sin_avance` y `bloqueos` a 0** (búsqueda estancada jamás dispara). |
+| **K4** | **ALTO** | `src/contexto.rs:565-572, 1235-1288, 3710-3720` *(confirmado en vivo en `ledger` id=68→71→75)* | `db.historial(&sesion.id, None, 64)` en `modo_nativo` expulsa de a uno eventos previos al `hito` al superar 64 eventos totales, invalidando 25K+ tokens de caché KV en pasos consecutivos. Además faltan tipos internos (`conocimiento`, `espera_hijo`, `recuperacion`, `control_*`, `cierre_sin_evidencia`) en el filtro de `messages[0]`. |
+| **K5** | **ALTO** | `src/contexto.rs:587-615` | Cuando `entrada` es `None` y `ini > 0`, `Some((ini, None, _)) if ini > 0 => ini.min(ids.len())` congela `ventana_inicio` para siempre (nunca aplica `VENTANA_TOPE_PASOS = 64`), desbordando el contexto. |
+| **K6** | **ALTO** | `src/trabajador.rs:615-640, 1541, 1584-1602` + `src/contexto.rs:2896-2907` | `comando_compilar` usa `head -30; true` y `salida_no_compila` no detecta `: error[` ni `error: failed to parse manifest`. Con ≥30 errores Rust, `paso_gracia` certifica `"[el proyecto compila]"` sobre código roto. |
+| **K7** | **ALTO** | `src/motor.rs:21, 635, 688, 906-908` | `leer_sse` aplica `MAX_RESPUESTA` (512 KiB) al tamaño crudo del stream SSE (~200 B/token), abortando respuestas válidas de ~2.000–2.800 tokens con `respuesta HTTP demasiado grande`. |
+| **K8** | **ALTO** | `src/motor.rs:494-501, 541-588` + `src/contexto/presupuesto.rs:248-263` | `MotorConfig::Local` con `strata_native_tools: true` solo tokeniza `e.prompt` en `contar_con_herramientas`, ignorando `sistema`, `herramientas` y `nativa.pasos` → HTTP 400 por desbordamiento de `n_ctx`. |
+| **K9** | **ALTO** | `src/trabajador.rs:441-457, 534, 602-718, 803-978, 1152-1176, 1847-1859` | (a) Cola `en_cola` paralela consume `paso_gracia` sin llamar al modelo y se pierde en cierre/recuperación/`llamadas[5..]`; (b) `circuit_breaker` no cuenta 5 retornos tempranos de bloqueo previo; (c) `guardia_final`/`cierre_oportuno` buscan `test result: ok` tras recortar salida a 8 KiB; (d) `escribir_archivo` con `"anexar": "true"` o `"append": true` trunca silenciosamente el archivo. |
+| **K10** | **ALTO** | `src/contexto.rs:2578-2639, 2785` + `src/cierre.rs:295-370, 408-526, 657-696` | (a) `escribe_con_script` trata `open('/tmp/grande.txt','w').write(...)` como edición del proyecto (confirmado en `hv-romanos`); (b) `verificar_citas_cierre` usa la clave `"evidencia"` desactivando `cierre_sin_evidencia`, no tiene tope de rechazos (bucle infinito con `PR#12`/`issue#42`), ignora rutas `docs/falso.pdf#p99` y cruza citas entre oraciones separadas por `.`; (c) `cierre_sin_evidencia` aprueba comandos alucinados que contengan `cargo test` como prefijo y rechaza bloques ```` ```bash\npytest\n``` ````. |
+| **K11** | **ALTO** | `src/herramientas.rs:126-204, 355-361, 554-576, 924` + `src/trabajador.rs:1764` | Panics con `HARNESS_VIVO_RUTAS_PROTEGIDAS='*[z-a]*'` y `leer_archivo` con `lineas = -1e30` (`i64::MIN` overflow); `listar` con `patron: "**"` recorre `target/` sin límite; `buscar` con `:` en carpeta salta post-filtro. |
+| **K12** | **ALTO** | `src/checkpoints.rs:390-395, 528-533, 626, 665` | `c.fecha >= fecha_ok` (resolución 1 s) puede revertir el arreglo que hizo pasar la prueba verde del mismo segundo; corte arbitrario de 64 MiB en `archivos_proyecto` puede borrar archivos intactos al espejar. |
+
+---
+
+## Lote 3 — Módulos OOP Nuevos (`oop/herramientas.rs`, `oop/adaptacion.rs`) y Núcleo OOP (`modelo`, `nucleo`, `jepa`, `latente`, `harness`) (12 bugs)
+
+| # | Sev | Ubicación | Bug real y reproducción |
+|---|---|---|---|
+| **O1** | **ALTO** | `src/oop/herramientas.rs:1400-1438` | `HerramientaComandoAcotado`: sin `process_group(0)`/`kill(-pgid)`, un nieto que herede pipes bloquea `h_out.join()` indefinidamente al vencer timeout; `read_to_end` sin cota de bytes permite OOM. |
+| **O2** | **ALTO** | `src/oop/herramientas.rs:1045-1067, 1198-1234, 1651-1716, 1838, 1916-1976` | (a) `listar` acepta `patron: "../../../etc/*"` escapando del proyecto; (b) `leer_archivo` declara `inicio`/`limite` pero `herramientas.rs` lee `desde`/`lineas` (paginación ignorada); (c) `FabricaCajas` permite sobrescribir `"codigo_lectura"` con una caja mutante y `fabrica_cajas` bloquea sus propias acciones de lectura en contexto `solo_lectura`. |
+| **O3** | **MEDIO/ALTO** | `src/oop/herramientas.rs:401-410, 456-547, 1497-1554, 1998-2045` | `PlantillaMacro` permite bomba exponencial DAG ($8^{10}$), ignora filtros personalizados de la caja y convierte tipos no-string a string en interpolación; `FiltroAlias` falla con `Value::Null`; `PiezaComoHerramienta` falla con `"null"` (cuando el endpoint omite `argumentos`). |
+| **O4** | **ALTO** | `src/oop/adaptacion.rs:489-573` | Carrera en persistencia: `.json.tmp.<PID>` colisiona entre hilos del mismo proceso; soltar el lock antes de `guardar_atomico` causa *lost updates* y resurrección tras `reiniciar_perfil`; `modular` machaca en cache miss. |
+| **O5** | **ALTO** | `src/oop/adaptacion.rs:315-339` | `1e200` pasa `.is_finite()`, desborda `v*v` a `inf`, `inf - inf = NaN`, `NaN.clamp(...) = NaN` envenena permanentemente `delta_l` y corrompe el JSON en disco (`null`). |
+| **O6** | **ALTO** | `src/oop/adaptacion.rs:191-298` | `decaer_horas` reduce `K(M_t)` pero no `delta_l`, haciendo que `peso_mdl` salte de `0.0` a `> 0.1` solo por inactividad; inconsistencia `tau <= 0.0` entre `decaer_horas` (`0.0`) y `proyectar_salida` (`1.0`). |
+| **O7** | **ALTO** | `src/oop/adaptacion.rs:30-57, 276-279, 361` | Colisión silenciosa de claves en `sanear_clave` (`"José"` == `"Josá"`, modelos > 64 chars truncados) sin sufijo hash; timestamps fuera de orden retroceden `ultimo_ts_seg` y provocan olvido falso de 24 h. |
+| **O8** | **ALTO** | `src/oop/modelo.rs:158-167` | `ctx.max(presupuesto_contexto)` anula el `.min()` anterior e ignora el límite `caps.ventana_tokens` del motor. |
+| **O9** | **ALTO** | `src/oop/nucleo.rs:264, 376, 510, 539, 657, 877, 1072, 1475-1898` | `NaN` atraviesa `.clamp()` y `f64::total_cmp` elige `+NaN` como ganador; `NaN` en `ciclo.json` causa borrado silencioso del historial en recarga; reversa sin `.prev.json` hereda otro modelo; escrituras de `modelo-*.json` no atómicas. |
+| **O10** | **ALTO** | `src/oop/jepa.rs:595-607, 782-848, 1060, 1173, 1304, 1444-1492` | `max_pasos as u16` divide por 0 en múltiplos de 65.536; `HARNESS_VIVO_JEPA_LR=NaN` corrompe `cabeza_laplace.json`; `usa_z_previo()` rompe lazy-loading ONNX y fuerza O(N) inferencias. |
+| **O11** | **MEDIO** | `src/oop/harness.rs:331-368`, `src/oop/memoria.rs:389`, `src/oop/selector.rs:142` | Brecha anti-TOCTOU en `sigue_vigente` (omite ámbito/contenido); `SelectorAdaptativo` degrada paradójicamente a `R0Mecanico` cuando la relevancia del recuerdo cae entre `0.35` y `umbral_confianza`. |
+| **O12** | **MEDIO** | `src/oop/latente.rs:82-119` | `afecta_prefijo()` no filtra `alpha.abs() > 1e-6` (contradiciendo `huella_prefijo()`); `a_valor_polystrata()` serializa `alpha` no finito como `null`. |
+
+---
+
+## Lote 4 — Servidor, Concurrencia MCP/Procesos, Orquestador, Contrato y Persistencia (12 bugs)
+
+| # | Sev | Ubicación | Bug real y reproducción |
+|---|---|---|---|
+| **M1** | **ALTO** | `src/interactivo.rs:315-326, 415-476, 500-532`, `src/servidor.rs:768, 1255-1290` | `unsafe libc::kill(-pid, SIGKILL)` en `detener()` tras proceso ya recolectado (riesgo de PID reutilizado); `esperar()` ejecuta `unir_hilos()` reteniendo el mutex global `self.procesos` (congelando `/health` y todo el servidor por nietos); handlers `async` bloquean Tokio sin `spawn_blocking`; TOCTOU en `max_procesos`. |
+| **M2** | **ALTO** | `src/mcp.rs:111-154, 187, 437-473`, `src/servidor.rs:765, 1354` | `RegistroMcp` retiene `Mutex` global durante I/O síncrono de hasta 300 s (bloqueando otros servidores MCP y `/health`); panic si `plazo_s` es `NaN`; sin `process_group(0)` ni cota en `read_until`. |
+| **M3** | **ALTO** | `src/servidor.rs:400-413, 946-1054` | Dos `POST /api/sesiones/S/mensajes` concurrentes devuelven HTTP `200 OK` ("turno completado") para el 2.º mientras dejan su tarea huérfana en `en_cola`; `BusEventos::suscribir` fuga canales sin poda. |
+| **M4** | **ALTO** | `src/orquestador.rs:873-886, 1019-1197`, `src/persistencia.rs:330, 532-608` | `ejecutar_plan` aborta oleada ante 1 fallo transitorio/backoff (`activos == 3`); `delegar_especialista` falla siempre en la 2.ª llamada con `solo_lectura: false` bajo padre sin `bash`; `SPEC_PLAN.md` sigue symlinks fuera del proyecto y escribe en perfiles solo lectura. |
+| **M5** | **ALTO** | `src/contrato.rs:85-113, 308-363, 438-471, 558-583, 666-917` | Flags booleanos con default reciben argumento espurio (`--verbose false`); `PYTHONPATH=./src` y `timeout 30s` / `timeout -s TERM 30` rompen detección; `detectar_programa` elige `test_*.py`; `Cargo.toml` con comentario inline rompe script bash; `posts_sin_cuerpo` y `gets_200` producen falsos rechazos. |
+| **M6** | **ALTO** | `src/experiencia.rs:48, 101, 186-207, 380-476, 1219, 1548-1560` + `src/trabajador.rs:1478` | Deduplicación de `nota_reactiva` siempre `false` (`\n` vs `\\n` en JSON); migraciones y `guardar` sin transacción SQLite; crédito `ayudo=true` falso en tareas fallidas; `"SPEC.md"` hardcodeado falla con `spec.md`. |
+| **M7** | **MEDIO** | `src/motor.rs:926, 1072, 1315, 1407-1532, 1591` | `extraer_tool_call_xml` falla si el contenido incluye `<tool_call>` o `</parameter>` o `<function=finalizar>`; `comando.*` invertido; `ruta_cortada` aborta prematuramente; `as_u64() as u32` trunca `esperar_segundos`; EOF limpio en SSE se trata como `"stop"`. |
+| **M8** | **MEDIO** | `src/footguns.rs:210-218, 289-396` + `src/trabajador.rs:793, 889, 980-993` | `texto_argumentos` oculta `patron`/`contenido` si existe `ruta`; detectores de bucle/relectura cuentan eventos fallidos; `cierre_oportuno` bloquea `cargo test` tras editar `Cargo.toml`; `aviso_footgun` pisa aviso de alias y `Reparar` no recalcula `huella`. |
+| **M9** | **MEDIO** | `src/reparar.rs:173-199, 309-340` | `escapar_comillas`/`hay_otra_clave` fallan con `\\"`; `hay_otra_clave` rompe comandos `bash` con JSON interno (`curl -d '{"a":1,"b":2}'`); `FICHA.replace_all` borra `<|...|>` dentro del comando. |
+| **M10** | **MEDIO** | `src/persistencia.rs:966-991` | `Almacen::historial` pasa `consulta` cruda a `eventos_fts MATCH ?` sin `consulta_fts` → error SQLite con `foo-bar`, `err:1` o comillas. |
+| **M11** | **MEDIO** | `src/cuaderno.rs:44-77, 114-159` | `"reemplazar"` permite crear entradas duplicadas que quedan permanentemente inborrables/ineditables; falta transacción SQLite. |
+| **M12** | **MEDIO** | `src/main.rs:525-558, 718-745` | `Comando::Servir` valida y luego descarta `--memoria-onnx`/`--memoria-umbral`; `avisar_cambios` fuga descriptor `inotify`. |

@@ -1,0 +1,20 @@
+# Copiar a ~/.config/harness-vivo/worker.conf (lo lee deploy/harness-vivo.service) y ajustar las rutas.
+# La capa de usuario (experiencia y núcleo) vive en la carpeta de datos, nunca en el repo (docs/mvp.md).
+
+# Modelos ONNX del sistema 1 (Laya) y de la memoria (E5).
+#HARNESS_VIVO_LAYA_ONNX=/ruta/a/laya.onnx
+#HARNESS_VIVO_MEMORIA_ONNX=/ruta/a/e5.onnx
+
+# Experiencia entre tareas (alcance usuario y modelo) y habilidad que escribe el modelo.
+HARNESS_VIVO_EXPERIENCIA=/home/USUARIO/.local/share/harness-vivo/experiencia.sqlite
+
+# Capa de aprendizaje: el worker anota decisiones y reentrena la cabeza del tope cada 30 fallos o 5 tareas.
+HARNESS_VIVO_NUCLEO=/home/USUARIO/.local/share/harness-vivo/nucleo
+# Exploración de la cabeza del tope (por omisión 0,1 sin modelo entrenado; luego la del modelo).
+#HARNESS_VIVO_NUCLEO_EXPLORACION=0.1
+
+# Mejoras experimentales a encender (fuera del MVP hasta probarlas aisladas; ver docs/mvp.md).
+#HARNESS_VIVO_ACTIVAR=
+
+# Mejoras a apagar, separadas por comas (ver src/mejoras.rs).
+#HARNESS_VIVO_DESACTIVAR=

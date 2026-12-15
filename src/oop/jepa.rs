@@ -1,0 +1,1027 @@
+//! JEPA (`nucleo_jepa`): mira los últimos 6 pasos de una tarea y anticipa cómo irán los 6 siguientes.
+//!
+//! * Ve 18 números por paso (errores, cortes, copias, lecturas…), nunca texto.
+//! * Una red chica (Conv1D + MLP, entrenada con LeJEPA/SIGReg) lleva la ventana a un vector de 32 y predice el de 3
+//!   pasos después; una cabeza de Laplace le pone probabilidad a cada régimen. Corre en Rust, menos de 0,1 ms.
+//! * [`super::adaptador_regimen`] corrige esa probabilidad para el modelo en uso con lo que pasa de verdad en cada tarea.
+//! * Sirve para una cosa: desde que avisa un bucle, los razonamientos largos de esa tarea vuelven al modelo solo con su
+//!   conclusión ([`super::razonamiento_historial`]). Verlos enteros es lo que lo hace repetirlos.
+//!
+//! Los pesos salen de `scripts/jepa_nucleo_entrenar.py`, entrenado con las señales que exporta este mismo código
+//! ([`super::jepa_trazas`]). Historia de lo que se probó y se quitó (avisos al modelo, ONNX, cabeza por modelo): `docs/mvp.md`.
+
+use super::adaptador_regimen::{EstadoAdaptador, VentanaObservada, softmax};
+use super::razonamiento_historial::{YaPensado, cortado};
+use crate::{
+    footguns,
+    persistencia::Almacen,
+    tipos::{Evento, Tarea},
+};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::OnceLock};
+
+/// Carpeta con otros pesos (`pesos_mundo.json` y `cabeza_laplace.json`) en vez de los que trae el binario.
+pub const ENV_JEPA: &str = "HARNESS_VIVO_JEPA_ONNX";
+/// Pasos que ve la red.
+pub const VENTANA_JEPA: usize = 6;
+pub const DIM_OBSERVACION: usize = 18;
+pub const DIM_LATENTE: usize = 32;
+pub const NUM_REGIMENES: usize = 4;
+/// Pasos futuros que resume la etiqueta de cada ventana.
+const HORIZONTE: usize = 6;
+/// Con cuántos pasos de futuro, al menos, se aprende de una ventana.
+const FUTURO_MINIMO: usize = 3;
+/// Tokens pensados desde los que un corte cuenta como dar vueltas: con un tope chico cualquiera llega al tope.
+const CORTE_LARGO: u64 = 1024;
+/// Probabilidad de bucle desde la que JEPA actúa.
+pub const UMBRAL_BUCLE: f64 = 0.5;
+
+/// Las 18 señales de cada paso, en el orden que usa `jepa_nucleo_entrenar.py`.
+pub const NOMBRES_OBSERVACION: [&str; DIM_OBSERVACION] = [
+    "errores_abiertos",
+    "intentos_mismo_error",
+    "pruebas_fallan",
+    "cambios_sin_comprobar",
+    "repeticiones_6",
+    "cortes_6",
+    "rechazos_cierre",
+    "fraccion_pasos",
+    "ultima_fallo",
+    "nunca_comprobo",
+    "pasos_sin_editar",
+    "kv_hit_ratio",
+    "tok_salida_norm",
+    "tok_entrada_norm",
+    "delta_retiros",
+    "es_lectura",
+    "es_edicion",
+    "es_compilacion",
+];
+
+/// Cómo van los pasos de una tarea.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegimenTrayectoria {
+    AvanceSano = 0,
+    ParalisisLectura = 1,
+    /// Piensa hasta el tope o copia lo que ya pensó.
+    BucleCortes = 2,
+    AtascadoCompilacion = 3,
+}
+
+impl RegimenTrayectoria {
+    pub const TODOS: [Self; NUM_REGIMENES] = [
+        Self::AvanceSano,
+        Self::ParalisisLectura,
+        Self::BucleCortes,
+        Self::AtascadoCompilacion,
+    ];
+
+    pub fn indice(self) -> usize {
+        self as usize
+    }
+}
+
+/// Las 18 señales de un paso.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObservacionPasoJepa {
+    pub rasgos: [f32; DIM_OBSERVACION],
+}
+
+/// Qué pasó en un paso, para etiquetar el régimen futuro (misma regla que `scripts/jepa_nucleo_entrenar.py`).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct BanderasPaso {
+    /// Pensó hasta el tope, copió lo que ya había pensado o se le cortó la respuesta.
+    pub es_corte: bool,
+    pub es_edicion: bool,
+    pub es_lectura: bool,
+    pub es_comp: bool,
+    pub es_fallo: bool,
+    pub errores_abiertos: u32,
+}
+
+/// Toda la trayectoria de una tarea: una observación (18 rasgos) y sus banderas por paso de herramienta.
+pub fn secuencia_desde_eventos(
+    eventos: &[Evento],
+    max_pasos: u32,
+) -> Vec<(ObservacionPasoJepa, BanderasPaso)> {
+    // O10: evitar truncamiento `as u16` que dividía por 0 en múltiplos de 65.536.
+    let max_p = max_pasos.max(1) as f32;
+    let mut paso = 0u32;
+    let mut pasos_sin_editar = 0u32;
+    let mut cambios_sin_comprobar = 0u32;
+    let mut nunca_comprobo = true;
+    let mut rechazos_cierre = 0u32;
+    let mut errores_abiertos = 0u32;
+    let mut intentos_mismo_error = 0u32;
+    let mut pruebas_fallan = false;
+    let mut prev_ventana = 0u64;
+    let mut ultimos_cortes: Vec<bool> = Vec::new();
+    let mut ultimas_huellas: Vec<String> = Vec::new();
+    let mut pensado = YaPensado::default();
+    let mut gira = false;
+
+    let mut kv_ratio = 0.0f32;
+    let mut tok_out = 0.0f32;
+    let mut tok_in = 0.0f32;
+    let mut delta_retiro = 0.0f32;
+
+    let mut observaciones = Vec::new();
+    for ev in eventos {
+        let Ok(v) = serde_json::from_str::<Value>(&ev.contenido) else {
+            continue;
+        };
+        match ev.tipo.as_str() {
+            "decision" => {
+                let vi = v["ventana_inicio"].as_u64().unwrap_or(0);
+                delta_retiro = if vi > prev_ventana { 1.0 } else { 0.0 };
+                prev_ventana = vi;
+                let er = v["ajuste_modelo"]["entrada_reportada"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                let ec = v["ajuste_modelo"]["entrada_cache"].as_f64().unwrap_or(0.0);
+                let sr = v["ajuste_modelo"]["salida_reportada"]
+                    .as_f64()
+                    .unwrap_or(0.0);
+                // En modo determinista ignorar la caché KV del servidor (depende de corridas previas).
+                kv_ratio = if crate::mejoras::determinista() {
+                    0.0
+                } else if er > 0.0 {
+                    (ec / er).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                tok_out = ((sr.max(0.0) + 1.0).ln() / 10.0) as f32;
+                tok_in = (er / 36_000.0).clamp(0.0, 2.0) as f32;
+                let razon = v["razonamiento_paso"].as_str().unwrap_or_default();
+                let largo = v["ajuste_modelo"]["razonamiento_reportado"]
+                    .as_u64()
+                    .is_none_or(|n| n > CORTE_LARGO);
+                gira = (largo && cortado(razon)) || pensado.es_copia(razon);
+                pensado.agregar(razon);
+            }
+            "cierre_sin_comprobar" => {
+                rechazos_cierre = rechazos_cierre.saturating_add(1);
+            }
+            "herramienta" | "fallo_herramienta" => {
+                // Los bloqueos previos del harness (`comprobacion_redundante`, `freno_lectura`,
+                // `repeticion_consecutiva`, `ciclo_alternante`, `footgun`) no ejecutaron la llamada
+                // y no deben inflar pasos ni simular compilaciones fallidas en la ventana JEPA.
+                if ev.tipo == "fallo_herramienta"
+                    && crate::contexto::es_bloqueo_previo_sin_ejecutar(&v)
+                {
+                    continue;
+                }
+                paso = paso.saturating_add(1);
+                let es_fallo = ev.tipo == "fallo_herramienta";
+                let nom = v["nombre"].as_str().unwrap_or("");
+                let args = &v["argumentos"];
+                // Un modelo en bucle casi nunca corta la respuesta: piensa hasta el tope o copia lo que ya pensó
+                // (2026-12-13: 28 % de los pasos reales, que JEPA no veía). Cuenta una vez por decisión.
+                let cortada = es_fallo && v["motivo"].as_str() == Some("respuesta_cortada");
+                let es_corte = std::mem::take(&mut gira) || cortada;
+                let es_edicion = !es_fallo && crate::contexto::cambia_codigo(nom, args);
+                let es_lectura = !cortada && footguns::es_solo_lectura(nom, args);
+                let es_comp = footguns::es_comando_build_o_test(nom, args);
+
+                if es_edicion {
+                    pasos_sin_editar = 0;
+                    cambios_sin_comprobar = cambios_sin_comprobar.saturating_add(1);
+                } else {
+                    pasos_sin_editar = pasos_sin_editar.saturating_add(1);
+                }
+
+                if es_comp {
+                    nunca_comprobo = false;
+                    cambios_sin_comprobar = 0;
+                    let texto = v["salida"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| v["error"].as_str())
+                        .unwrap_or("");
+                    let comp = crate::contexto::leer_comprobacion(texto);
+                    if comp.errores > 0 {
+                        intentos_mismo_error = if errores_abiertos > 0 {
+                            intentos_mismo_error.saturating_add(1)
+                        } else {
+                            1
+                        };
+                        errores_abiertos = comp.errores as u32;
+                    } else if !es_fallo {
+                        errores_abiertos = 0;
+                        intentos_mismo_error = 0;
+                    }
+                    pruebas_fallan = comp.fallan > 0;
+                }
+
+                ultimos_cortes.push(es_corte);
+                if ultimos_cortes.len() > 6 {
+                    ultimos_cortes.remove(0);
+                }
+                let cortes_6 = ultimos_cortes.iter().filter(|&&c| c).count() as f32;
+
+                let huella = v["huella"].as_str().unwrap_or("").to_owned();
+                let repeticiones_6 = if huella.is_empty() {
+                    0.0
+                } else {
+                    ultimas_huellas.iter().filter(|h| **h == huella).count() as f32
+                };
+                ultimas_huellas.push(huella);
+                if ultimas_huellas.len() > 6 {
+                    ultimas_huellas.remove(0);
+                }
+
+                let rasgos = [
+                    (f32::from(errores_abiertos.min(200) as u16) + 1.0).ln() / 3.0,
+                    (f32::from(intentos_mismo_error.min(50) as u16) + 1.0).ln() / 2.5,
+                    if pruebas_fallan { 1.0 } else { 0.0 },
+                    (f32::from(cambios_sin_comprobar.min(20) as u16) + 1.0).ln() / 2.5,
+                    (repeticiones_6 / 4.0).clamp(0.0, 2.0),
+                    (cortes_6 / 3.0).clamp(0.0, 2.0),
+                    (f32::from(rechazos_cierre.min(10) as u16) / 3.0).clamp(0.0, 2.0),
+                    (paso as f32 / max_p).clamp(0.0, 1.0),
+                    if es_fallo { 1.0 } else { 0.0 },
+                    if nunca_comprobo { 1.0 } else { 0.0 },
+                    ((pasos_sin_editar as f32 + 1.0).ln() / 3.0).clamp(0.0, 2.0),
+                    kv_ratio,
+                    tok_out,
+                    tok_in,
+                    delta_retiro,
+                    if es_lectura { 1.0 } else { 0.0 },
+                    if es_edicion { 1.0 } else { 0.0 },
+                    if es_comp { 1.0 } else { 0.0 },
+                ];
+                observaciones.push((
+                    ObservacionPasoJepa { rasgos },
+                    BanderasPaso {
+                        es_corte,
+                        es_edicion,
+                        es_lectura,
+                        es_comp,
+                        es_fallo,
+                        errores_abiertos,
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
+    observaciones
+}
+
+/// Régimen que de verdad hubo en los [`HORIZONTE`] pasos siguientes a `idx` (misma regla que el entrenador).
+pub fn etiquetar_regimen_futuro(seq: &[BanderasPaso], idx: usize) -> RegimenTrayectoria {
+    let fin = (idx + 1 + HORIZONTE).min(seq.len());
+    let futuro = if idx + 1 < fin {
+        &seq[idx + 1..fin]
+    } else {
+        &[][..]
+    };
+    if futuro.is_empty() {
+        return RegimenTrayectoria::AvanceSano;
+    }
+    if futuro.iter().filter(|p| p.es_corte).count() >= 2 {
+        return RegimenTrayectoria::BucleCortes;
+    }
+    let ediciones = futuro.iter().filter(|p| p.es_edicion).count();
+    let lecturas = futuro.iter().filter(|p| p.es_lectura).count();
+    if ediciones == 0 && lecturas >= 4.max(futuro.len().saturating_sub(1)) {
+        return RegimenTrayectoria::ParalisisLectura;
+    }
+    let persistentes = futuro
+        .iter()
+        .filter(|p| p.errores_abiertos > 0 || (p.es_comp && p.es_fallo))
+        .count();
+    if persistentes >= 3 {
+        return RegimenTrayectoria::AtascadoCompilacion;
+    }
+    RegimenTrayectoria::AvanceSano
+}
+
+type Matriz<T> = Vec<Vec<T>>;
+
+/// La red: Conv1D, codificador y predictor (`pesos_mundo.json`).
+#[derive(Debug, Clone, Deserialize)]
+struct RedMundo {
+    conv_weight: Vec<Matriz<f32>>, // [canales][DIM_OBSERVACION][3]
+    conv_bias: Vec<f32>,
+    enc1_weight: Matriz<f32>,
+    enc1_bias: Vec<f32>,
+    enc2_weight: Matriz<f32>,
+    enc2_bias: Vec<f32>,
+    pred1_weight: Matriz<f32>,
+    pred1_bias: Vec<f32>,
+    pred2_weight: Matriz<f32>,
+    pred2_bias: Vec<f32>,
+}
+
+fn forma<T>(pesos: &Matriz<T>, filas: usize, columnas: usize) -> bool {
+    pesos.len() == filas && pesos.iter().all(|f| f.len() == columnas)
+}
+
+fn lineal(w: &Matriz<f32>, b: &[f32], x: &[f32]) -> Vec<f32> {
+    w.iter()
+        .zip(b)
+        .map(|(fila, &sesgo)| sesgo + fila.iter().zip(x).map(|(&wi, &xi)| wi * xi).sum::<f32>())
+        .collect()
+}
+
+fn relu(v: Vec<f32>) -> Vec<f32> {
+    v.into_iter().map(|x| x.max(0.0)).collect()
+}
+
+impl RedMundo {
+    fn valida(&self) -> bool {
+        let (canales, e, p) = (
+            self.conv_bias.len(),
+            self.enc1_bias.len(),
+            self.pred1_bias.len(),
+        );
+        self.conv_weight.len() == canales
+            && self
+                .conv_weight
+                .iter()
+                .all(|c| forma(c, DIM_OBSERVACION, 3))
+            && forma(&self.enc1_weight, e, canales * 2)
+            && forma(&self.enc2_weight, DIM_LATENTE, e)
+            && self.enc2_bias.len() == DIM_LATENTE
+            && forma(&self.pred1_weight, p, DIM_LATENTE)
+            && forma(&self.pred2_weight, DIM_LATENTE, p)
+            && self.pred2_bias.len() == DIM_LATENTE
+    }
+
+    /// El vector que la red espera ver tres pasos después de `ventana`.
+    fn futuro(&self, ventana: &[ObservacionPasoJepa]) -> Vec<f32> {
+        let mut seq = [[0.0f32; DIM_OBSERVACION]; VENTANA_JEPA];
+        let inicio = VENTANA_JEPA.saturating_sub(ventana.len());
+        let copia = ventana.len().min(VENTANA_JEPA);
+        let offset_src = ventana.len().saturating_sub(VENTANA_JEPA);
+        for t in 0..copia {
+            seq[inicio + t] = ventana[offset_src + t].rasgos;
+        }
+        let canales = self.conv_bias.len();
+        let mut h = vec![vec![0.0f32; VENTANA_JEPA]; canales];
+        for (c, fila_h) in h.iter_mut().enumerate() {
+            for (t, celda) in fila_h.iter_mut().enumerate() {
+                let mut acc = self.conv_bias[c];
+                for (ic, pesos_ic) in self.conv_weight[c].iter().enumerate().take(DIM_OBSERVACION) {
+                    for (k, &w_k) in pesos_ic.iter().enumerate().take(3) {
+                        let pos = t as isize + k as isize - 1;
+                        if (0..VENTANA_JEPA as isize).contains(&pos) {
+                            acc += w_k * seq[pos as usize][ic];
+                        }
+                    }
+                }
+                *celda = acc.max(0.0);
+            }
+        }
+        let mut pooled = Vec::with_capacity(canales * 2);
+        for fila in &h {
+            pooled.push(fila[VENTANA_JEPA - 1]);
+        }
+        for fila in &h {
+            pooled.push(fila.iter().sum::<f32>() / VENTANA_JEPA as f32);
+        }
+        let z = lineal(
+            &self.enc2_weight,
+            &self.enc2_bias,
+            &relu(lineal(&self.enc1_weight, &self.enc1_bias, &pooled)),
+        );
+        let cambio = lineal(
+            &self.pred2_weight,
+            &self.pred2_bias,
+            &relu(lineal(&self.pred1_weight, &self.pred1_bias, &z)),
+        );
+        z.iter().zip(&cambio).map(|(a, b)| a + b).collect()
+    }
+}
+
+/// Probabilidad de cada régimen para los próximos pasos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrediccionRegimen {
+    pub regimen: RegimenTrayectoria,
+    pub probabilidades: [f64; NUM_REGIMENES],
+}
+
+impl PrediccionRegimen {
+    pub fn de(probabilidades: [f64; NUM_REGIMENES]) -> Self {
+        let mejor = (0..NUM_REGIMENES).fold(0, |m, c| {
+            if probabilidades[c] > probabilidades[m] {
+                c
+            } else {
+                m
+            }
+        });
+        Self {
+            regimen: RegimenTrayectoria::TODOS[mejor],
+            probabilidades,
+        }
+    }
+
+    pub fn viene_bucle(&self) -> bool {
+        self.probabilidades[RegimenTrayectoria::BucleCortes.indice()] >= UMBRAL_BUCLE
+    }
+}
+
+/// Clasificador lineal con varianza de Laplace sobre el vector de la red (`cabeza_laplace.json`).
+#[derive(Debug, Clone, Deserialize)]
+struct CabezaLaplace {
+    /// Una fila por régimen: [`DIM_LATENTE`] pesos y el término fijo.
+    pesos: Matriz<f64>,
+    precision_diag: Matriz<f64>,
+    kappa_laplace: f64,
+    /// SHA-256 del `pesos_mundo.json` con que se entrenó: con otra red sus pesos no significan nada.
+    #[serde(default)]
+    world_sha256: String,
+}
+
+impl CabezaLaplace {
+    fn valida(&self) -> bool {
+        forma(&self.pesos, NUM_REGIMENES, DIM_LATENTE + 1)
+            && forma(&self.precision_diag, NUM_REGIMENES, DIM_LATENTE + 1)
+            && self.precision_diag.iter().flatten().all(|p| *p > 0.0)
+            && self.kappa_laplace >= 0.0
+    }
+
+    /// Donde la cabeza vio pocos datos la varianza es alta y la probabilidad se acerca al reparto parejo
+    /// (aproximación probit de MacKay: logit / √(1 + κ·varianza)).
+    fn predecir(&self, z: &[f32]) -> PrediccionRegimen {
+        let x: Vec<f64> = z.iter().map(|v| f64::from(*v)).chain([1.0]).collect();
+        PrediccionRegimen::de(softmax(std::array::from_fn(|c| {
+            let punto: f64 = self.pesos[c].iter().zip(&x).map(|(w, x)| w * x).sum();
+            let varianza: f64 = self.precision_diag[c]
+                .iter()
+                .zip(&x)
+                .map(|(p, x)| x * x / p)
+                .sum();
+            punto / (1.0 + self.kappa_laplace * varianza).sqrt()
+        })))
+    }
+}
+
+fn sha256(texto: &str) -> String {
+    hex::encode(Sha256::digest(texto))
+}
+
+/// La red con su cabeza.
+pub struct NucleoJepa {
+    mundo: RedMundo,
+    cabeza: CabezaLaplace,
+    /// SHA-256 de la cabeza (que incluye el de su red): identifica los pesos para el adaptador.
+    huella: String,
+}
+
+impl NucleoJepa {
+    pub fn leer(mundo: &str, cabeza: &str) -> Result<Self> {
+        let nucleo = Self {
+            huella: sha256(cabeza),
+            mundo: serde_json::from_str(mundo)?,
+            cabeza: serde_json::from_str(cabeza)?,
+        };
+        ensure!(
+            nucleo.mundo.valida() && nucleo.cabeza.valida(),
+            "los pesos no tienen la forma esperada"
+        );
+        ensure!(
+            nucleo.cabeza.world_sha256 == sha256(mundo),
+            "la cabeza se entrenó con otra red"
+        );
+        Ok(nucleo)
+    }
+
+    pub fn de_carpeta(dir: &Path) -> Result<Self> {
+        let texto = |n: &str| {
+            std::fs::read_to_string(dir.join(n)).with_context(|| format!("no pude leer {n}"))
+        };
+        Self::leer(&texto("pesos_mundo.json")?, &texto("cabeza_laplace.json")?)
+            .with_context(|| format!("pesos de {}", dir.display()))
+    }
+
+    /// Los pesos que trae el binario.
+    pub fn base() -> Self {
+        Self::leer(
+            include_str!("../../assets/jepa-base/pesos_mundo.json"),
+            include_str!("../../assets/jepa-base/cabeza_laplace.json"),
+        )
+        .expect("los pesos JEPA del binario son válidos")
+    }
+
+    pub fn vigente() -> &'static Self {
+        static NUCLEO: OnceLock<NucleoJepa> = OnceLock::new();
+        NUCLEO.get_or_init(|| {
+            let Some(dir) = std::env::var_os(ENV_JEPA).filter(|v| !v.is_empty()) else {
+                return Self::base();
+            };
+            Self::de_carpeta(Path::new(&dir)).unwrap_or_else(|e| {
+                eprintln!("harness-vivo: JEPA sigue con los pesos del binario: {e:#}");
+                Self::base()
+            })
+        })
+    }
+
+    /// Predicción para los pasos que siguen a `ventana` (los últimos [`VENTANA_JEPA`]), sin adaptar al modelo.
+    pub fn predecir(&self, ventana: &[ObservacionPasoJepa]) -> PrediccionRegimen {
+        self.cabeza.predecir(&self.mundo.futuro(ventana))
+    }
+
+    /// Cada ventana de una tarea terminada, con lo que la red predijo y lo que pasó de verdad. Incluye los pasos en que
+    /// JEPA actuó: si actuar funciona los bucles escasean, el adaptador baja su probabilidad y JEPA actúa menos.
+    fn ventanas_observadas(
+        &self,
+        pasos: &[(ObservacionPasoJepa, BanderasPaso)],
+    ) -> Vec<VentanaObservada> {
+        let (obs, banderas): (Vec<_>, Vec<_>) = pasos.iter().copied().unzip();
+        (VENTANA_JEPA - 1..obs.len().saturating_sub(FUTURO_MINIMO))
+            .map(|t| VentanaObservada {
+                ultimo: obs[t],
+                base: self.predecir(&obs[t + 1 - VENTANA_JEPA..=t]).probabilidades,
+                regimen: etiquetar_regimen_futuro(&banderas, t),
+            })
+            .collect()
+    }
+}
+
+/// Modelo de la sesión de la tarea: el adaptador guarda un estado por modelo.
+fn modelo_de(db: &Almacen, tarea: &Tarea) -> Result<String> {
+    let linaje = db.linaje(&db.sesion(&tarea.sesion)?.perfil)?;
+    Ok(crate::experiencia::modelo_de(
+        linaje.iter().find_map(|p| p.motor.as_ref()),
+    ))
+}
+
+fn pasos_de(db: &Almacen, tarea: &Tarea) -> Result<Vec<(ObservacionPasoJepa, BanderasPaso)>> {
+    Ok(secuencia_desde_eventos(
+        &db.eventos_tarea(&tarea.id)?,
+        tarea.max_pasos,
+    ))
+}
+
+/// Cómo irán los próximos pasos de `tarea`; `None` si está apagado, si la tarea es corta o si aún no hay historia.
+pub fn predecir(db: &Almacen, tarea: &Tarea) -> Result<Option<PrediccionRegimen>> {
+    if !crate::mejoras::activa("nucleo_jepa")
+        || tarea.max_pasos <= 10
+        || (tarea.paso as usize) < VENTANA_JEPA
+    {
+        return Ok(None);
+    }
+    let pasos = pasos_de(db, tarea)?;
+    let Some(desde) = pasos.len().checked_sub(VENTANA_JEPA) else {
+        return Ok(None);
+    };
+    let ventana: Vec<_> = pasos[desde..].iter().map(|(o, _)| *o).collect();
+    let nucleo = NucleoJepa::vigente();
+    let base = nucleo.predecir(&ventana);
+    if !crate::mejoras::activa("adaptacion_film") {
+        return Ok(Some(base));
+    }
+    let adaptador = EstadoAdaptador::de(db, &modelo_de(db, tarea)?, &nucleo.huella)?;
+    Ok(Some(PrediccionRegimen::de(adaptador.mezclar(
+        &base.probabilidades,
+        &ventana[VENTANA_JEPA - 1],
+    ))))
+}
+
+/// Resultado de evaluar JEPA en un paso: compresión de razonamientos en bucle + atención adaptativa
+/// efímera (solo `aviso_final`, nunca muta el prefijo KV).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SenalAtencionJepa {
+    pub frena_bucle: bool,
+    pub etiqueta: Option<&'static str>,
+    pub directiva: Option<&'static str>,
+}
+
+/// Umbral de probabilidad para emitir una directiva breve de atención adaptativa en regímenes de
+/// parálisis de lectura o atasco de compilación.
+const UMBRAL_ATENCION: f64 = 0.65;
+
+/// Evalúa JEPA (+ adaptador FiLM) para el paso actual: devuelve si hay que comprimir razonamientos
+/// (`BucleCortes`) y una directiva opcional de atención adaptativa (con enfriamiento de 6 pasos).
+pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa> {
+    let Some(p) = predecir(db, tarea)? else {
+        return Ok(SenalAtencionJepa::default());
+    };
+    let recientes = db.recientes_tarea(&tarea.id, "senal_jepa", 6)?;
+    let ultima: Value = recientes
+        .first()
+        .and_then(|e| serde_json::from_str(&e.contenido).ok())
+        .unwrap_or_default();
+    let frena = p.viene_bucle() || ultima["frena"] == true;
+    let ya_oriento_reciente = recientes.iter().any(|e| {
+        serde_json::from_str::<Value>(&e.contenido)
+            .ok()
+            .and_then(|v| v["atencion"].as_str().map(str::to_owned))
+            .is_some()
+    });
+    let (etiqueta, directiva) = if !frena && !ya_oriento_reciente {
+        match p.regimen {
+            RegimenTrayectoria::ParalisisLectura
+                if p.probabilidades[RegimenTrayectoria::ParalisisLectura.indice()]
+                    >= UMBRAL_ATENCION =>
+            {
+                (
+                    Some("paralisis_lectura"),
+                    Some(
+                        "Atención (JEPA): ya leíste contexto suficiente; apoya tu decisión en el historial \
+                         y el atlas de lecturas ya hechas sin releer archivos enteros, y ejecuta el siguiente \
+                         cambio o respuesta concreta.",
+                    ),
+                )
+            }
+            RegimenTrayectoria::AtascadoCompilacion
+                if p.probabilidades[RegimenTrayectoria::AtascadoCompilacion.indice()]
+                    >= UMBRAL_ATENCION =>
+            {
+                (
+                    Some("atascado_compilacion"),
+                    Some(
+                        "Atención (JEPA): llevas varios intentos con errores abiertos; enfócate únicamente en \
+                         el primer error raíz de compilación o prueba e inspecciona esa línea antes de editar de nuevo.",
+                    ),
+                )
+            }
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    if ultima["paso"] != tarea.paso {
+        let probs = p.probabilidades.map(|x| (x * 1e4).round() / 1e4);
+        let senal = json!({
+            "paso": tarea.paso,
+            "clase": p.regimen,
+            "probs": probs,
+            "frena": frena,
+            "atencion": etiqueta,
+        });
+        db.registrar_evento_tarea(&tarea.sesion, &tarea.id, "senal_jepa", &senal.to_string())?;
+    }
+    Ok(SenalAtencionJepa {
+        frena_bucle: frena,
+        etiqueta,
+        directiva,
+    })
+}
+
+/// Si viene un bucle, o ya se avisó uno en esta tarea: seguir hasta el final evita releer el historial (unos 17 s) cada
+/// vez que la predicción cambia. Deja una señal por paso en la traza; nunca entra al prompt.
+pub fn anticipa_bucle(db: &Almacen, tarea: &Tarea) -> Result<bool> {
+    Ok(evaluar_atencion(db, tarea)?.frena_bucle)
+}
+
+/// Al cerrar una tarea, el adaptador de su modelo aprende de lo que pasó. Una vez por tarea.
+pub fn aprender_de_tarea(db: &Almacen, tarea_id: &str) -> Result<()> {
+    if !crate::mejoras::activa("nucleo_jepa") || !crate::mejoras::activa("adaptacion_film") {
+        return Ok(());
+    }
+    let tarea = db.tarea(tarea_id)?;
+    let nucleo = NucleoJepa::vigente();
+    let ventanas = nucleo.ventanas_observadas(&pasos_de(db, &tarea)?);
+    if ventanas.is_empty() || EstadoAdaptador::ya_aprendio(db, tarea_id)? {
+        return Ok(());
+    }
+    let mut estado = EstadoAdaptador::de(db, &modelo_de(db, &tarea)?, &nucleo.huella)?;
+    estado.aprender(&ventanas);
+    estado.guardar(db, &tarea)
+}
+
+/// Pasos de herramienta tras los que JEPA actuó (en trazas de antes de 2026-12-13, con un aviso al modelo). Al entrenar
+/// la red se dejan fuera las ventanas que eso pudo cambiar.
+pub(crate) fn pasos_intervenidos(eventos: &[Evento]) -> Vec<usize> {
+    let (mut intervenidos, mut pasos) = (Vec::new(), 0usize);
+    for ev in eventos {
+        let v = || serde_json::from_str::<Value>(&ev.contenido).unwrap_or_default();
+        match ev.tipo.as_str() {
+            "herramienta" => pasos += 1,
+            "fallo_herramienta" if !crate::contexto::es_bloqueo_previo_sin_ejecutar(&v()) => {
+                pasos += 1
+            }
+            "aviso_jepa" => intervenidos.push(pasos),
+            "senal_jepa" if v()["frena"] == true || v()["avisa"] == true => {
+                intervenidos.push(pasos)
+            }
+            _ => {}
+        }
+    }
+    intervenidos.dedup();
+    intervenidos
+}
+
+/// Estado de la capa para `/health`.
+pub fn resumen_estado() -> Value {
+    let nucleo = NucleoJepa::vigente();
+    json!({
+        "activo": crate::mejoras::activa("nucleo_jepa"),
+        "fuente_mundo": std::env::var(ENV_JEPA).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "binario".into()),
+        "world_sha256": nucleo.cabeza.world_sha256.get(..16),
+        "adaptador": crate::mejoras::activa("adaptacion_film"),
+        "umbral_bucle": UMBRAL_BUCLE,
+    })
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn ev(tipo: &str, v: Value) -> Evento {
+        Evento {
+            id: 1,
+            sesion: "s".into(),
+            tarea: "t".into(),
+            tipo: tipo.into(),
+            contenido: v.to_string(),
+            fecha: 1,
+        }
+    }
+
+    fn decision(razon: &str, tokens: u64) -> Evento {
+        let ajuste = json!({"entrada_reportada": 12_000, "entrada_cache": 11_000, "salida_reportada": tokens + 80,
+            "razonamiento_reportado": tokens});
+        ev(
+            "decision",
+            json!({"razonamiento_paso": razon, "ajuste_modelo": ajuste}),
+        )
+    }
+
+    fn paso(comando: &str) -> Evento {
+        ev(
+            "herramienta",
+            json!({"nombre": "bash", "argumentos": {"comando": comando}, "salida": "ok", "huella": comando}),
+        )
+    }
+
+    const CORTE: &str =
+        "Wait, no.\n\nI have thought about this long enough; time to give my answer.\n";
+
+    fn observaciones(eventos: &[Evento]) -> Vec<ObservacionPasoJepa> {
+        let pasos = secuencia_desde_eventos(eventos, 48);
+        pasos[pasos.len() - VENTANA_JEPA..]
+            .iter()
+            .map(|(o, _)| *o)
+            .collect()
+    }
+
+    #[test]
+    fn etiqueta_igual_que_el_entrenador() {
+        let b =
+            |es_corte, es_edicion, es_lectura, es_comp, es_fallo, errores_abiertos| BanderasPaso {
+                es_corte,
+                es_edicion,
+                es_lectura,
+                es_comp,
+                es_fallo,
+                errores_abiertos,
+            };
+        let sano = b(false, true, false, false, false, 0);
+        let lee = b(false, false, true, false, false, 0);
+        let corta = b(true, false, false, false, true, 0);
+        let atasco = b(false, false, false, true, true, 3);
+        // Dos cortes en el horizonte mandan sobre todo.
+        assert_eq!(
+            etiquetar_regimen_futuro(&[sano, corta, lee, corta, lee, lee, lee], 0),
+            RegimenTrayectoria::BucleCortes
+        );
+        assert_eq!(
+            etiquetar_regimen_futuro(&[sano, lee, lee, lee, lee, lee, lee], 0),
+            RegimenTrayectoria::ParalisisLectura
+        );
+        assert_eq!(
+            etiquetar_regimen_futuro(&[sano, atasco, sano, atasco, atasco, sano, sano], 0),
+            RegimenTrayectoria::AtascadoCompilacion
+        );
+        assert_eq!(
+            etiquetar_regimen_futuro(&[sano; 8], 0),
+            RegimenTrayectoria::AvanceSano
+        );
+        assert_eq!(
+            etiquetar_regimen_futuro(&[sano; 8], 7),
+            RegimenTrayectoria::AvanceSano,
+            "sin futuro"
+        );
+    }
+
+    #[test]
+    fn la_cabeza_predice_igual_que_python() -> Result<()> {
+        // tests/fixtures/laplace_cruzado.json: cabeza al azar y sus probabilidades calculadas en Python.
+        let ruta = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/laplace_cruzado.json"
+        );
+        let f: Value = serde_json::from_str(&std::fs::read_to_string(ruta)?)?;
+        let cabeza: CabezaLaplace = serde_json::from_value(f["cabeza"].clone())?;
+        assert!(cabeza.valida());
+        for (i, z) in f["z"].as_array().unwrap().iter().enumerate() {
+            let z: Vec<f32> = serde_json::from_value(z.clone())?;
+            let p = cabeza.predecir(&z);
+            assert_eq!(
+                p.regimen.indice() as u64,
+                f["clase"][i].as_u64().unwrap(),
+                "muestra {i}"
+            );
+            let esperada = f["confianza"][i].as_f64().unwrap();
+            assert!(
+                (p.probabilidades[p.regimen.indice()] - esperada).abs() < 1e-5,
+                "muestra {i}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn un_corte_cuenta_una_vez_y_con_un_tope_chico_no_cuenta() {
+        let largo = "palabra ".repeat(12) + CORTE;
+        let pasos = |eventos: &[Evento]| -> Vec<bool> {
+            secuencia_desde_eventos(eventos, 48)
+                .iter()
+                .map(|(_, b)| b.es_corte)
+                .collect()
+        };
+        // Dos herramientas de la misma decisión: el corte es de la primera.
+        assert_eq!(
+            pasos(&[decision(&largo, 1041), paso("ls"), paso("pwd")]),
+            [true, false]
+        );
+        assert_eq!(
+            pasos(&[decision(CORTE, 529), paso("ls")]),
+            [false],
+            "529 tokens no son dar vueltas"
+        );
+        // Copiar lo ya pensado cuenta aunque nadie lo corte; una frase corta repetida, no.
+        let idea = "Primero reviso el servidor, después corro las pruebas y al final miro por qué falla el puerto ocupado.";
+        assert_eq!(
+            pasos(&[
+                decision(idea, 40),
+                paso("ls"),
+                decision(idea, 40),
+                paso("pwd")
+            ]),
+            [false, true]
+        );
+        assert_eq!(
+            pasos(&[
+                decision("Listo.", 3),
+                paso("ls"),
+                decision("Listo.", 3),
+                paso("pwd")
+            ]),
+            [false, false]
+        );
+    }
+
+    #[test]
+    fn los_bloqueos_previos_no_son_pasos_y_max_pasos_grande_no_divide_por_cero() {
+        let bloqueo = |m: &str| {
+            ev(
+                "fallo_herramienta",
+                json!({"nombre": "bash", "argumentos": {"comando": "cargo test"}, "motivo": m}),
+            )
+        };
+        let eventos = [
+            paso("ls"),
+            bloqueo("comprobacion_redundante"),
+            bloqueo("footgun"),
+            paso("pwd"),
+        ];
+        let pasos = secuencia_desde_eventos(&eventos, 65_536);
+        assert_eq!(pasos.len(), 2);
+        assert!(
+            pasos
+                .iter()
+                .all(|(o, _)| o.rasgos.iter().all(|v| v.is_finite()))
+        );
+    }
+
+    #[test]
+    fn los_pesos_del_binario_ven_venir_un_bucle_y_dejan_tranquilo_un_avance_sano() {
+        let nucleo = NucleoJepa::base();
+        let bucle: Vec<_> = (0..8)
+            .flat_map(|_| {
+                [
+                    decision(
+                        &("doy vueltas a lo mismo una y otra vez ".repeat(6) + CORTE),
+                        1041,
+                    ),
+                    paso("curl localhost"),
+                ]
+            })
+            .collect();
+        let p = nucleo.predecir(&observaciones(&bucle));
+        assert!(p.viene_bucle(), "{p:?}");
+        let sano: Vec<_> = (0..8)
+            .flat_map(|i| {
+                let edita = json!({"nombre": "editar_archivo", "argumentos": {"ruta": "src/a.rs"}, "salida": "ok", "huella": i.to_string()});
+                [decision(&format!("Paso {i}."), 12), ev("herramienta", edita), paso("cargo test")]
+            })
+            .collect();
+        let p = nucleo.predecir(&observaciones(&sano));
+        assert!(
+            !p.viene_bucle() && p.regimen == RegimenTrayectoria::AvanceSano,
+            "{p:?}"
+        );
+        assert!((p.probabilidades.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn desde_el_primer_aviso_los_razonamientos_largos_vuelven_solo_con_su_conclusion() -> Result<()>
+    {
+        use crate::{
+            contexto::{Politica, preparar},
+            tipos::{MotorConfig, ahora},
+        };
+        let dir = tempfile::tempdir()?;
+        let proyecto = dir.path().join("p");
+        std::fs::create_dir(&proyecto)?;
+        let db = Almacen::abrir(&dir.path().join("e.sqlite"))?;
+        let motor = MotorConfig::Polystrata {
+            url: "http://127.0.0.1:1".into(),
+            modelo: "m".into(),
+        };
+        db.crear_raiz("raiz", &proyecto, motor, 131_072, false, false)?;
+        let sesion = db.crear_sesion("raiz", None)?.id;
+        let mut tarea = db.encolar(&sesion, "x", 60, 0, ahora(), ahora() + 600)?;
+        // Agrega un paso y devuelve el primer razonamiento tal como lo vería el modelo.
+        let mut sigue = |razon: &str, comando: &str| -> Result<(String, bool)> {
+            for e in [decision(razon, 1041), paso(comando)] {
+                db.registrar_evento_tarea(&sesion, &tarea.id, &e.tipo, &e.contenido)?;
+            }
+            tarea.paso += 1;
+            let c = preparar(&db, &Politica::nueva(None, 50)?, &tarea)?.conversacion_nativa;
+            let senal = db.recientes_tarea(&tarea.id, "senal_jepa", 1)?;
+            let frena = senal
+                .first()
+                .is_some_and(|e| e.contenido.contains("\"frena\":true"));
+            Ok((c.pasos[0].razonamiento.clone().unwrap_or_default(), frena))
+        };
+        let frases: String = (0..60)
+            .map(|i| format!("Miro la parte {i} del plan y sigo con la {}. ", i * 7))
+            .collect();
+        let largo = format!("{frases}\n\nDecido leer el servidor primero.");
+        assert_eq!(
+            sigue(&largo, "cat plan.md")?,
+            (largo.clone(), false),
+            "sin aviso vuelve entero"
+        );
+        let mut visto = (String::new(), false);
+        for i in 0..14 {
+            visto = sigue(
+                &("doy vueltas a lo mismo una y otra vez ".repeat(6) + CORTE),
+                &format!("curl localhost:{i}"),
+            )?;
+            assert_eq!(
+                visto.0 == largo,
+                !visto.1,
+                "el historial cambia justo cuando avisa (paso {i})"
+            );
+        }
+        assert!(
+            visto.1
+                && visto.0.len() <= 800
+                && visto.0.ends_with("Decido leer el servidor primero."),
+            "{visto:?}"
+        );
+        // El aviso dura lo que queda de la tarea, aunque la red ya no vea el bucle.
+        for i in 0..8 {
+            visto = sigue(
+                &format!("Paso {i}."),
+                &format!("sed -i s/{i}/x/ src/a.rs && cargo test"),
+            )?;
+        }
+        assert!(!predecir(&db, &tarea)?.unwrap().viene_bucle());
+        assert!(visto.1 && visto.0.len() <= 800, "{visto:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn no_mezcla_una_cabeza_con_otra_red_ni_acepta_formas_raras() {
+        let mundo = include_str!("../../assets/jepa-base/pesos_mundo.json");
+        let cabeza = include_str!("../../assets/jepa-base/cabeza_laplace.json");
+        let error = |m: &str, c: &str| {
+            NucleoJepa::leer(m, c)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(error(mundo, cabeza), "");
+        assert!(error(&format!("{mundo} "), cabeza).contains("otra red"));
+        let mut corta: Value = serde_json::from_str(cabeza).unwrap();
+        corta["pesos"].as_array_mut().unwrap().pop();
+        assert!(error(mundo, &corta.to_string()).contains("forma"));
+    }
+
+    #[test]
+    fn los_pasos_intervenidos_salen_de_trazas_nuevas_y_viejas() {
+        let senal = |campo: &str, v: bool| ev("senal_jepa", json!({ "paso": 7, campo: v }));
+        let eventos = [
+            paso("a"),
+            senal("frena", true),
+            paso("b"),
+            senal("frena", false),
+            paso("c"),
+            senal("avisa", true),
+            paso("d"),
+        ];
+        assert_eq!(pasos_intervenidos(&eventos), [1, 3]);
+    }
+}

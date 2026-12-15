@@ -1,0 +1,17 @@
+[Unit]
+Description=Harness Vivo, ejecutor de tareas persistentes
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/harness-vivo/worker.conf
+ExecStart=%h/.cargo/bin/harness-vivo worker --vigilar
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

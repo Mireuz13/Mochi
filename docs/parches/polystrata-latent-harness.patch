@@ -1,0 +1,1019 @@
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-12-02 00:10:30.137533467 -0300
++++ b/CMakeLists.txt	2026-12-02 00:15:49.514334030 -0300
+@@ -131,6 +131,8 @@
+   add_executable(poly_guesses_test src/poly/guesses_test.cpp src/spec/draft_policy.cpp)
+   target_include_directories(poly_guesses_test PRIVATE include)
+   add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
++  add_executable(poly_latent_harness_test src/poly/latent_harness_test.cpp)
++  add_test(NAME poly_latent_harness_test COMMAND poly_latent_harness_test)
+   add_executable(conversation_file_test src/core/conversation_file_test.cpp src/core/conversation_file.cpp)
+   target_include_directories(conversation_file_test PRIVATE include)
+   add_test(NAME conversation_file_test COMMAND conversation_file_test)
+@@ -2094,7 +2096,7 @@
+     add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/glm5next.cpp
+                    src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/inkling2.cpp
+                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu
+-                   src/poly/kernels_dsv4.cu src/poly/kernels_inkling2.cu src/poly/kernels_dspark.cu src/core/conversation_memory.cpp)
++                   src/poly/kernels_dsv4.cu src/poly/kernels_inkling2.cu src/poly/kernels_dspark.cu src/poly/latent_harness.cu src/core/conversation_memory.cpp)
+     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+     target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_mmq strata_kernels strata_spec ggml-cpu ggml-base
+                          ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} CUDA::cuda_driver Threads::Threads)
+@@ -2102,7 +2104,7 @@
+ 
+   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp
+                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/inkling2.cpp src/poly/flint.cpp
+-                            src/poly/kolibri1.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_inkling2.cu src/poly/kernels_dspark.cu
++                            src/poly/kolibri1.cpp src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_inkling2.cu src/poly/kernels_dspark.cu src/poly/latent_harness.cu
+                             src/poly/spill.cpp src/core/conversation_memory.cpp)
+   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+   # the driver's virtual memory calls: the attention caches grow with the conversation; on HIP they are HIP's
+@@ -2128,7 +2130,7 @@
+   add_executable(poly_draft_race_test src/poly/draft_race_test.cpp src/poly/engine.cpp src/poly/glm5next.cpp
+                                       src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp
+                                       src/poly/lfm2moe.cpp src/poly/inkling2.cpp src/poly/flint.cpp src/poly/kolibri1.cpp
+-                                      src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_inkling2.cu src/poly/kernels_dspark.cu
++                                      src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/kernels_dsv4.cu src/poly/kernels_inkling2.cu src/poly/kernels_dspark.cu src/poly/latent_harness.cu
+                                       src/core/conversation_memory.cpp)
+   target_include_directories(poly_draft_race_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                          ${_strata_gpu_include_directories})
+diff -ruN a/serve/server.py b/serve/server.py
+--- a/serve/server.py	2026-12-02 00:10:30.146183940 -0300
++++ b/serve/server.py	2026-12-02 00:15:56.610334648 -0300
+@@ -751,6 +751,32 @@
+     return Path(str(cfg.get("exe") or "")).stem.lower() in ("strata-poly", "strata-glm")   # its name before 10-05
+ 
+ 
++def encode_latent_directives(raw) -> str:
++    """Validates and serializes `strata_latent` directives into `name:alpha:phase,...` for `strata-poly`."""
++    if not isinstance(raw, list) or not raw:
++        return ""
++    out = []
++    phases = {"prompt": "prompt", "prefill": "prompt", "generation": "generation",
++              "generacion": "generation", "decode": "generation", "both": "both", "ambas": "both"}
++    for item in raw[:8]:
++        if not isinstance(item, dict):
++            continue
++        name = str(item.get("name") or item.get("nombre") or "").strip()
++        if not name or len(name) > 64 or ".." in name or not all(c.isalnum() or c in "_-." for c in name):
++            continue
++        alpha = item.get("alpha", item.get("escala"))
++        if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not math.isfinite(float(alpha)):
++            continue
++        alpha_f = max(-2.0, min(2.0, float(alpha)))
++        if abs(alpha_f) <= 1e-6:
++            continue
++        phase = phases.get(str(item.get("phase") or item.get("fase") or "generation").strip().lower())
++        if not phase:
++            continue
++        out.append(f"{name}:{alpha_f:.4f}:{phase}")
++    return ",".join(out)
++
++
+ def conversation_slots(engine) -> int | None:
+     """How many conversations the engine's cache holds: its --conversation-cache-slots argument, which is known
+     before the engine has started (a lazy start has reported no INFO line yet), else the INFO line it reported."""
+@@ -1283,6 +1309,10 @@
+             pn = prefix.get("tokens")
+             if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
+                 keys += f" pin={pn}"
++        # "strata_latent": [{"name": ..., "alpha": ..., "phase": "prompt"|"generation"|"both"}] -> Latent Harness
++        latent_spec = encode_latent_directives(sampling.get("strata_latent"))
++        if latent_spec:
++            keys += f" latent={latent_spec}"
+         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+ 
+     @staticmethod
+@@ -2739,6 +2769,8 @@
+         seg = cfg.get("vram_segment_mib")
+         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
+             args += ["--vram-segment-mib", str(seg)]
++    if cfg.get("latent_dir") and "--latent-dir" not in args:
++        args += ["--latent-dir", str(cfg["latent_dir"])]
+     args += parallel_args(cfg, args)
+     return learned_profile_args(cfg, args)
+ 
+@@ -3620,8 +3652,14 @@
+         use (like llama-server's router), and the image model.  #38: with switch_on_request every installed model that
+         can run, the loaded one first."""
+         loaded = self.loaded()
++        info = getattr(self.engine, "info", None) or {}
++        meta = {"n_ctx": self.reported_ctx()}
++        if info.get("latent_harness"):
++            meta["latent_harness"] = True
++            adapters = str(info.get("latent_adapters") or "").strip()
++            meta["latent_adapters"] = [a for a in adapters.split(",") if a] if adapters else []
+         model = {"id": self.model, "object": "model", "status": {"value": "loaded"},
+-                 "meta": {"n_ctx": self.reported_ctx()},
++                 "meta": meta,
+                  "architecture": {"input_modalities": ["text", "image"] if self.vision is not None else ["text"],
+                                   "output_modalities": ["text"]}}
+         if not loaded and (self.switch_on_request or self.idle_unload_s or getattr(self.engine, "unloaded", False)):
+diff -ruN a/serve/test_latent_harness.py b/serve/test_latent_harness.py
+--- a/serve/test_latent_harness.py	1969-12-31 21:00:00.000000000 -0300
++++ b/serve/test_latent_harness.py	2026-12-02 00:17:28.637343908 -0300
+@@ -0,0 +1,45 @@
++"""Unit tests for PolyStrata Latent Harness wire protocol and /v1/models capability advertisement."""
++import unittest
++
++
++class LatentHarnessProtocolTests(unittest.TestCase):
++    def test_encode_latent_directives_and_sampling_keys(self):
++        from serve.server import StrataEngine, encode_latent_directives
++
++        spec = encode_latent_directives([
++            {"name": "caveling_hpd", "alpha": 0.65, "phase": "generation"},
++            {"name": "../escape", "alpha": 1.0, "phase": "both"},
++            {"name": "disciplina", "alpha": 5.0, "phase": "prompt"},
++            {"name": "nulo", "alpha": 0.0, "phase": "both"},
++        ])
++        self.assertEqual(spec, "caveling_hpd:0.6500:generation,disciplina:2.0000:prompt")
++        keys = StrataEngine.sampling_keys({
++            "strata_latent": [{"name": "caveling_hpd", "alpha": 0.65, "phase": "generation"}]
++        })
++        self.assertIn("latent=caveling_hpd:0.6500:generation", keys)
++
++    def test_v1_models_exposes_latent_harness_capability_from_engine_info(self):
++        from serve.server import Service
++
++        svc = Service.__new__(Service)
++        svc.model = "caveling-2-mini"
++        svc.aliases = []
++        svc.switch_on_request = False
++        svc.idle_unload_s = 0
++        svc.vision = None
++        svc.images = None
++        svc.reported_ctx = lambda: 65536
++        svc.loaded = lambda: True
++
++        class _Eng:
++            info = {"latent_harness": 1, "latent_adapters": "caveling_hpd,breve"}
++            unloaded = False
++
++        svc.engine = _Eng()
++        models = svc.v1_models()
++        self.assertEqual(models[0]["meta"]["latent_harness"], True)
++        self.assertEqual(models[0]["meta"]["latent_adapters"], ["caveling_hpd", "breve"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff -ruN a/src/poly/engine.cpp b/src/poly/engine.cpp
+--- a/src/poly/engine.cpp	2026-12-02 00:10:30.141325065 -0300
++++ b/src/poly/engine.cpp	2026-12-02 00:13:47.783325895 -0300
+@@ -2276,6 +2276,11 @@
+     if (block_guess_) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
+     alloc();
+     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
++    if (!opt_.latent_dir.empty()) {
++        const int n_lat = latent_bank_.load_dir(opt_.latent_dir, n_layer_, n_embd_, st_);
++        std::fprintf(stderr, "strata-poly: latent harness loaded %d adapter(s) from %s (layers=%d embd=%d)\n",
++                     n_lat, opt_.latent_dir.c_str(), n_layer_, n_embd_);
++    }
+     // Layers that run another layer's experts again share its slots, and its counts are theirs together.
+     for (int il = 0; il < (int) layers_.size(); ++il) {
+         const int c = cache_layer(il);
+@@ -2628,6 +2633,25 @@
+     use_.assign(layers_.size() * n_expert_, 0);
+ }
+ 
++void Engine::set_latent_directives(std::vector<LatentDirective> dirs) {
++    latent_active_ = dirs;
++    if (next_) next_->set_latent_directives(std::move(dirs));
++}
++
++void Engine::set_latent_phase(LatentPhase phase) {
++    latent_phase_ = phase;
++    if (next_) next_->set_latent_phase(phase);
++}
++
++bool Engine::latent_active_now() const {
++    return latent_bank_.has_active_for(latent_active_, latent_phase_);
++}
++
++void Engine::apply_latent(int il, int n) {
++    if (!latent_active_now()) return;
++    latent_bank_.apply(r_, streams() * n_embd_, n, il, latent_active_, latent_phase_, st_);
++}
++
+ void Engine::save_profile() const {
+     if (opt_.profile.empty()) return;
+     const std::string tmp = opt_.profile + ".tmp";
+@@ -4715,6 +4739,7 @@
+         dbg("ffn", il, fo_, n_embd_);
+         if (replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, m); });
+         else layer_tail(L, il, m);
++        if (latent_active_now()) apply_latent(il, m);
+     };
+ 
+     // A window's tokens, with experts on the CPU, go through the layers together or in two halves, one behind
+@@ -4813,7 +4838,7 @@
+     };
+     // Once every layer has shown that, a call's layers are one recording: on an RTX 5090 the card waited 2 to 4
+     // microseconds from one layer's recording to the next, four of them a layer.
+-    bool whole = card && replay;
++    bool whole = card && replay && !latent_active_now();
+     for (int il = lo_; il < hi_ && whole; ++il) {
+         const Layer& L = layers_[(size_t) il];
+         whole = L.fixed && (!L.moe || L.card == 1);
+@@ -4997,6 +5022,7 @@
+         }
+         if (replay && L.fixed) replayed(L.tail, rec, [&] { layer_tail(L, il, n); });
+         else layer_tail(L, il, n);
++        if (latent_active_now()) apply_latent(il, n);
+     }
+ 
+     if (next_) {
+@@ -5111,6 +5137,7 @@
+         if (moe(L, il, n)) moe_add(n);
+     }
+     layer_tail(L, il, n);
++    if (latent_active_now()) apply_latent(il, n);
+ }
+ 
+ // A prompt's tokens in the calls eval() would get, max_rows() at a time.  With experts outside the cache, each
+diff -ruN a/src/poly/engine.hpp b/src/poly/engine.hpp
+--- a/src/poly/engine.hpp	2026-12-02 00:10:30.140231544 -0300
++++ b/src/poly/engine.hpp	2026-12-02 00:13:19.297324738 -0300
+@@ -15,6 +15,7 @@
+ #pragma once
+ 
+ #include "cpu_experts.hpp"
++#include "latent_harness.hpp"
+ 
+ #include <atomic>
+ #include <condition_variable>
+@@ -106,6 +107,7 @@
+                                   ///< empty, or one device: the current card alone
+     int batch = 0;                ///< sequences beside the first, each with a state and caches of its own (bind(),
+                                   ///< step()); 0: one sequence
++    std::string latent_dir;       ///< optional directory of `.slh` Latent Harness adapters loaded into VRAM
+ };
+ 
+ /// A thing a model's file may call by other names than the engine does: converters differ.
+@@ -277,6 +279,12 @@
+         if (stage_lent_) narrow_stage();
+     }
+ 
++    /// Latent Harness: configures active rank-r post-block steering directives and current phase (prompt vs generation).
++    void set_latent_directives(std::vector<LatentDirective> dirs);
++    void set_latent_phase(LatentPhase phase);
++    std::vector<std::string> latent_names() const { return latent_bank_.names(); }
++    bool has_latent_harness() const { return !latent_bank_.empty() || !opt_.latent_dir.empty(); }
++
+     /// Whether the architecture reads pictures.
+     virtual bool sees() const { return false; }
+     /// The pictures of the sequence, in its order, in place of the ones set before.  eval() reads a row that lies
+@@ -755,6 +763,11 @@
+     // the VRAM behind them.  A sequence's own, since a batch gives every row its own sequence.
+     Mapped twin_k_, twin_v_;
+     size_t twin_mapped_ = 0;
++    bool latent_active_now() const;
++    void apply_latent(int il, int n);
++    LatentBank latent_bank_;
++    std::vector<LatentDirective> latent_active_;
++    LatentPhase latent_phase_ = LatentPhase::kGeneration;
+     void park_bound();
+     void take_bound(int s);
+     void hold(int s);   ///< bind() on this card alone
+diff -ruN a/src/poly/latent_harness.cu b/src/poly/latent_harness.cu
+--- a/src/poly/latent_harness.cu	1969-12-31 21:00:00.000000000 -0300
++++ b/src/poly/latent_harness.cu	2026-12-02 00:11:46.259323270 -0300
+@@ -0,0 +1,180 @@
++// src/poly/latent_harness.cu - Fused CUDA residual shift kernels and VRAM adapter bank for Latent Harness.
++#include "latent_harness.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++namespace strata::poly {
++namespace {
++
++constexpr int kBlockThreads = 256;
++constexpr int kWarpsPerBlock = kBlockThreads / 32;
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        v += __shfl_down_sync(0xFFFFFFFFu, v, off);
++    }
++    return v;
++}
++
++template <typename T>
++__device__ __forceinline__ float load_elem(const T* p);
++
++template <>
++__device__ __forceinline__ float load_elem<__half>(const __half* p) {
++    return __half2float(*p);
++}
++
++template <>
++__device__ __forceinline__ float load_elem<float>(const float* p) {
++    return *p;
++}
++
++/// Fused single-launch residual injection:
++///   For each token row `row = blockIdx.x`:
++///     1. z[j] = sum_{i=0..d-1} A[j, i] * x[i]      (j in 0..rank-1, stored in shared memory)
++///     2. x[i] += alpha * sum_{j=0..rank-1} B[i, j] * z[j]
++/// Zero global scratch memory; reads ~72 KiB per layer for (d=2304, r=8, fp16).
++template <typename T>
++__global__ void latent_residual_shift_kernel(float* __restrict__ r, int r_stride, int d, int rank,
++                                             const T* __restrict__ A, const T* __restrict__ B, float alpha) {
++    const int row = static_cast<int>(blockIdx.x);
++    const int tid = static_cast<int>(threadIdx.x);
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++    float* x = r + static_cast<size_t>(row) * static_cast<size_t>(r_stride);
++
++    __shared__ float s_warp[kWarpsPerBlock];
++    __shared__ float s_z[kLatentMaxRank];
++
++    for (int j = 0; j < rank; ++j) {
++        const T* a_row = A + static_cast<size_t>(j) * static_cast<size_t>(d);
++        float sum = 0.0f;
++        for (int i = tid; i < d; i += kBlockThreads) {
++            sum += load_elem<T>(a_row + i) * x[i];
++        }
++        sum = warp_sum(sum);
++        if (lane == 0) s_warp[warp] = sum;
++        __syncthreads();
++        if (warp == 0) {
++            float total = (lane < kWarpsPerBlock) ? s_warp[lane] : 0.0f;
++            total = warp_sum(total);
++            if (lane == 0) s_z[j] = total * alpha;
++        }
++        __syncthreads();
++    }
++
++    for (int i = tid; i < d; i += kBlockThreads) {
++        const T* b_row = B + static_cast<size_t>(i) * static_cast<size_t>(rank);
++        float acc = 0.0f;
++        for (int j = 0; j < rank; ++j) {
++            acc += load_elem<T>(b_row + j) * s_z[j];
++        }
++        x[i] += acc;
++    }
++}
++
++}  // namespace
++
++LatentBank::~LatentBank() { clear(); }
++
++void LatentBank::clear() {
++    for (auto& kv : adapters_) {
++        if (kv.second.d_data != nullptr) {
++            cudaFree(kv.second.d_data);
++            kv.second.d_data = nullptr;
++        }
++    }
++    adapters_.clear();
++}
++
++int LatentBank::load_dir(const std::string& dir, int n_layers, int n_embd, void* stream) {
++    clear();
++    if (dir.empty()) return 0;
++    const std::filesystem::path root(dir);
++    if (!std::filesystem::is_directory(root)) {
++        throw std::runtime_error("latent harness: --latent-dir is not a directory: " + dir);
++    }
++
++    int loaded = 0;
++    for (const auto& entry : std::filesystem::directory_iterator(root)) {
++        if (!entry.is_regular_file() || entry.path().extension() != ".slh") continue;
++        const std::string stem = entry.path().stem().string();
++        if (!valid_latent_name(stem)) continue;
++
++        SlhHostAdapter host = load_slh_file(entry.path().string(), n_layers, n_embd);
++        const size_t bytes = host.fp16 ? host.data_f16.size() * sizeof(uint16_t)
++                                       : host.data_f32.size() * sizeof(float);
++        const void* src = host.fp16 ? static_cast<const void*>(host.data_f16.data())
++                                    : static_cast<const void*>(host.data_f32.data());
++        void* dev = nullptr;
++        const cudaError_t alloc_err = cudaMalloc(&dev, bytes);
++        if (alloc_err != cudaSuccess) {
++            throw std::runtime_error(std::string("latent harness: cudaMalloc failed: ") + cudaGetErrorString(alloc_err));
++        }
++        const cudaError_t copy_err =
++            cudaMemcpyAsync(dev, src, bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream));
++        if (copy_err != cudaSuccess) {
++            cudaFree(dev);
++            throw std::runtime_error(std::string("latent harness: cudaMemcpyAsync failed: ") + cudaGetErrorString(copy_err));
++        }
++
++        GpuAdapter gpu;
++        gpu.n_layers = host.n_layers;
++        gpu.n_embd = host.n_embd;
++        gpu.rank = host.rank;
++        gpu.fp16 = host.fp16;
++        gpu.d_data = dev;
++        adapters_[stem] = gpu;
++        ++loaded;
++    }
++    if (loaded > 0 && stream != nullptr) {
++        cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
++    }
++    return loaded;
++}
++
++std::vector<std::string> LatentBank::names() const {
++    std::vector<std::string> out;
++    out.reserve(adapters_.size());
++    for (const auto& kv : adapters_) out.push_back(kv.first);
++    return out;
++}
++
++bool LatentBank::has_active_for(const std::vector<LatentDirective>& active, LatentPhase current_phase) const {
++    if (adapters_.empty() || active.empty()) return false;
++    for (const auto& d : active) {
++        if (!latent_phase_matches(d.phase, current_phase) || std::fabs(d.alpha) <= 1e-6f) continue;
++        if (adapters_.find(d.name) != adapters_.end()) return true;
++    }
++    return false;
++}
++
++void LatentBank::apply(float* r_dev, int r_stride, int n_rows, int il,
++                       const std::vector<LatentDirective>& active, LatentPhase current_phase, void* stream) const {
++    if (adapters_.empty() || active.empty() || n_rows <= 0) return;
++    cudaStream_t cu_stream = static_cast<cudaStream_t>(stream);
++    for (const auto& d : active) {
++        if (!latent_phase_matches(d.phase, current_phase) || std::fabs(d.alpha) <= 1e-6f) continue;
++        const auto it = adapters_.find(d.name);
++        if (it == adapters_.end()) continue;
++        const GpuAdapter& ad = it->second;
++        if (il < 0 || il >= ad.n_layers) continue;
++        const size_t mat_elems = static_cast<size_t>(ad.rank) * static_cast<size_t>(ad.n_embd);
++        const size_t layer_elems = 2u * mat_elems;
++        if (ad.fp16) {
++            const __half* base = static_cast<const __half*>(ad.d_data) + static_cast<size_t>(il) * layer_elems;
++            latent_residual_shift_kernel<__half>
++                <<<static_cast<unsigned int>(n_rows), kBlockThreads, 0, cu_stream>>>(
++                    r_dev, r_stride, ad.n_embd, ad.rank, base, base + mat_elems, d.alpha);
++        } else {
++            const float* base = static_cast<const float*>(ad.d_data) + static_cast<size_t>(il) * layer_elems;
++            latent_residual_shift_kernel<float>
++                <<<static_cast<unsigned int>(n_rows), kBlockThreads, 0, cu_stream>>>(
++                    r_dev, r_stride, ad.n_embd, ad.rank, base, base + mat_elems, d.alpha);
++        }
++    }
++}
++
++}  // namespace strata::poly
+diff -ruN a/src/poly/latent_harness.hpp b/src/poly/latent_harness.hpp
+--- a/src/poly/latent_harness.hpp	1969-12-31 21:00:00.000000000 -0300
++++ b/src/poly/latent_harness.hpp	2026-12-02 00:11:44.769323278 -0300
+@@ -0,0 +1,317 @@
++// src/poly/latent_harness.hpp - Latent Harness: post-block low-rank residual steering (rank <= 64).
++//
++// Applies per-request, phase-gated residual shifts directly in VRAM right after each logical layer's tail:
++//     h' = h + sum_k alpha_k * I(phase_k matches) * B_{k,il} (A_{k,il} h)
++// without adding tokens to the prompt or output, and preserving 100 % of the prefix KV cache whenever all
++// active directives target generation-only (`phase == "generation"`).
++//
++// Binary format `.slh` v1 ("SLH1", little-endian):
++//   Header (24 bytes): magic="SLH1", version=1, n_layers, n_embd, rank, dtype (0=fp32, 1=fp16)
++//   Body: for each logical layer il in [0, n_layers):
++//     A[il]: [rank, n_embd] row-major
++//     B[il]: [n_embd, rank] row-major
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <limits>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace strata::poly {
++
++constexpr uint32_t kSlhMagic = 0x31484C53u;   // "SLH1" little-endian
++constexpr uint32_t kSlhVersion = 1u;
++constexpr uint32_t kSlhDtypeF32 = 0u;
++constexpr uint32_t kSlhDtypeF16 = 1u;
++constexpr int kLatentMaxRank = 64;
++constexpr float kLatentMaxAlpha = 2.0f;
++
++enum class LatentPhase : uint8_t {
++    kPrompt = 1,
++    kGeneration = 2,
++    kBoth = 3,
++};
++
++inline bool latent_phase_matches(LatentPhase directive, LatentPhase current) {
++    return (static_cast<uint8_t>(directive) & static_cast<uint8_t>(current)) != 0;
++}
++
++inline const char* latent_phase_name(LatentPhase p) {
++    switch (p) {
++        case LatentPhase::kPrompt: return "prompt";
++        case LatentPhase::kGeneration: return "generation";
++        case LatentPhase::kBoth: return "both";
++    }
++    return "generation";
++}
++
++struct LatentDirective {
++    std::string name;
++    float alpha = 0.0f;
++    LatentPhase phase = LatentPhase::kGeneration;
++};
++
++struct SlhHeader {
++    uint32_t magic = 0;
++    uint32_t version = 0;
++    uint32_t n_layers = 0;
++    uint32_t n_embd = 0;
++    uint32_t rank = 0;
++    uint32_t dtype = 0;
++};
++
++struct SlhHostAdapter {
++    std::string name;
++    int n_layers = 0;
++    int n_embd = 0;
++    int rank = 0;
++    bool fp16 = true;
++    // Raw payload per layer: A[il] followed by B[il], stored either as uint16_t (fp16) or float (fp32).
++    std::vector<uint16_t> data_f16;
++    std::vector<float> data_f32;
++};
++
++inline bool valid_latent_name(const std::string& s) {
++    if (s.empty() || s.size() > 64) return false;
++    if (s == "." || s == ".." || s.find("..") != std::string::npos) return false;
++    for (unsigned char c : s) {
++        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                        (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
++        if (!ok) return false;
++    }
++    return true;
++}
++
++/// IEEE-754 binary16 -> binary32 conversion (no hardware dependency, used by host verification and tests).
++inline float f16_to_f32(uint16_t h) {
++    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
++    const uint32_t exp = (h >> 10) & 0x1Fu;
++    const uint32_t frac = h & 0x03FFu;
++    uint32_t out = 0;
++    if (exp == 0) {
++        if (frac == 0) {
++            out = sign;
++        } else {
++            uint32_t m = frac;
++            int e = -14;
++            while ((m & 0x0400u) == 0) {
++                m <<= 1;
++                --e;
++            }
++            m &= 0x03FFu;
++            out = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
++        }
++    } else if (exp == 31) {
++        out = sign | 0x7F800000u | (frac << 13);
++    } else {
++        out = sign | ((exp + 112u) << 23) | (frac << 13);
++    }
++    float f = 0.0f;
++    std::memcpy(&f, &out, sizeof(float));
++    return f;
++}
++
++inline uint16_t f32_to_f16(float f) {
++    uint32_t u = 0;
++    std::memcpy(&u, &f, sizeof(uint32_t));
++    const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
++    const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
++    uint32_t mant = u & 0x007FFFFFu;
++    if (exp <= 0) {
++        if (exp < -10) return sign;
++        mant = (mant | 0x00800000u) >> (1 - exp);
++        return static_cast<uint16_t>(sign | ((mant + 0x00001000u) >> 13));
++    }
++    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
++    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
++}
++
++/// Parses wire format: `name:alpha:phase,name2:alpha2:phase2` (whitespace-free).
++inline std::vector<LatentDirective> parse_latent_spec(const std::string& spec) {
++    std::vector<LatentDirective> out;
++    if (spec.empty() || spec == "none" || spec == "-") return out;
++    size_t start = 0;
++    while (start < spec.size()) {
++        size_t comma = spec.find(',', start);
++        if (comma == std::string::npos) comma = spec.size();
++        const std::string item = spec.substr(start, comma - start);
++        start = comma + 1;
++        if (item.empty()) continue;
++
++        const size_t c1 = item.find(':');
++        if (c1 == std::string::npos) continue;
++        const size_t c2 = item.find(':', c1 + 1);
++        const std::string name = item.substr(0, c1);
++        if (!valid_latent_name(name)) continue;
++
++        const std::string alpha_s = (c2 == std::string::npos) ? item.substr(c1 + 1) : item.substr(c1 + 1, c2 - c1 - 1);
++        char* end = nullptr;
++        float alpha = std::strtof(alpha_s.c_str(), &end);
++        if (end == alpha_s.c_str() || !std::isfinite(alpha)) continue;
++        alpha = std::clamp(alpha, -kLatentMaxAlpha, kLatentMaxAlpha);
++        if (std::fabs(alpha) <= 1e-6f) continue;
++
++        LatentPhase phase = LatentPhase::kGeneration;
++        if (c2 != std::string::npos) {
++            const std::string p = item.substr(c2 + 1);
++            if (p == "prompt" || p == "prefill") phase = LatentPhase::kPrompt;
++            else if (p == "both" || p == "ambas") phase = LatentPhase::kBoth;
++            else if (p == "generation" || p == "generacion" || p == "decode") phase = LatentPhase::kGeneration;
++            else continue;
++        }
++        out.push_back(LatentDirective{name, alpha, phase});
++        if (out.size() >= 8) break;
++    }
++    return out;
++}
++
++/// Deterministic 64-bit fingerprint over directives that affect prefill (`prompt` or `both`).
++/// Returns `0` when all active directives are generation-only so the prefix KV cache stays 100 % reusable.
++inline uint64_t latent_prefix_fingerprint(const std::vector<LatentDirective>& dirs) {
++    std::vector<std::string> parts;
++    for (const auto& d : dirs) {
++        if (!latent_phase_matches(d.phase, LatentPhase::kPrompt) || std::fabs(d.alpha) <= 1e-6f) continue;
++        char buf[128];
++        std::snprintf(buf, sizeof(buf), "%s:%.4f:%s", d.name.c_str(), d.alpha, latent_phase_name(d.phase));
++        parts.emplace_back(buf);
++    }
++    if (parts.empty()) return 0;
++    std::sort(parts.begin(), parts.end());
++    uint64_t h = 1469598103934665603ULL;
++    for (const auto& p : parts) {
++        for (unsigned char c : p) {
++            h ^= static_cast<uint64_t>(c);
++            h *= 1099511628211ULL;
++        }
++        h ^= 0x7Cu;
++        h *= 1099511628211ULL;
++    }
++    return h == 0 ? 1ULL : h;
++}
++
++/// Loads and validates a `.slh` v1 binary adapter file on host.
++inline SlhHostAdapter load_slh_file(const std::string& path, int expected_layers, int expected_embd) {
++    std::ifstream in(path, std::ios::binary | std::ios::ate);
++    if (!in) throw std::runtime_error("latent harness: cannot open " + path);
++    const std::streamsize total = in.tellg();
++    if (total < static_cast<std::streamsize>(sizeof(SlhHeader)))
++        throw std::runtime_error("latent harness: truncated header in " + path);
++    in.seekg(0);
++
++    SlhHeader hdr{};
++    in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
++    if (hdr.magic != kSlhMagic || hdr.version != kSlhVersion)
++        throw std::runtime_error("latent harness: bad magic/version in " + path);
++    if (hdr.rank < 1 || hdr.rank > static_cast<uint32_t>(kLatentMaxRank))
++        throw std::runtime_error("latent harness: unsupported rank in " + path);
++    if (expected_layers > 0 && static_cast<int>(hdr.n_layers) != expected_layers)
++        throw std::runtime_error("latent harness: layer count mismatch in " + path +
++                                 " (file=" + std::to_string(hdr.n_layers) +
++                                 ", engine=" + std::to_string(expected_layers) + ")");
++    if (expected_embd > 0 && static_cast<int>(hdr.n_embd) != expected_embd)
++        throw std::runtime_error("latent harness: embedding size mismatch in " + path);
++    if (hdr.dtype != kSlhDtypeF16 && hdr.dtype != kSlhDtypeF32)
++        throw std::runtime_error("latent harness: unsupported dtype in " + path);
++
++    const size_t elem_bytes = (hdr.dtype == kSlhDtypeF16) ? sizeof(uint16_t) : sizeof(float);
++    const size_t count = static_cast<size_t>(hdr.n_layers) * 2u * static_cast<size_t>(hdr.rank) * static_cast<size_t>(hdr.n_embd);
++    const size_t expected_bytes = sizeof(SlhHeader) + count * elem_bytes;
++    if (static_cast<size_t>(total) != expected_bytes)
++        throw std::runtime_error("latent harness: file size mismatch in " + path);
++
++    SlhHostAdapter ad;
++    ad.name = std::filesystem::path(path).stem().string();
++    ad.n_layers = static_cast<int>(hdr.n_layers);
++    ad.n_embd = static_cast<int>(hdr.n_embd);
++    ad.rank = static_cast<int>(hdr.rank);
++    ad.fp16 = (hdr.dtype == kSlhDtypeF16);
++    if (ad.fp16) {
++        ad.data_f16.resize(count);
++        in.read(reinterpret_cast<char*>(ad.data_f16.data()), static_cast<std::streamsize>(count * sizeof(uint16_t)));
++    } else {
++        ad.data_f32.resize(count);
++        in.read(reinterpret_cast<char*>(ad.data_f32.data()), static_cast<std::streamsize>(count * sizeof(float)));
++    }
++    if (!in) throw std::runtime_error("latent harness: short read in " + path);
++    return ad;
++}
++
++/// Host reference implementation of the exact post-block residual shift (used for CPU tests & parity checks).
++inline void apply_latent_host_f32(float* r, int r_stride, int n_rows, int il,
++                                  const SlhHostAdapter& ad, float alpha) {
++    if (il < 0 || il >= ad.n_layers || std::fabs(alpha) <= 1e-8f) return;
++    const int d = ad.n_embd;
++    const int rank = ad.rank;
++    const size_t layer_elems = 2u * static_cast<size_t>(rank) * static_cast<size_t>(d);
++    const size_t off_a = static_cast<size_t>(il) * layer_elems;
++    const size_t off_b = off_a + static_cast<size_t>(rank) * static_cast<size_t>(d);
++    std::vector<float> z(static_cast<size_t>(rank), 0.0f);
++
++    for (int row = 0; row < n_rows; ++row) {
++        float* x = r + static_cast<size_t>(row) * static_cast<size_t>(r_stride);
++        for (int j = 0; j < rank; ++j) {
++            double acc = 0.0;
++            const size_t a_row = off_a + static_cast<size_t>(j) * static_cast<size_t>(d);
++            if (ad.fp16) {
++                for (int i = 0; i < d; ++i) acc += static_cast<double>(f16_to_f32(ad.data_f16[a_row + i])) * x[i];
++            } else {
++                for (int i = 0; i < d; ++i) acc += static_cast<double>(ad.data_f32[a_row + i]) * x[i];
++            }
++            z[static_cast<size_t>(j)] = static_cast<float>(acc);
++        }
++        for (int i = 0; i < d; ++i) {
++            double acc = 0.0;
++            const size_t b_row = off_b + static_cast<size_t>(i) * static_cast<size_t>(rank);
++            if (ad.fp16) {
++                for (int j = 0; j < rank; ++j) acc += static_cast<double>(f16_to_f32(ad.data_f16[b_row + j])) * z[j];
++            } else {
++                for (int j = 0; j < rank; ++j) acc += static_cast<double>(ad.data_f32[b_row + j]) * z[j];
++            }
++            x[i] += alpha * static_cast<float>(acc);
++        }
++    }
++}
++
++/// GPU-resident bank of named `.slh` adapters uploaded once on engine startup (implemented in latent_harness.cu).
++class LatentBank {
++public:
++    LatentBank() = default;
++    ~LatentBank();
++    LatentBank(const LatentBank&) = delete;
++    LatentBank& operator=(const LatentBank&) = delete;
++
++    /// Loads every valid `*.slh` file in `dir` into VRAM for an engine of `(n_layers, n_embd)`.
++    int load_dir(const std::string& dir, int n_layers, int n_embd, void* stream);
++    void clear();
++
++    bool empty() const { return adapters_.empty(); }
++    std::vector<std::string> names() const;
++
++    /// Launches fused post-block residual shift kernel(s) on `stream` for every matching directive.
++    void apply(float* r_dev, int r_stride, int n_rows, int il,
++               const std::vector<LatentDirective>& active, LatentPhase current_phase, void* stream) const;
++
++    bool has_active_for(const std::vector<LatentDirective>& active, LatentPhase current_phase) const;
++
++private:
++    struct GpuAdapter {
++        int n_layers = 0;
++        int n_embd = 0;
++        int rank = 0;
++        bool fp16 = true;
++        void* d_data = nullptr;   // contiguous layers: [A_0, B_0, A_1, B_1, ...]
++    };
++    std::map<std::string, GpuAdapter> adapters_;
++};
++
++}  // namespace strata::poly
+diff -ruN a/src/poly/latent_harness_test.cpp b/src/poly/latent_harness_test.cpp
+--- a/src/poly/latent_harness_test.cpp	1969-12-31 21:00:00.000000000 -0300
++++ b/src/poly/latent_harness_test.cpp	2026-12-02 00:11:48.083323262 -0300
+@@ -0,0 +1,126 @@
++// src/poly/latent_harness_test.cpp - Standalone CPU unit tests for Latent Harness (.slh, parser, KV fingerprint, math).
++#include "latent_harness.hpp"
++
++#include <cassert>
++#include <cmath>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <vector>
++
++using namespace strata::poly;
++
++namespace {
++
++void write_slh_test_file(const std::string& path, int n_layers, int n_embd, int rank, bool fp16,
++                         const std::vector<float>& a_all, const std::vector<float>& b_all) {
++    SlhHeader hdr{};
++    hdr.magic = kSlhMagic;
++    hdr.version = kSlhVersion;
++    hdr.n_layers = static_cast<uint32_t>(n_layers);
++    hdr.n_embd = static_cast<uint32_t>(n_embd);
++    hdr.rank = static_cast<uint32_t>(rank);
++    hdr.dtype = fp16 ? kSlhDtypeF16 : kSlhDtypeF32;
++
++    std::ofstream out(path, std::ios::binary);
++    out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
++    const size_t per = static_cast<size_t>(rank) * static_cast<size_t>(n_embd);
++    for (int il = 0; il < n_layers; ++il) {
++        const float* a = a_all.data() + static_cast<size_t>(il) * per;
++        const float* b = b_all.data() + static_cast<size_t>(il) * per;
++        if (fp16) {
++            std::vector<uint16_t> ha(per), hb(per);
++            for (size_t i = 0; i < per; ++i) {
++                ha[i] = f32_to_f16(a[i]);
++                hb[i] = f32_to_f16(b[i]);
++            }
++            out.write(reinterpret_cast<const char*>(ha.data()), static_cast<std::streamsize>(per * sizeof(uint16_t)));
++            out.write(reinterpret_cast<const char*>(hb.data()), static_cast<std::streamsize>(per * sizeof(uint16_t)));
++        } else {
++            out.write(reinterpret_cast<const char*>(a), static_cast<std::streamsize>(per * sizeof(float)));
++            out.write(reinterpret_cast<const char*>(b), static_cast<std::streamsize>(per * sizeof(float)));
++        }
++    }
++}
++
++void test_parser_and_prefix_fingerprint() {
++    const auto parsed = parse_latent_spec("caveling_hpd:0.75:generation,../escape:1.0:both,extra:9.0:prompt,zero:0:both");
++    assert(parsed.size() == 2);
++    assert(parsed[0].name == "caveling_hpd");
++    assert(std::fabs(parsed[0].alpha - 0.75f) < 1e-6f);
++    assert(parsed[0].phase == LatentPhase::kGeneration);
++    assert(parsed[1].name == "extra");
++    assert(std::fabs(parsed[1].alpha - kLatentMaxAlpha) < 1e-6f);
++    assert(parsed[1].phase == LatentPhase::kPrompt);
++
++    // Generation-only directives MUST yield fingerprint 0 (100 % prefix KV cache preserved).
++    const auto gen_only = parse_latent_spec("caveling_hpd:0.8:generation,disciplina:0.3:decode");
++    assert(gen_only.size() == 2);
++    assert(latent_prefix_fingerprint(gen_only) == 0ULL);
++
++    // Prompt/both directives yield identical order-independent non-zero fingerprint.
++    const auto p1 = parse_latent_spec("a:0.5:prompt,b:0.2:both");
++    const auto p2 = parse_latent_spec("b:0.2:both,a:0.5:prompt");
++    assert(latent_prefix_fingerprint(p1) != 0ULL);
++    assert(latent_prefix_fingerprint(p1) == latent_prefix_fingerprint(p2));
++}
++
++void test_slh_roundtrip_and_host_math() {
++    const std::string tmp = (std::filesystem::temp_directory_path() / "strata_latent_unit_test.slh").string();
++    const int L = 2, D = 6, R = 2;
++    std::vector<float> a(L * R * D, 0.0f);
++    std::vector<float> b(L * D * R, 0.0f);
++    // Layer 1: A = [[1, 0, ...], [0, 1, ...]], B[:, 0] = [0.5, 0, ...], B[:, 1] = [0, -0.25, ...]
++    const size_t per = static_cast<size_t>(R * D);
++    a[per + 0 * D + 0] = 1.0f;
++    a[per + 1 * D + 1] = 1.0f;
++    b[per + 0 * R + 0] = 0.5f;
++    b[per + 1 * R + 1] = -0.25f;
++
++    write_slh_test_file(tmp, L, D, R, true, a, b);
++    SlhHostAdapter ad = load_slh_file(tmp, L, D);
++    assert(ad.n_layers == L && ad.n_embd == D && ad.rank == R && ad.fp16);
++
++    // Stride larger than D (mirrors Inkling2's multi-stream residual layout `streams() * n_embd_`).
++    const int stride = 10;
++    std::vector<float> r(2 * stride, 0.0f);
++    r[0] = 2.0f; r[1] = 4.0f; r[7] = 99.0f;            // row 0 + untouched auxiliary stream slot 7
++    r[stride + 0] = -4.0f; r[stride + 1] = 8.0f;
++
++    apply_latent_host_f32(r.data(), stride, 2, 1, ad, 0.5f);
++    // Row 0: x[0] = 2 + 0.5 * (0.5 * 2) = 2.5; x[1] = 4 + 0.5 * (-0.25 * 4) = 3.5; stream slot 7 untouched!
++    assert(std::fabs(r[0] - 2.5f) < 1e-3f);
++    assert(std::fabs(r[1] - 3.5f) < 1e-3f);
++    assert(std::fabs(r[7] - 99.0f) < 1e-6f);
++    // Row 1: x[0] = -4 + 0.5 * (0.5 * -4) = -5.0; x[1] = 8 + 0.5 * (-0.25 * 8) = 7.0
++    assert(std::fabs(r[stride + 0] - (-5.0f)) < 1e-3f);
++    assert(std::fabs(r[stride + 1] - 7.0f) < 1e-3f);
++
++    std::filesystem::remove(tmp);
++}
++
++void run_cross_check_cli(const char* slh_path, int il, float alpha) {
++    SlhHostAdapter ad = load_slh_file(slh_path, 0, 0);
++    std::vector<float> x(static_cast<size_t>(ad.n_embd), 0.0f);
++    for (int i = 0; i < ad.n_embd; ++i) x[static_cast<size_t>(i)] = static_cast<float>((i % 7) - 3) * 0.25f;
++    apply_latent_host_f32(x.data(), ad.n_embd, 1, il, ad, alpha);
++    for (int i = 0; i < ad.n_embd; ++i) {
++        if (i) std::printf(",");
++        std::printf("%.6f", x[static_cast<size_t>(i)]);
++    }
++    std::printf("\n");
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    if (argc == 4) {
++        run_cross_check_cli(argv[1], std::atoi(argv[2]), std::strtof(argv[3], nullptr));
++        return 0;
++    }
++    test_parser_and_prefix_fingerprint();
++    test_slh_roundtrip_and_host_math();
++    std::cout << "latent_harness_test: ALL PASSED\n";
++    return 0;
++}
+diff -ruN a/src/poly/main.cpp b/src/poly/main.cpp
+--- a/src/poly/main.cpp	2026-12-02 00:10:30.144466697 -0300
++++ b/src/poly/main.cpp	2026-12-02 00:14:34.308328423 -0300
+@@ -404,6 +404,7 @@
+         // a time as the engine takes.  A prompt without pictures goes in several calls' worth at once, which the
+         // engine reads faster than the calls (read()), and the checkpoints due inside are the engine's to write.
+         // One with pictures goes in a call at a time up to the next checkpoint, a picture whole.
++        engine.set_latent_phase(strata::poly::LatentPhase::kPrompt);
+         const bool text = pictures.at.empty();
+         std::vector<std::pair<int64_t, uint8_t*>> due;
+         std::vector<Engine::Mark> marks;
+@@ -490,6 +491,7 @@
+         double rl_win[strata::spec::DraftPolicy::kMaxT + 1] = {}, rl_keep[strata::spec::DraftPolicy::kMaxT + 1] = {}, rl_draft = 0;
+         int rl_drafts = 0;
+         if (max_new > 0) {
++            engine.set_latent_phase(strata::poly::LatentPhase::kGeneration);
+             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+             const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
+             int32_t t = pick(engine.logits());   // picked, and not shown yet
+@@ -583,13 +585,15 @@
+ // the key image_pad, the token whose runs in the ids are the pictures' places.  turn_at is the place in the ids
+ // where the prompt's last turn begins (the server knows the template's turn tokens): a checkpoint goes there.
+ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
+-               std::string& pictures, std::vector<int32_t>& ids) {
++               std::string& pictures, std::vector<int32_t>& ids,
++               std::vector<strata::poly::LatentDirective>& latent_dirs) {
+     const bool geni = line.rfind("GENI ", 0) == 0;
+     char* p = nullptr;
+     max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &p, 10);
+     if (max_new < 1) return false;
+     pad = -1;
+     turn_at = -1;
++    latent_dirs.clear();
+     for (;;) {   // key=value tokens, then the file and the ids
+         while (*p == ' ') ++p;
+         const char* start = p;
+@@ -613,6 +617,7 @@
+         else if (key == "seed") s.seed = std::strtoull(v, nullptr, 10);
+         else if (key == "image_pad") pad = (int32_t) std::atoi(v);
+         else if (key == "turn_at") turn_at = std::strtoll(v, nullptr, 10);
++        else if (key == "latent") latent_dirs = strata::poly::parse_latent_spec(v);
+         // other keys belong to the other engine and are skipped
+     }
+     pictures.clear();
+@@ -642,17 +647,24 @@
+     Engine& engine = ss.engine;
+     std::vector<Slot> slots((size_t) engine.sequences() - 1);
+     engine.trim();
++    std::string latent_adapters_csv;
++    for (const auto& n : engine.latent_names()) {
++        if (!latent_adapters_csv.empty()) latent_adapters_csv.push_back(',');
++        latent_adapters_csv += n;
++    }
+     std::printf("INFO context=%d expert_slots=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
+                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld vram_free_mib=%lld vram_elastic=1 "
+-                "batch_slots=%d engine=" STRATA_VERSION "\n",
++                "batch_slots=%d latent_harness=%d%s%s engine=" STRATA_VERSION "\n",
+                 engine.max_context(), engine.cached_experts(), (long long) (engine.cached_gib() * 1024.0),
+                 engine.threads(), (long long) ss.flags.o.park_mib, ss.flags.o.park_slots, ss.flags.min_free_mib,
+-                (long long) engine.vram_free_mib(), (int) slots.size());
++                (long long) engine.vram_free_mib(), (int) slots.size(), engine.has_latent_harness() ? 1 : 0,
++                latent_adapters_csv.empty() ? "" : " latent_adapters=", latent_adapters_csv.c_str());
+     std::printf("READY %d stop\n", engine.max_context());
+     std::fflush(stdout);
+ 
+     static Lines lines;   // its thread may still be in a read when this function returns
+     Pictures pictures;    // the engine reads the last request's until the next one's are set
++    uint64_t last_latent_prefix_fp = 0;
+     // the experts' use (--expert-profile): as if it was last saved long ago, so that the first answer saves it
+     Clock::time_point saved = Clock::now() - std::chrono::milliseconds((long long) kProfileSaveMs);
+     const auto writing = [&] {
+@@ -792,6 +804,7 @@
+         long long max_new = 0;
+         Sampling s;
+         std::vector<int32_t> ids;
++        std::vector<strata::poly::LatentDirective> latent_dirs;
+         int32_t pad = -1;
+         int64_t turn_at = -1;
+         std::string file;
+@@ -847,11 +860,17 @@
+             std::fflush(stdout);
+             continue;
+         }
+-        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids)) {
++        if (!parse_gen(line, max_new, s, pad, turn_at, file, ids, latent_dirs)) {
+             std::printf("ERR bad request\n");
+             std::fflush(stdout);
+             continue;
+         }
++        const uint64_t lfp = strata::poly::latent_prefix_fingerprint(latent_dirs);
++        if (lfp != last_latent_prefix_fp) {
++            ss.kept.drop();
++            last_latent_prefix_fp = lfp;
++        }
++        engine.set_latent_directives(latent_dirs);
+         const long long n = (long long) ids.size();
+         if (n + max_new > engine.max_context()) {
+             std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%d)\n", n, max_new,
+@@ -1260,6 +1279,7 @@
+         else if (a == "--threads") o.threads = std::atoi(val());
+         else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
+         else if (a == "--expert-profile") o.profile = val();
++        else if (a == "--latent-dir") o.latent_dir = val();
+         else if (a == "--no-gpu-experts") o.gpu_experts = false;
+         else if (a == "--any-node") o.stay_near = false;
+         else if (a == "--no-graphs") o.graphs = false;

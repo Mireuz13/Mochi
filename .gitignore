@@ -1,0 +1,23 @@
+# Compilación y artefactos
+/target/
+/target-*/
+**/__pycache__/
+*.pyc
+
+# Estado local, respaldos y copias de trabajo (nunca se versionan)
+/.harness-vivo/
+/respaldos/
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.tmp
+
+# Secretos y datos del usuario
+.env
+*.token
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.gguf
+*.onnx

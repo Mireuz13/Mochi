@@ -1,0 +1,11 @@
+[Unit]
+Description=harness-vivo: ciclo diario de mantenimiento, auditoria de bugs silenciosos y auto-mejora JEPA (CPU)
+After=harness-vivo.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ai/herramientas/harness-vivo
+Environment=HARNESS_VIVO_MEMORIA_ONNX=%h/.cache/harness-vivo/e5-small-761b726
+ExecStart=/usr/bin/python3 %h/ai/herramientas/harness-vivo/scripts/ciclo_diario.py
+Nice=15
+IOSchedulingClass=idle

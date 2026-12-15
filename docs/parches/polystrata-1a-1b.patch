@@ -1,0 +1,221 @@
+--- a/serve/frontend.py
++++ b/serve/frontend.py
+@@ -1768,6 +1768,14 @@
+                 if batch and out[-1].kind == "tool_call":
+                     self.state, self.lead = "call", False
+ 
++    def partial_call(self) -> dict | None:
++        """Call that was still being written when output hit max_tokens (does not emit tool_call; #211)."""
++        if self.scall is not None:
++            return {"name": self.scall.name, "text": self.buf}
++        if self.state in ("call", "json") and self.buf:
++            return {"name": "", "text": self.buf}
++        return None
++
+     def finish(self, reason: str | None = None) -> list[Event]:
+         """End of generation: flush whatever is held (an unterminated tool call is returned as content; one that was
+         already announced stays unfinished: its JSON is not closed and no "tool_call" follows it, #211).  `reason` is
+@@ -1927,6 +1935,12 @@
+                 self.state = "content"
+         return out
+ 
++    def partial_call(self) -> dict | None:
++        """Partial tool call held in InklingParser when output is cut by max_tokens (#211)."""
++        if self.block == "call" and (self.name or self.buf):
++            return {"name": self.name, "text": self.buf}
++        return None
++
+     def finish(self, reason: str | None = None) -> list[Event]:
+         out: list[Event] = []
+         if self.block == "call":
+--- a/serve/server.py
++++ b/serve/server.py
+@@ -4897,6 +4897,7 @@
+                     before = getattr(self.engine, "last", None)
+                     last_print = time.time()
+                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
++                    wraps, max_wraps = 0, (2 if self.call_format == "inkling" else 1)
+                     for ev in opening:
+                         yield "event", ev
+                     while True:
+@@ -4943,6 +4944,11 @@
+                                 tail = (tail + piece)[-2:]
+                                 evs = cut(parser.feed(piece))
+                                 self._note(n, evs, st, rate)
++                                if getattr(parser, "block", None) == "call":
++                                    with self.status_lock:
++                                        st["phase"] = f"writing a tool call: {parser.name}" if parser.name else "writing a tool call"
++                                        if parser.name:
++                                            st["tool"] = parser.name
+                                 last_print = self._progress(last_print, st=st)
+                                 for ev in evs:
+                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
+@@ -5086,8 +5092,21 @@
+                         # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
+                         # thinking ended, after the blank line the template puts before a call.
+                         if wrap:
+-                            budget = st["thinking_budget"] = None
+-                            text = closed_with(REASONING_WRAP_UP, parser.think_end) + (force or "")
++                            wraps += 1
++                            if self.call_format == "inkling":
++                                if wraps > max_wraps:
++                                    finish = "length"
++                                    break
++                                # Keep budget active at current thought so reopening <|content_thinking|>
++                                # triggers immediately instead of running unbounded to max_tokens.
++                                budget = min(budget, thought) if budget else max(thought, 1)
++                                st["thinking_budget"] = budget
++                                msg = (REASONING_WRAP_UP if wraps == 1
++                                       else "\nStop thinking and emit the tool call or final answer now.\n</think>\n\n")
++                                text = closed_with(msg, parser.think_end) + (force or "")
++                            else:
++                                budget = st["thinking_budget"] = None
++                                text = closed_with(REASONING_WRAP_UP, parser.think_end) + (force or "")
+                         else:
+                             text = "\n" * (2 - (len(tail) - len(tail.rstrip("\n")))) + force
+                         force = None
+@@ -5213,6 +5232,7 @@
+         finally:
+             if emb:
+                 Path(emb).unlink(missing_ok=True)
++        partial_call = parser.partial_call() if finish == "length" else None
+         for ev in cut(parser.finish(finish)):
+             yield "event", ev
+         if parser.rescued or parser.refused:
+@@ -5226,6 +5246,8 @@
+                 "reasoning_recoveries": recovery_count}
+         if stops is not None and stops.hit is not None:
+             done["stop_sequence"] = stops.hit
++        if partial_call:
++            done["partial_call"] = partial_call
+         yield "done", done
+ 
+ 
+@@ -5496,6 +5518,8 @@
+                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+             if x.get("timings"):
+                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
++            if x.get("partial_call"):
++                last["strata_partial_call"] = x["partial_call"]
+             yield last
+ 
+ 
+@@ -5540,6 +5564,8 @@
+            "usage": last["usage"]}
+     if last.get("timings"):
+         out["timings"] = last["timings"]
++    if last.get("strata_partial_call"):
++        out["strata_partial_call"] = last["strata_partial_call"]
+     return out
+ 
+ 
+--- a/serve/test_server.py
++++ b/serve/test_server.py
+@@ -6272,3 +6272,107 @@
+             ids, _, _ = svc.prepare(self.msgs(), None, {}, cancel=threading.Event())
+             self.assertEqual(ids.count(ByteTokenizer().encode("<|image_pad|>", parse_special=True)[0]), 6)
+             svc.embeddings.path.unlink(missing_ok=True)
++
++
++class InklingBudgetAndPartialCall(unittest.TestCase):
++    """1A + 1B: Inkling cannot reopen unbounded thinking after budget wrap, and truncated calls expose strata_partial_call."""
++
++    def test_inkling_partial_call_exposed_in_chunks_and_collect_without_emitting_tool_call(self):
++        from serve.frontend import InklingParser, INK_HEADER, INK_TOOL_JSON
++        from serve.server import openai_chunks, openai_collect
++        p = InklingParser(thinking=True, tools=[], stream_tools=True)
++        body = '{"name":"escribir_archivo","args":{"ruta":"src/http.rs","contenido":"line1\\nline2'
++        evs = p.feed(f"{INK_HEADER}escribir_archivo{INK_TOOL_JSON}{body}")
++        self.assertEqual(evs, [])
++        partial = p.partial_call()
++        self.assertEqual(partial, {"name": "escribir_archivo", "text": body})
++        self.assertEqual(p.finish("length"), [])  # #211: no broken tool_call
++
++        class _Svc:
++            def model_for(self, req): return "inkling-test"
++            engine = None
++
++        run = [("done", {"finish": "length", "completion_tokens": 500, "reused": 0, "partial_call": partial})]
++        chunks = list(openai_chunks(_Svc(), {}, [1, 2], True, [], 500, None, run=run))
++        self.assertEqual(chunks[-1]["strata_partial_call"], partial)
++        collected = openai_collect(chunks)
++        self.assertEqual(collected["choices"][0]["finish_reason"], "length")
++        self.assertNotIn("tool_calls", collected["choices"][0]["message"])
++        self.assertEqual(collected["strata_partial_call"], partial)
++
++    def test_inkling_reopening_thinking_after_budget_wrap_is_capped(self):
++        import collections, threading
++        from serve.server import Service
++        from serve.frontend import INK_HEADER, INK_THINK
++
++        vocab = [
++            "<|end_message|>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
++            "<|message_user|>", " think", " wrap",
++        ]
++        tok2id = {t: i for i, t in enumerate(vocab)}
++
++        class _Tok:
++            pre = "inkling2"
++            def encode(self, s, parse_special=True):
++                out, i = [], 0
++                while i < len(s):
++                    hit = next((t for t in sorted(vocab, key=len, reverse=True) if s.startswith(t, i)), None)
++                    if hit:
++                        out.append(tok2id[hit]); i += len(hit)
++                    else:
++                        out.append(tok2id[" wrap"]); i += 1
++                return out
++            def decode(self, ids):
++                return "".join(vocab[i] for i in ids)
++
++        class _Engine:
++            max_context = 4096
++            last = None
++            def generate(self, prompt, max_new, sampling, cancel):
++                seq = [tok2id[INK_HEADER], tok2id[INK_THINK]] + [tok2id[" think"]] * max_new
++                for t in seq[:max_new]:
++                    yield t
++
++        svc = Service.__new__(Service)
++        svc.tok = _Tok()
++        svc.engine = _Engine()
++        svc.call_format = "inkling"
++        svc.stop_ids = set()
++        svc.think_open_ids = []
++        svc.sampling_defaults = {}
++        svc.shared = {}
++        svc.model_arch = None
++        svc.reasoning_budget_tokens = 0
++        svc.answer_room = False
++        svc.tool_call_recovery = False
++        svc.repeat_stop_tokens = 0
++        svc.reasoning_loop_recovery = False
++        svc.reasoning_loop_window_words = 2000
++        svc.reasoning_close_retry = False
++        svc.warm_start = False
++        svc.request_trace = None
++        svc.rate = collections.deque()
++        svc.history = collections.deque(maxlen=64)
++        svc.latencies = type("L", (), {"observe": lambda *a, **kw: None})()
++        svc.last_request_at = 0.0
++        svc.reasoning_memory = {}
++        svc.embeddings = type("E", (), {"path": None, "keys": None})()
++        svc.status_lock = threading.Lock()
++        svc.status = {"queued": 0}
++        svc.live_reqs = {}
++        svc.totals = collections.defaultdict(int)
++        svc.fifo = threading.Lock()
++        svc.warm_stop = threading.Event()
++        svc.ensure_loaded = lambda: None
++        svc._turn = lambda cancel=None: svc.fifo
++        svc._note = lambda *a, **kw: None
++        svc._progress = lambda last_print, **kw: last_print
++        svc._record = lambda *a, **kw: None
++
++        done = None
++        for kind, payload in svc._run([tok2id["<|message_user|>"]], True, [], 400, {"reasoning_budget_tokens": 10}, threading.Event()):
++            if kind == "done":
++                done = payload
++        self.assertIsNotNone(done)
++        self.assertEqual(done["finish"], "length")
++        self.assertLess(done["completion_tokens"], 200)

@@ -1,0 +1,4 @@
+# Solo para cargo test/run en desarrollo: las pruebas ejercitan también las mejoras experimentales.
+# El binario release (banco, evaluaciones, servicio) corre en perfil MVP (docs/mvp.md).
+[env]
+HARNESS_VIVO_ACTIVAR = "todas"
