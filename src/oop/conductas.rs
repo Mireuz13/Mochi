@@ -1796,7 +1796,7 @@ fn extraer_evidencias_por_modelo(
     let tareas: Vec<(String, String, i64, String)> = {
         let mut q = db.db.prepare(
             "SELECT t.id, t.estado, t.disponible, \
-                    COALESCE(json_extract(p.datos, '$.motor.modelo'), json_extract(p.datos, '$.motor.tipo'), 'desconocido') \
+                    COALESCE(t.modelo, json_extract(p.datos, '$.motor.modelo'), json_extract(p.datos, '$.motor.tipo'), 'desconocido') \
              FROM tareas t \
              LEFT JOIN sesiones s ON s.id = t.sesion \
              LEFT JOIN perfiles p ON p.id = s.perfil \
@@ -3038,5 +3038,94 @@ mod pruebas {
         // Con un solo modelo en la base no hay contraste posible: error, no un informe de delta 0.
         let err = contrastar_modelos_en_almacen(&db_v8, 25).unwrap_err();
         assert!(err.to_string().contains("hacen falta dos"), "{err}");
+    }
+
+    /// Una sesión de la consola que cambia de modelo cambia el motor de su perfil: las tareas anteriores
+    /// deben seguir contando para el modelo con que corrieron, no para el de hoy.
+    #[test]
+    fn contraste_por_modelo_usa_el_modelo_con_que_corrio_cada_tarea() {
+        let dir = tempfile::tempdir().unwrap();
+        let proy = dir.path().join("p");
+        std::fs::create_dir_all(&proy).unwrap();
+        let ahora_ts = crate::tipos::ahora();
+        let ruta = dir.path().join("consola.sqlite");
+        let db = Almacen::abrir(&ruta).unwrap();
+        let motor = |modelo: &str| crate::tipos::MotorConfig::Polystrata {
+            url: "http://127.0.0.1:8080/v1".into(),
+            modelo: modelo.into(),
+        };
+        db.crear_raiz("ui_x", &proy, motor("qwen4-hpd7"), 8192, true, false)
+            .unwrap();
+        let s = db.crear_sesion("ui_x", None).unwrap();
+        let tarea = |nombre: &str, modelo: &str, comando: &str| {
+            let t = db
+                .encolar(&s.id, nombre, 10, 1, ahora_ts, ahora_ts + 600)
+                .unwrap();
+            db.anotar_modelo_tarea(&t.id, &motor(modelo).etiqueta_modelo())
+                .unwrap();
+            // Solo vale la primera anotación: un paso posterior no la pisa.
+            db.anotar_modelo_tarea(&t.id, "otro").unwrap();
+            db.registrar_evento_tarea(
+                &s.id,
+                &t.id,
+                "herramienta",
+                &serde_json::json!({"nombre": "bash", "argumentos": {"comando": comando}, "salida": "OK"})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        tarea(
+            "a1",
+            "qwen4-hpd7",
+            "python3 -m unittest test_x.py | tail -20",
+        );
+        tarea(
+            "a2",
+            "qwen4-hpd7",
+            "python3 -m unittest test_x.py | tail -20",
+        );
+        // La consola pasa a hpd8: así lo hace `asegurar_sesion_interactiva` con el perfil `ui_`.
+        db.db
+            .execute(
+                "UPDATE perfiles SET datos=json_set(datos,'$.motor.modelo','qwen4-hpd8-auto') WHERE id='ui_x'",
+                [],
+            )
+            .unwrap();
+        tarea("b1", "qwen4-hpd8-auto", "python3 -m unittest test_x.py");
+
+        let contr = contrastar_modelos_en_almacen(&db, 25).unwrap();
+        assert_eq!(contr.modelo_base, "qwen4-hpd7");
+        assert_eq!(contr.modelo_candidato, "qwen4-hpd8-auto");
+        assert_eq!((contr.tareas_base, contr.tareas_candidato), (2, 1));
+        let pipe = contr
+            .filas
+            .iter()
+            .find(|f| f.conducta_id == "erradicar_pipe_enmascarador")
+            .unwrap();
+        assert_eq!(pipe.base.tareas_afectadas, 2);
+        assert_eq!(pipe.candidato.tareas_afectadas, 0);
+
+        // Una base de antes de la columna la recibe al abrirse, sin cambiar de versión.
+        drop(db);
+        let crudo = rusqlite::Connection::open(&ruta).unwrap();
+        crudo
+            .execute_batch("ALTER TABLE tareas DROP COLUMN modelo")
+            .unwrap();
+        drop(crudo);
+        let db = Almacen::abrir(&ruta).unwrap();
+        let nulos: i64 = db
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM tareas WHERE modelo IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(nulos, 3);
+        let version: i64 = db
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 12);
     }
 }

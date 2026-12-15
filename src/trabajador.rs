@@ -773,6 +773,7 @@ impl Trabajador {
             (None, None) => {
                 let mut contexto = contexto::preparar_con_progreso(db, politica, t, &progreso)?;
                 contexto.tiempos.contexto_ms = contexto::ms(inicio.elapsed());
+                db.anotar_modelo_tarea(&t.id, &contexto.motor.etiqueta_modelo())?;
                 let motor = self.fabrica.crear(&contexto.motor)?;
                 let tiempo = tiempo.saturating_sub(inicio.elapsed());
                 if tiempo.is_zero() {

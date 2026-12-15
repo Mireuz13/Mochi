@@ -24,6 +24,18 @@ pub enum MotorConfig {
 }
 
 impl MotorConfig {
+    /// Nombre con que se atribuye una tarea a un modelo: el `modelo` si hay uno, si no el tipo de motor.
+    /// Es lo mismo que `json_extract(datos,'$.motor.modelo')` o `'$.motor.tipo'` sobre el perfil.
+    pub fn etiqueta_modelo(&self) -> String {
+        match self {
+            Self::Local { modelo, .. } | Self::Polystrata { modelo, .. } => modelo.clone(),
+            Self::Codex { modelo: Some(m) } | Self::Claude { modelo: Some(m) } => m.clone(),
+            Self::Codex { modelo: None } => "codex".into(),
+            Self::Claude { modelo: None } => "claude".into(),
+            Self::Demo => "demo".into(),
+        }
+    }
+
     pub fn validar(&self) -> Result<()> {
         let modelo = match self {
             Self::Demo => return Ok(()),
