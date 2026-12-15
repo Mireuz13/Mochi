@@ -2703,6 +2703,10 @@ mod pruebas {
     #[tokio::test]
     async fn servidor_ag_ui_atiende_salud_sse_tareas_procesos_confirmaciones_y_turno() -> Result<()>
     {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let dir = tempdir()?;
         let db_path = dir.path().join("estado.sqlite");
         let proyecto = dir.path().join("proy");

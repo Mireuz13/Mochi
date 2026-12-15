@@ -384,6 +384,10 @@ fn o8_a_o12_modulos_oop_nan_y_limites() -> Result<()> {
 #[test]
 fn m1_a_m11_procesos_orquestador_contrato_experiencia_footguns_reparar_fts_cuaderno() -> Result<()>
 {
+    if !harness_vivo::aislamiento::estado().0 {
+        eprintln!("sin bubblewrap: se omite");
+        return Ok(());
+    }
     use harness_vivo::{
         contrato, cuaderno,
         experiencia::{Destilado, Experiencias, clave_proyecto, nota_reactiva},

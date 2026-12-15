@@ -7,7 +7,7 @@ Harness de agente en Rust, por CLI y por HTTP. Guarda sesiones, tareas y memoria
 
 ## Requisitos
 
-Rust (edición 2024), SQLite con FTS5 y Bubblewrap (`bwrap`) para ejecutar comandos. El sandbox no arranca si falta `bwrap` y exige que el proyecto esté dentro de `$HOME`.
+Rust (edición 2024), SQLite con FTS5 y Bubblewrap (`bwrap`) para ejecutar comandos. El sandbox no arranca si falta `bwrap` y exige que el proyecto esté dentro de `$HOME`. Donde `bwrap` no puede crear espacios de nombres (Colab), `HARNESS_VIVO_SIN_AISLAMIENTO=1` corre los comandos sin jaula: con red y viendo el disco.
 
 La compilación por defecto incluye Laya y la memoria E5 (ONNX Runtime, que se descarga al compilar). Con `--no-default-features` compila sin ONNX: selector adaptativo y búsqueda por palabras.
 

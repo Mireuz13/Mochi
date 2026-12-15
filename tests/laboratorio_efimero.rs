@@ -86,6 +86,10 @@ fn tempdir_en_home() -> Result<TempDir> {
 #[tokio::test]
 async fn worker_explora_y_depura_en_subcontexto_efimero_sin_manchar_contexto_principal()
 -> Result<()> {
+    if !harness_vivo::aislamiento::estado().0 {
+        eprintln!("sin bubblewrap: se omite");
+        return Ok(());
+    }
     assert!(mejoras::EXPERIMENTALES.contains(&"laboratorio_efimero"));
     assert!(mejoras::activa("laboratorio_efimero"));
 
@@ -211,6 +215,10 @@ async fn worker_explora_y_depura_en_subcontexto_efimero_sin_manchar_contexto_pri
 #[tokio::test]
 async fn worker_promueve_limpio_con_checkpoint_bloquea_recursion_y_registra_en_servidor()
 -> Result<()> {
+    if !harness_vivo::aislamiento::estado().0 {
+        eprintln!("sin bubblewrap: se omite");
+        return Ok(());
+    }
     let dir = tempdir_en_home()?;
     let proyecto = dir.path().join("proyecto2");
     fs::create_dir_all(&proyecto)?;

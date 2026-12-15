@@ -736,8 +736,19 @@ fn mostrar(x: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn main() -> Result<()> {
+    // Antes que nada: el harness llamándose a sí mismo en lugar de `bwrap` (HARNESS_VIVO_SIN_AISLAMIENTO).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(harness_vivo::aislamiento::MARCA_SIN_AISLAMIENTO) {
+        let e = harness_vivo::aislamiento::ejecutar_sin_aislamiento(&args[2..]);
+        eprintln!("harness-vivo: {e}");
+        std::process::exit(127);
+    }
+    principal()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn principal() -> Result<()> {
     let c = Cli::parse();
     if let Comando::JepaExportar {
         lista,

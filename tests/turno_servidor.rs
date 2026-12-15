@@ -456,6 +456,10 @@ async fn el_resultado_se_recupera_aunque_el_cliente_se_desconecte() -> Result<()
 /// Cancelar mata el comando en curso; antes había que esperar a que terminara (hasta 120 s).
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelar_corta_un_comando_largo_y_mata_sus_procesos() -> Result<()> {
+    if !harness_vivo::aislamiento::estado().0 {
+        eprintln!("sin bubblewrap: se omite");
+        return Ok(());
+    }
     let b = Arc::new(
         Banco::con_bash(MotorGuion::nuevo(|_| {
             (
