@@ -165,5 +165,107 @@ class Reanudar(unittest.TestCase):
         json.dumps(r)
 
 
+class Bucle(unittest.TestCase):
+    """El bucle de turnos sin harness ni modelo: el tiempo, el servidor y las evaluaciones son simulados."""
+
+    def setUp(self):
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory()
+        self.reloj = [0.0]
+        self.casos = []      # casos que pasan tras cada turno; se repite el último
+        self.duraciones = []  # segundos de cada turno; se repite el último
+        self.levantados = []
+        self.turnos = 0
+        test = self
+
+        class Servidor:
+            def __init__(self, *a, **k):
+                self.returncode = None
+                test.levantados.append(self)
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        def http(url, tok, metodo, cuerpo, timeout):
+            d = test.duraciones[min(test.turnos, len(test.duraciones) - 1)]
+            test.reloj[0] += d
+            test.turnos += 1
+            if d == 0:
+                raise ConnectionError("sin servidor")
+            return {"turno": {"tarea_id": "t"}}
+
+        def evaluar(ws):
+            n = test.casos[min(test.turnos - 1, len(test.casos) - 1)]
+            return {"pasan": n, "total": 203, "ok": False, "etapas_completas": 0, "por_etapa": {},
+                    "primera_que_falla": "01", "fallan": []}
+
+        parches = [
+            mock.patch.object(EC, "OUT_ROOT", Path(self.tmp.name)),
+            mock.patch.object(EC.E, "cargar_modelo", lambda m: None),
+            mock.patch.object(EC.E, "_esperar_hv", lambda u, t: "tok"),
+            mock.patch.object(EC.E, "_http_hv", http),
+            mock.patch.object(EC.E, "metricas_tarea", lambda db, tid: {"estado": "completa", "pasos": 1}),
+            mock.patch.object(EC, "actividad_jepa", lambda db, tid: {}),
+            mock.patch.object(EC.P, "evaluar", evaluar),
+            mock.patch.object(EC.P, "restaurar_pruebas", lambda ws: []),
+            mock.patch.object(EC.R, "tras_tarea", lambda d: None),
+            mock.patch.object(EC.subprocess, "Popen", Servidor),
+            mock.patch.object(EC.time, "monotonic", lambda: test.reloj[0]),
+        ]
+        for x in parches:
+            x.start()
+            self.addCleanup(x.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def correr(self, horas=10.0, sin_avance_horas=3.0):
+        return EC.correr_brazo("m", "rama", horas, 120, 1800, sin_avance_horas)
+
+    def test_turnos_cortos_sin_mejorar_no_paran_antes_de_las_horas_sin_avance(self):
+        # Como en la corrida del 16-12: tras mejorar, siete turnos cortos sin mejorar (0,9 h) y luego mejora.
+        self.casos = [85] * 8 + [89] * 3 + [89]
+        self.duraciones = [1000] + [480] * 7 + [1800]
+        r = self.correr()
+        self.assertEqual(r["fin"], "sin_avance")
+        self.assertEqual(r["mejor"], 89)
+        # Paró a las 3 h de trabajo sin mejorar contadas desde el turno 9, no a los ocho turnos.
+        self.assertGreater(r["turnos"], 9)
+        self.assertAlmostEqual(r["curva"][-1][0] - r["curva"][8][0], 3.0, delta=0.5)
+
+    def test_se_acaban_las_horas(self):
+        self.casos = list(range(1, 100))
+        self.duraciones = [1800]
+        r = self.correr(horas=2.0)
+        self.assertEqual((r["fin"], r["turnos"]), ("tiempo", 4))
+
+    def test_vuelve_a_levantar_el_servidor_caido(self):
+        self.casos = list(range(1, 100))
+        self.duraciones = [1800]
+        orig = EC.E._http_hv
+
+        def cae_en_el_segundo(url, tok, metodo, cuerpo, timeout):
+            r = orig(url, tok, metodo, cuerpo, timeout)
+            if self.turnos == 2:
+                self.levantados[-1].returncode = -9
+            return r
+        from unittest import mock
+        with mock.patch.object(EC.E, "_http_hv", cae_en_el_segundo):
+            r = self.correr(horas=2.0)
+        self.assertEqual(r["fin"], "tiempo")
+        self.assertEqual(len(self.levantados), 2)
+
+    def test_cinco_turnos_sin_respuesta_paran(self):
+        self.casos = [10]
+        self.duraciones = [1800, 0]
+        r = self.correr()
+        self.assertEqual(r["fin"], "sin_respuesta")
+        self.assertEqual(r["turnos"], 6)
+
+
 if __name__ == "__main__":
     unittest.main()

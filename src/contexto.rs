@@ -4388,11 +4388,16 @@ pub(crate) fn inicio_ventana_por_tokens_con(
     let (inicio, entrada) = previa.unwrap_or((0, 0));
     let inicio = inicio.min(total);
     let quedan = total - inicio;
-    let min_por_tokens = if umbral <= 16_000 { 4 } else { 8 };
+    let chica = umbral <= 16_000;
+    let min_por_tokens = if chica { 4 } else { 8 };
     if (quedan >= min_por_tokens && entrada > umbral)
         || (quedan >= 8 && entrada == 0 && quedan > VENTANA_TOPE_PASOS)
     {
-        inicio + (quedan / 2).max(1)
+        // Cada retiro relee el contexto entero. En una ventana chica (32K en la L4) retirar la mitad soltaba ~3.000
+        // tokens y había otro retiro a los ~10 pasos: en la corrida del 16-12 fueron 591 de los 681 pasos que
+        // perdieron la caché, y esas pérdidas sumaron unas 3 de sus 10 horas. Ahí se retiran tres cuartos.
+        let retirar = if chica { quedan * 3 / 4 } else { quedan / 2 };
+        inicio + retirar.max(1)
     } else {
         inicio
     }
@@ -5991,13 +5996,18 @@ mod pruebas_ventana_tokens {
         assert_eq!(super::umbral_retiro_tokens(16_384), 4_000);
         // En ventana chica (umbral <= 16K) retira ya con 4 pasos si la entrada pasa el umbral,
         // evitando desbordar ventanas chicas tras pocas lecturas grandes.
+        // y retira tres cuartos, para que la próxima relectura completa tarde más en llegar.
         assert_eq!(
             super::inicio_ventana_por_tokens_con(5, Some((0, 6_000)), 4_000),
-            2
+            3
         );
         assert_eq!(
-            super::inicio_ventana_por_tokens_con(5, Some((0, 15_000)), 14_068),
-            2
+            super::inicio_ventana_por_tokens_con(28, Some((0, 15_000)), 14_068),
+            21
+        );
+        assert_eq!(
+            super::inicio_ventana_por_tokens_con(28, Some((0, 15_000)), 36_000),
+            0
         );
     }
 

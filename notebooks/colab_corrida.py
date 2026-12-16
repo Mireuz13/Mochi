@@ -84,7 +84,7 @@ AJUSTES = {
     "horas_continua": 10,         # horas de trabajo por brazo, sin contar la preparación
     "pasos_continua": 120,        # pasos por turno (el harness acepta hasta 128)
     "plazo_continua_s": 1800,     # segundos por turno; tras cada turno se guarda en Drive
-    "sin_avance_continua": 8,     # turnos seguidos sin mejorar antes de parar
+    "sin_avance_horas_continua": 3,  # horas de trabajo sin pasar más casos antes de parar
     "brazos_continua": {"rama": {}},
     "correr_repaso_jepa": True,
     "drive_trazas": "",
@@ -103,7 +103,7 @@ AJUSTES = {
 CLAVES_REANUDAR = ("rama_mochi", "rama_base", "comparar_con_main", "suites_main", "modelo_a", "modelo_b",
                    "correr_ab_pareado", "correr_estres_duro", "correr_ab_jepa", "modelo_jepa", "suites_jepa",
                    "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s", "correr_continua",
-                   "horas_continua", "pasos_continua", "plazo_continua_s", "sin_avance_continua", "brazos_continua")
+                   "horas_continua", "pasos_continua", "plazo_continua_s", "sin_avance_horas_continua", "brazos_continua")
 
 SUITES = ("ab_pareado", "estres_duro", "jepa_largas", "jepa_estres", "jepa_pareado", "main_estres", "rama_estres",
           "main_largas", "rama_largas", "main_pareado", "rama_pareado", "continua")
@@ -883,7 +883,7 @@ class Corrida:
                                  for k, v in aj["brazos_continua"].items()])
             args = [guion["continua"], "--brazos", brazos, "--horas", str(aj["horas_continua"]),
                     "--pasos", str(aj["pasos_continua"]), "--plazo", str(aj["plazo_continua_s"]),
-                    "--sin-avance", str(aj["sin_avance_continua"]), "--salida", "comparacion_continua.json"]
+                    "--sin-avance-horas", str(aj["sin_avance_horas_continua"]), "--salida", "comparacion_continua.json"]
         elif nombre in ("ab_pareado", "estres_duro"):
             if not aj["correr_ab_pareado" if nombre == "ab_pareado" else "correr_estres_duro"]:
                 raise Saltar("apagado en Ajustes")

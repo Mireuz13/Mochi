@@ -3,8 +3,9 @@
 
 Cada brazo tiene un espacio de trabajo (`proyecto/`) y una sesión que avanza por turnos de hasta `--plazo` segundos.
 Tras cada turno se mide cuántos de los 203 casos pasan y se guarda el avance (y, en Colab, se sincroniza con Drive).
-Se detiene cuando pasan todos, cuando se acaban las `--horas` de trabajo (contadas entre reanudaciones) o tras
-`--sin-avance` turnos seguidos sin mejorar el mejor resultado.
+Se detiene cuando pasan todos, cuando se acaban las `--horas` de trabajo (contadas entre reanudaciones), tras
+`--sin-avance-horas` de trabajo sin mejorar el mejor resultado o tras 5 turnos seguidos sin respuesta del harness.
+Si el servidor del harness se cae, se vuelve a levantar con la misma base de estado.
 
 Con `--reanudar`, un brazo a medias sigue con el mismo espacio de trabajo, la misma base de estado (memoria y
 adaptador de JEPA incluidos) y las horas que ya llevaba. La sesión es nueva (la anterior pudo quedar a medias), así que
@@ -60,8 +61,8 @@ def preparar(arm_dir: Path, config: dict, reanudar: bool) -> dict:
         shutil.rmtree(arm_dir)
     arm_dir.mkdir(parents=True)
     P.crear(ws)
-    return {"config": config, "turnos": [], "segundos": 0.0, "mejor": 0, "sin_avance": 0, "reanudaciones": 0,
-            "fin": None}
+    return {"config": config, "turnos": [], "segundos": 0.0, "mejor": 0, "sin_avance": 0, "seg_mejor": 0.0,
+            "reanudaciones": 0, "fin": None}
 
 
 def resumir(prog: dict) -> dict:
@@ -93,7 +94,7 @@ def resumir(prog: dict) -> dict:
     }
 
 
-def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: int, sin_avance: int,
+def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: int, sin_avance_horas: float,
                  puerto: int = 8797, activar: str = "", desactivar: str = "", reanudar: bool = False) -> dict:
     print(f"\n=== PROYECTO CONTINUO: {model_id} ({etiqueta}, {horas} h) ===", flush=True)
     arm_dir = OUT_ROOT / etiqueta
@@ -121,14 +122,22 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
         "HARNESS_VIVO_REVISION": "/dev/null",
         **E.interruptores(activar, desactivar),
     }
-    srv = subprocess.Popen(
-        [str(E.BIN_HV), "servir", "--bind", f"127.0.0.1:{puerto}", "--estado", str(db_path), "--proyecto", str(arm_dir),
-         "--token-archivo", str(tok_path)],
-        env=env, cwd=arm_dir, stdout=(arm_dir / "servidor.log").open("a", encoding="utf-8"), stderr=subprocess.STDOUT,
-    )
+    def levantar() -> subprocess.Popen:
+        tok_path.unlink(missing_ok=True)
+        return subprocess.Popen(
+            [str(E.BIN_HV), "servir", "--bind", f"127.0.0.1:{puerto}", "--estado", str(db_path), "--proyecto",
+             str(arm_dir), "--token-archivo", str(tok_path)],
+            env=env, cwd=arm_dir, stdout=(arm_dir / "servidor.log").open("a", encoding="utf-8"),
+            stderr=subprocess.STDOUT,
+        )
+
+    srv = levantar()
     sesion = f"continua-{etiqueta}-{prog.get('reanudaciones', 0)}-{int(time.time())}"
     primero = True
     limite = horas * 3600
+    # Un progreso guardado antes de medir el tiempo sin avance empieza a contar desde donde quedó.
+    prog.setdefault("seg_mejor", prog["segundos"])
+    sin_respuesta = 0
     try:
         tok = E._esperar_hv(base_url, tok_path)
         while True:
@@ -136,10 +145,21 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
                 prog["fin"] = "todo"
             elif prog["segundos"] >= limite:
                 prog["fin"] = "tiempo"
-            elif prog["sin_avance"] >= sin_avance:
+            elif prog["segundos"] - prog["seg_mejor"] >= sin_avance_horas * 3600:
                 prog["fin"] = "sin_avance"
+            elif sin_respuesta >= 5:
+                prog["fin"] = "sin_respuesta"
             if prog["fin"]:
                 break
+            if srv.poll() is not None:
+                # Si el servidor se cayó, cada turno fallaría al instante: se levanta otro sobre la misma base y la
+                # sesión nueva vuelve a recibir el objetivo completo.
+                print(f"  aviso: el servidor del harness se cayó (código {srv.returncode}); lo vuelvo a levantar",
+                      flush=True)
+                srv = levantar()
+                tok = E._esperar_hv(base_url, tok_path)
+                sesion = f"continua-{etiqueta}-{prog.get('reanudaciones', 0)}-{int(time.time())}"
+                primero = True
             ultimo = prog["turnos"][-1]["eval"] if prog["turnos"] else None
             # Si el modelo cambió las pruebas, se vuelven a poner las originales antes del turno y se le avisa.
             restauradas = P.restaurar_pruebas(ws)
@@ -159,6 +179,7 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
             except Exception as e:  # un turno colgado no tumba el brazo: cuenta el tiempo y sigue
                 print(f"  aviso: turno {len(prog['turnos']) + 1} sin respuesta del harness ({e})", flush=True)
                 resp = {}
+            sin_respuesta = 0 if resp else sin_respuesta + 1
             dur = time.monotonic() - t0
             primero = False
             turno = resp.get("turno") or {}
@@ -168,7 +189,7 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
             ev = P.evaluar(ws)
             prog["segundos"] += dur
             if ev["pasan"] > prog["mejor"]:
-                prog["mejor"], prog["sin_avance"] = ev["pasan"], 0
+                prog["mejor"], prog["sin_avance"], prog["seg_mejor"] = ev["pasan"], 0, prog["segundos"]
             else:
                 prog["sin_avance"] += 1
             rec = {"n": len(prog["turnos"]) + 1, "sesion": sesion, "duracion_s": round(dur, 1),
@@ -204,15 +225,18 @@ def main() -> None:
     ap.add_argument("--horas", type=float, default=10.0, help="horas de trabajo por brazo (sin contar la carga)")
     ap.add_argument("--pasos", type=int, default=120, help="pasos por turno (el harness acepta hasta 128)")
     ap.add_argument("--plazo", type=int, default=1800, help="segundos por turno (el harness acepta hasta 3600)")
-    ap.add_argument("--sin-avance", type=int, default=8, help="turnos seguidos sin mejorar antes de parar")
+    # Por horas y no por turnos: un turno corto (el modelo cierra antes del plazo) contaba igual que uno de 30 minutos,
+    # y en la corrida del 16-12 siete turnos sin mejorar fueron solo 0,9 h (el mayor hueco real fue 1,9 h).
+    ap.add_argument("--sin-avance-horas", type=float, default=3.0,
+                    help="horas de trabajo sin mejorar el mejor resultado antes de parar")
     ap.add_argument("--salida", default="comparacion_continua.json")
     ap.add_argument("--reanudar", action="store_true")
     args = ap.parse_args()
-    if args.horas <= 0 or not 1 <= args.pasos <= 128 or not 60 <= args.plazo <= 3600 or args.sin_avance < 1:
-        raise SystemExit("--horas > 0, --pasos entre 1 y 128, --plazo entre 60 y 3600, --sin-avance >= 1")
+    if args.horas <= 0 or not 1 <= args.pasos <= 128 or not 60 <= args.plazo <= 3600 or args.sin_avance_horas <= 0:
+        raise SystemExit("--horas > 0, --pasos entre 1 y 128, --plazo entre 60 y 3600, --sin-avance-horas > 0")
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
     comp = {
-        b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], args.horas, args.pasos, args.plazo, args.sin_avance,
+        b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], args.horas, args.pasos, args.plazo, args.sin_avance_horas,
                                     activar=b.get("activar", ""), desactivar=b.get("desactivar", ""),
                                     reanudar=args.reanudar)
         for b in E.leer_brazos(args.brazos)
