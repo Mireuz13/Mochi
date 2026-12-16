@@ -1214,6 +1214,17 @@ pub fn editar_archivo(args: &Value, cwd: &str) -> R<String> {
         );
     };
     let todas = verdadero(args, "todas");
+    if nuevo == viejo {
+        return err("texto_nuevo es igual a texto_viejo: no hay nada que cambiar");
+    }
+    // Un agregado (texto_nuevo empieza o termina con texto_viejo) aplicado dos veces duplica el código, y el modelo lo
+    // repetía sin notarlo: en la corrida del 16-12, 11 agregados repetidos, uno cinco veces seguidas.
+    if n == 1 && !todas && ya_aplicado(&texto, &viejo, &nuevo) {
+        return err(
+            "el cambio ya está en el archivo: texto_nuevo ya aparece donde está texto_viejo, así que no lo apliqué otra vez. \
+             Si de verdad quieres agregarlo de nuevo, incluye en texto_viejo las líneas que lo rodean",
+        );
+    }
     let (resultado, nota_flexible) = if n == 0 {
         if let Some(flex) = (!viejo.is_empty())
             .then(|| reemplazo_unico_flexible(&texto, &viejo, &nuevo))
@@ -1252,6 +1263,17 @@ pub fn editar_archivo(args: &Value, cwd: &str) -> R<String> {
         p.display(),
         if todas && n > 0 { n } else { 1 }
     ))
+}
+
+/// Si `nuevo` contiene a `viejo` y en el archivo la única aparición de `viejo` ya está dentro de `nuevo`, alineada como
+/// quedaría tras el reemplazo, el cambio ya se aplicó.
+fn ya_aplicado(texto: &str, viejo: &str, nuevo: &str) -> bool {
+    let (Some(desfase), Some(pos)) = (nuevo.find(viejo), texto.find(viejo)) else {
+        return false;
+    };
+    pos.checked_sub(desfase)
+        .and_then(|inicio| texto.get(inicio..))
+        .is_some_and(|resto| resto.starts_with(nuevo))
 }
 
 /// Cuando `texto_viejo` falla solo por espacios al final de línea o corrimiento uniforme de
@@ -1811,6 +1833,33 @@ mod pruebas {
         assert!(fnmatch("/home/u/x/.ssh/id", "*/.ssh/*"));
         assert!(fnmatch("/a/b.pem", "*.pem"));
         assert!(!fnmatch("/a/b.pemx", "*.pem"));
+    }
+
+    #[test]
+    fn editar_no_repite_un_agregado_ni_acepta_un_cambio_vacio() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = d.path().to_string_lossy().into_owned();
+        let a =
+            serde_json::json!({"ruta": "x.py", "contenido": "def f():\n    a = 1\n    return a\n"});
+        escribir_archivo(&a, &cwd).unwrap();
+        let leer = || std::fs::read_to_string(d.path().join("x.py")).unwrap();
+        // Agregar una línea después: la primera vez se aplica, la segunda no la duplica.
+        let e = serde_json::json!({"ruta": "x.py", "texto_viejo": "    a = 1\n", "texto_nuevo": "    a = 1\n    b = 2\n"});
+        assert!(editar_archivo(&e, &cwd).is_ok());
+        let err = format!("{:?}", editar_archivo(&e, &cwd).unwrap_err());
+        assert!(err.contains("ya está en el archivo"), "{err}");
+        assert_eq!(leer(), "def f():\n    a = 1\n    b = 2\n    return a\n");
+        // Agregar antes también.
+        let e = serde_json::json!({"ruta": "x.py", "texto_viejo": "def f():", "texto_nuevo": "import os\ndef f():"});
+        assert!(editar_archivo(&e, &cwd).is_ok());
+        assert!(editar_archivo(&e, &cwd).is_err());
+        assert_eq!(leer().matches("import os").count(), 1);
+        // Si el texto viejo está en otro lugar sin el agregado, se aplica.
+        let e = serde_json::json!({"ruta": "x.py", "texto_viejo": "return a", "texto_nuevo": "return a  # fin"});
+        assert!(editar_archivo(&e, &cwd).is_ok());
+        // Un cambio que no cambia nada se rechaza.
+        let e = serde_json::json!({"ruta": "x.py", "texto_viejo": "b = 2", "texto_nuevo": "b = 2"});
+        assert!(format!("{:?}", editar_archivo(&e, &cwd).unwrap_err()).contains("igual"));
     }
 
     #[test]

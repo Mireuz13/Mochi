@@ -4146,9 +4146,19 @@ pub(crate) fn esqueleto_comprobacion(cmd: &str) -> String {
                     | "--"
             )
         })
+        // Un argumento que es solo un número elige qué se prueba (`correr.py 05` y `correr.py 08` son etapas distintas):
+        // se conserva. En la corrida del 16-12 se rechazó recorrer las etapas una por una como si fueran la misma
+        // comprobación con otra ruta temporal.
+        .map(|tok| {
+            if tok.bytes().all(|b| b.is_ascii_digit()) {
+                tok.to_owned()
+            } else {
+                normalizar_comprobacion_sin_digitos(tok)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
-    normalizar_comprobacion_sin_digitos(&limpio)
+    limpio
 }
 
 #[cfg(test)]
@@ -4338,6 +4348,14 @@ mod pruebas_comprobacion_equivalente {
             verde("run tmp/base1.sqlite"),
         ];
         assert_eq!(c(&p4, cmd), 1);
+        // un número suelto elige qué se prueba: recorrer etapas no es repetir la misma comprobación
+        let etapas = vec![
+            verde("python3 tests/correr.py 07 2>&1 | tail -5"),
+            verde("python3 tests/correr.py 06 2>&1 | tail -5"),
+            verde("python3 tests/correr.py 05 2>&1 | tail -5"),
+        ];
+        assert_eq!(c(&etapas, "python3 tests/correr.py 08 2>&1 | tail -5"), 0);
+        assert_eq!(c(&etapas, "python3 tests/correr.py 07 2>&1 | tail -5"), 1);
         // comprobación distinta (otro esqueleto) corta la racha
         let p5 = vec![
             verde("run tmp/base3.sqlite"),

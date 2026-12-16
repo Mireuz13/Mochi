@@ -4088,7 +4088,10 @@ fn cuenta_de_node(l: &str) -> Option<(u32, u32)> {
 /// 226 de 247 rechazos por «ya pasó» cayeron sobre corridas que fallaban, y el aviso lo mandaba a cerrar el turno.
 fn cuenta_de_casos(l: &str) -> Option<(u32, u32)> {
     let baja = l.to_lowercase();
-    if !["pasan", "pasaron", "passed", "pass "].iter().any(|p| baja.contains(p)) {
+    if !["pasan", "pasaron", "passed", "pass "]
+        .iter()
+        .any(|p| baja.contains(p))
+    {
         return None;
     }
     let t: Vec<&str> = baja
@@ -4120,7 +4123,10 @@ pub(crate) fn comprobacion_paso(comando: &str, salida: &str) -> bool {
     let texto = crate::experiencia::texto_de_comprobacion(salida);
     let c = leer_comprobacion_con_comando(comando, &texto);
     (c.pasan > 0 && c.fallan == 0 && c.errores == 0)
-        || (c.errores == 0 && texto.lines().any(|l| l.trim_start().starts_with("Finished ")))
+        || (c.errores == 0
+            && texto
+                .lines()
+                .any(|l| l.trim_start().starts_with("Finished ")))
 }
 
 /// `./main.go:12:5: undefined: x`, que no lleva la palabra «error».
@@ -5657,16 +5663,34 @@ mod pruebas_guia {
 
         // Con tubería el código de salida se pierde: hace falta una señal de que pasó.
         let correr = "python3 tests/correr.py 2>&1 | tail -3";
-        assert!(!super::comprobacion_paso(correr, "FALLA 14_programas/15_reinas.pampa: x\n116 de 203 casos pasan"));
+        assert!(!super::comprobacion_paso(
+            correr,
+            "FALLA 14_programas/15_reinas.pampa: x\n116 de 203 casos pasan"
+        ));
         assert!(!super::comprobacion_paso(correr, "imprime algo"));
         assert!(super::comprobacion_paso(correr, "14 de 14 casos pasan"));
-        assert!(super::comprobacion_paso("cargo test 2>&1 | tail -3", "test result: ok. 5 passed; 0 failed"));
-        assert!(super::comprobacion_paso("cargo build 2>&1 | tail -2", "   Finished `dev` profile"));
+        assert!(super::comprobacion_paso(
+            "cargo test 2>&1 | tail -3",
+            "test result: ok. 5 passed; 0 failed"
+        ));
+        assert!(super::comprobacion_paso(
+            "cargo build 2>&1 | tail -2",
+            "   Finished `dev` profile"
+        ));
         assert!(super::comprobacion_paso("python3 main.py", "imprime algo"));
-        assert!(super::comprobacion_paso("cargo test || true", "test result: ok. 1 passed; 0 failed"));
-        let c = super::leer_comprobacion_con_comando(correr, "FALLA a/b.pampa: x\n86 de 203 casos pasan");
+        assert!(super::comprobacion_paso(
+            "cargo test || true",
+            "test result: ok. 1 passed; 0 failed"
+        ));
+        let c = super::leer_comprobacion_con_comando(
+            correr,
+            "FALLA a/b.pampa: x\n86 de 203 casos pasan",
+        );
         assert_eq!((c.pasan, c.fallan), (86, 117));
-        let c = super::leer_comprobacion_con_comando("x | grep FALLA", "FALLA a/b.pampa: x\nFALLA a/c.pampa: y");
+        let c = super::leer_comprobacion_con_comando(
+            "x | grep FALLA",
+            "FALLA a/b.pampa: x\nFALLA a/c.pampa: y",
+        );
         assert_eq!(c.fallan, 2);
 
         assert!(super::edita_codigo_por_bash("sed -i 's/1/2/' src/a.rs"));

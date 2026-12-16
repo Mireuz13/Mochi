@@ -1136,8 +1136,9 @@ mod pruebas {
                 &format!("Paso {i}."),
                 &format!("sed -i s/{i}/x/ src/a.rs && cargo test"),
             )?;
-            let senal: Value =
-                serde_json::from_str(&db.recientes_tarea(&sesion_tarea, "senal_jepa", 1)?[0].contenido)?;
+            let senal: Value = serde_json::from_str(
+                &db.recientes_tarea(&sesion_tarea, "senal_jepa", 1)?[0].contenido,
+            )?;
             sin_bucle = if senal["bucle_en"] == senal["paso"] {
                 0
             } else {
@@ -1155,7 +1156,10 @@ mod pruebas {
             )?;
             i += 1;
         }
-        assert!(!visto.1 && visto.0 == largo, "el freno no se soltó en {i} pasos: {visto:?}");
+        assert!(
+            !visto.1 && visto.0 == largo,
+            "el freno no se soltó en {i} pasos: {visto:?}"
+        );
         Ok(())
     }
 
