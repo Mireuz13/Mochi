@@ -2434,6 +2434,11 @@ pub(crate) fn leer_comprobacion_con_comando(comando: &str, texto: &str) -> Compr
             c.pasan += pasan;
             c.fallan += fallan;
         }
+        if let Some((pasan, total)) = cuenta_de_casos(l) {
+            c.corrio_pruebas = true;
+            c.pasan += pasan;
+            c.fallan += total - pasan;
+        }
         if let Some(nombre) = prueba_fallida(l.trim_end())
             && !vistas.contains(&nombre)
         {
@@ -4005,6 +4010,12 @@ const FALLA_EMPIEZA: &[&str] = &[
     "test result: FAILED",
     "Traceback (most recent call last):",
     "FAILED ",
+    "FALLA ",
+    "FALLA:",
+    "FALLÓ ",
+    "FALLÓ:",
+    "FALLO ",
+    "FALLO:",
     "--- FAIL:",
     "FAIL\t",
     "FAIL ",
@@ -4034,6 +4045,7 @@ fn salida_fallo_comprobacion(salida: &str) -> bool {
             || FALLA_CONTIENE.iter().any(|p| l.contains(p))
             || prueba_fallida(l).is_some()
             || cuenta_de_node(l).is_some_and(|(_, fallan)| fallan > 0)
+            || cuenta_de_casos(l).is_some_and(|(pasan, total)| pasan < total)
             || error_de_go(l)
             || (se_cayo && l.starts_with("thread '") && l.contains(" panicked at "))
     })
@@ -4046,7 +4058,11 @@ fn prueba_fallida(l: &str) -> Option<&str> {
         .strip_prefix("test ")
         .and_then(|r| r.strip_suffix(" ... FAILED"))
         .or_else(|| l.strip_prefix("---- ")?.strip_suffix(" stdout ----"));
-    cargo.or_else(|| {
+    let propio = || {
+        let (nombre, _) = l.strip_prefix("FALLA ")?.split_once(':')?;
+        (!nombre.is_empty() && !nombre.contains(' ')).then_some(nombre)
+    };
+    cargo.or_else(propio).or_else(|| {
         let r = l
             .strip_prefix("FAIL: ")
             .or_else(|| l.strip_prefix("ERROR: "))?;
@@ -4065,6 +4081,46 @@ fn cuenta_de_node(l: &str) -> Option<(u32, u32)> {
     n("pass ")
         .map(|n| (n, 0))
         .or_else(|| n("fail ").map(|n| (0, n)))
+}
+
+/// Una cuenta escrita a mano por el ejecutor de pruebas de un proyecto, en (pasan, total): «86 de 203 casos pasan»,
+/// «pasan 14 de 14», «12 of 15 tests passed». El proyecto continuo de 10 horas (2026-12-16) solo dice eso y «FALLA …»:
+/// 226 de 247 rechazos por «ya pasó» cayeron sobre corridas que fallaban, y el aviso lo mandaba a cerrar el turno.
+fn cuenta_de_casos(l: &str) -> Option<(u32, u32)> {
+    let baja = l.to_lowercase();
+    if !["pasan", "pasaron", "passed", "pass "].iter().any(|p| baja.contains(p)) {
+        return None;
+    }
+    let t: Vec<&str> = baja
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')'))
+        .filter(|x| !x.is_empty())
+        .collect();
+    t.windows(3).find_map(|w| {
+        let a = w[0].parse::<u32>().ok()?;
+        let b = w[2].parse::<u32>().ok()?;
+        (matches!(w[1], "de" | "of") && a <= b && b > 0).then_some((a, b))
+    })
+}
+
+/// ¿Se perdió el código de salida? Con una tubería (`| tail`, `| grep`) el comando termina bien aunque las pruebas fallen.
+fn salida_enmascarada(comando: &str) -> bool {
+    let c = lineas_fuera_heredoc(comando).replace("||", "");
+    c.contains('|') && !c.contains("pipefail")
+}
+
+/// ¿Esta comprobación pasó de verdad? Si la tubería esconde el código de salida, hace falta además una señal de que
+/// pasó (pruebas sin fallos o una compilación terminada); sin ella no se sabe, y no se puede dar por buena.
+pub(crate) fn comprobacion_paso(comando: &str, salida: &str) -> bool {
+    if salida_fallo_comprobacion(salida) {
+        return false;
+    }
+    if !salida_enmascarada(comando) {
+        return true;
+    }
+    let texto = crate::experiencia::texto_de_comprobacion(salida);
+    let c = leer_comprobacion_con_comando(comando, &texto);
+    (c.pasan > 0 && c.fallan == 0 && c.errores == 0)
+        || (c.errores == 0 && texto.lines().any(|l| l.trim_start().starts_with("Finished ")))
 }
 
 /// `./main.go:12:5: undefined: x`, que no lleva la palabra «error».
@@ -5565,6 +5621,11 @@ mod pruebas_guia {
             "main.c:1:10: fatal error: x.h: No such file or directory",
             "FAIL src/a.test.js",
             "> Task :app:compileDebugKotlin FAILED\nBUILD FAILED in 3s",
+            // El ejecutor del proyecto continuo, recortado con `| tail -3` o `| grep FALLA`.
+            "FALLA 14_programas/15_reinas.pampa: salida [], se esperaba ['8']\n116 de 203 casos pasan",
+            "FALLA 05_funciones/03_escribir_funcion.pampa: salida ['<funcion>']",
+            "86 de 203 casos pasan",
+            "12 of 15 tests passed",
         ] {
             assert!(
                 super::salida_fallo_comprobacion(sal),
@@ -5580,12 +5641,28 @@ mod pruebas_guia {
             "ℹ pass 2\nℹ fail 0",
             "ERROR: no encontré el archivo (a.txt)",
             "main.go:12:5 es la línea del cambio",
+            "14 de 14 casos pasan",
+            "La función se llama FALLA en el código",
         ] {
             assert!(
                 !super::salida_fallo_comprobacion(sal),
                 "no debía ser fallo: {sal}"
             );
         }
+
+        // Con tubería el código de salida se pierde: hace falta una señal de que pasó.
+        let correr = "python3 tests/correr.py 2>&1 | tail -3";
+        assert!(!super::comprobacion_paso(correr, "FALLA 14_programas/15_reinas.pampa: x\n116 de 203 casos pasan"));
+        assert!(!super::comprobacion_paso(correr, "imprime algo"));
+        assert!(super::comprobacion_paso(correr, "14 de 14 casos pasan"));
+        assert!(super::comprobacion_paso("cargo test 2>&1 | tail -3", "test result: ok. 5 passed; 0 failed"));
+        assert!(super::comprobacion_paso("cargo build 2>&1 | tail -2", "   Finished `dev` profile"));
+        assert!(super::comprobacion_paso("python3 main.py", "imprime algo"));
+        assert!(super::comprobacion_paso("cargo test || true", "test result: ok. 1 passed; 0 failed"));
+        let c = super::leer_comprobacion_con_comando(correr, "FALLA a/b.pampa: x\n86 de 203 casos pasan");
+        assert_eq!((c.pasan, c.fallan), (86, 117));
+        let c = super::leer_comprobacion_con_comando("x | grep FALLA", "FALLA a/b.pampa: x\nFALLA a/c.pampa: y");
+        assert_eq!(c.fallan, 2);
 
         assert!(super::edita_codigo_por_bash("sed -i 's/1/2/' src/a.rs"));
         assert!(super::edita_codigo_por_bash(

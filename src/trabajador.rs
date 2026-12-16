@@ -829,6 +829,15 @@ impl Trabajador {
                         ajuste.max_salida_tokens = cabe;
                     }
                 }
+                // Tras una respuesta cortada, lo que se pide es una acción corta: con el tope entero cada corte seguido
+                // gastaba unos 3 minutos (2026-12-16: cuatro cortes y un timeout se comieron 16 minutos de un turno).
+                if let Some(ajuste) = &mut contexto.ajuste_modelo
+                    && db.cortes_seguidos(&t.id)? > 0
+                {
+                    let razonar = u32::try_from(contexto.tope_razonamiento.max(0)).unwrap_or(0);
+                    ajuste.max_salida_tokens =
+                        ajuste.max_salida_tokens.min(TOPE_TRAS_CORTE + razonar);
+                }
                 let solicitud = Solicitud {
                     prompt: &contexto.prompt,
                     proyecto: &contexto.proyecto,
@@ -1274,8 +1283,11 @@ impl Trabajador {
                             let cmd = v["argumentos"]["comando"].as_str();
                             let comprobacion = nom == "bash"
                                 && cmd.is_some_and(crate::contexto::es_comprobacion_pub);
+                            // Con `| tail` o `| grep` el comando termina bien aunque fallen pruebas: sin una señal de que
+                            // pasó, no se rechaza repetirla como si «ya hubiera pasado».
                             let verde = e.tipo == "herramienta"
-                                && !crate::contexto::salida_fallo_comprobacion_pub(
+                                && crate::contexto::comprobacion_paso(
+                                    cmd.unwrap_or_default(),
                                     v["salida"].as_str().unwrap_or_default(),
                                 );
                             Some(PasoComprobacion {
@@ -3953,6 +3965,10 @@ async fn esperar_cancelacion(db: &Almacen, id: &str) {
 }
 
 /// Tokens de salida que caben en `plazo` a `velocidad` tok/s, con margen para el prefill y la variación.
+/// Tokens de salida (sin contar el razonamiento) para el paso que sigue a una respuesta cortada: alcanzan para una
+/// llamada corta o unas 100 líneas de `escribir_archivo`, que es lo que pide la guía del corte.
+const TOPE_TRAS_CORTE: u32 = 4096;
+
 fn tope_por_plazo(velocidad: f64, plazo: Duration) -> u32 {
     let segundos = plazo.as_secs_f64() - 20.0;
     (velocidad * segundos * 0.85).clamp(512.0, f64::from(u32::MAX)) as u32
