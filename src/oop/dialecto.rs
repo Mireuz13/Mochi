@@ -25,19 +25,32 @@ pub trait Dialecto: Send + Sync {
     /// `tool_calls`.
     fn normalizar(&self, v: &mut Value, nativas_activas: bool, herramientas: &[HerramientaNativa]) {
         normalizar_pensamiento(v);
-        if !nativas_activas || self.marcas_llamada().is_empty() {
+        if !nativas_activas {
             return;
         }
         let Some(m) = v.pointer_mut("/choices/0/message") else {
             return;
         };
+        normalizar_harmony(m, herramientas);
+        // Un fin de turno pegado al final (`</s>`, `<end_of_turn>`…) no es parte de la respuesta y tapaba la llamada.
+        if let Some(contenido) = m["content"].as_str() {
+            let limpio = quitar_fines(contenido);
+            if limpio.len() != contenido.trim().len() {
+                m["content"] = Value::String(limpio.to_owned());
+            }
+        }
         if m["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
             return;
         }
-        if let Some(contenido) = m["content"].as_str()
-            && let Some((prosa, llamadas)) =
-                llamadas_en_texto(contenido, self.marcas_llamada(), herramientas)
-        {
+        let Some(contenido) = m["content"].as_str() else {
+            return;
+        };
+        let marcas = self.marcas_llamada();
+        let hallado = (!marcas.is_empty())
+            .then(|| llamadas_en_texto(contenido, marcas, herramientas))
+            .flatten()
+            .or_else(|| llamadas_universales(contenido, herramientas));
+        if let Some((prosa, llamadas)) = hallado {
             m["content"] = if prosa.is_empty() {
                 Value::Null
             } else {
@@ -179,20 +192,51 @@ const FINES_DE_TURNO: &[&str] = &[
     "<|eom_id|>",
     "<|eot_id|>",
     "<|end_of_text|>",
+    "<|endoftext|>",
     "<|im_end|>",
+    "<|end|>",
+    "<|return|>",
+    "<end_of_turn>",
     "</s>",
 ];
 
+/// El texto sin los fines de turno que haya al final.
+fn quitar_fines(contenido: &str) -> &str {
+    let mut t = contenido.trim();
+    while let Some(sin) = FINES_DE_TURNO.iter().find_map(|f| t.strip_suffix(f)) {
+        t = sin.trim_end();
+    }
+    t
+}
+
+/// Si el nombre es una herramienta del catálogo, también escrito como la llaman otros agentes (`Bash`, `read_file`,
+/// `functions.bash`): el motor lo corrige al interpretar la llamada (`reparar::corregir_nombre`).
 fn nombre_conocido(nombre: &str, herramientas: &[HerramientaNativa]) -> bool {
     if matches!(nombre, "finalizar" | "continuar" | "esperar_hijo") || herramientas.is_empty() {
         return !nombre.trim().is_empty();
     }
     let norm = normalizar_nombre_nativo(nombre);
-    herramientas.iter().any(|h| {
+    if herramientas.iter().any(|h| {
         h.nombre == nombre
             || nombre_herramienta_nativa(&h.nombre) == nombre
             || normalizar_nombre_nativo(&h.nombre) == norm
-    })
+    }) {
+        return true;
+    }
+    let catalogo: Vec<crate::reparar::Herramienta> = herramientas
+        .iter()
+        .map(|h| crate::reparar::Herramienta {
+            nombre: nombre_herramienta_nativa(&h.nombre),
+            props: Vec::new(),
+        })
+        .chain(
+            ["finalizar", "continuar", "esperar_hijo"].map(|n| crate::reparar::Herramienta {
+                nombre: n.into(),
+                props: Vec::new(),
+            }),
+        )
+        .collect();
+    !crate::reparar::corregir_nombre(nombre, true, &catalogo).is_empty()
 }
 
 /// `{"name", "arguments" | "parameters" | "args"}` (o envuelto en `{"function": {...}}`) a una llamada nativa.
@@ -241,10 +285,7 @@ fn llamadas_en_texto(
     marcas: &[&str],
     herramientas: &[HerramientaNativa],
 ) -> Option<(String, Vec<Value>)> {
-    let mut t = contenido.trim();
-    while let Some(sin) = FINES_DE_TURNO.iter().find_map(|f| t.strip_suffix(f)) {
-        t = sin.trim_end();
-    }
+    let t = quitar_fines(contenido);
     let (i, marca) = marcas
         .iter()
         .filter_map(|m| t.find(m).map(|i| (i, *m)))
@@ -290,6 +331,262 @@ fn llamadas_en_texto(
         }
     }
     (!llamadas.is_empty()).then_some((prosa, llamadas))
+}
+
+/// Formas de llamar que no dependen de la familia, cuando ocupan el final del mensaje y cada llamada es a una
+/// herramienta del catálogo:
+/// - dos o más bloques `<tool_call>…</tool_call>` seguidos (con uno solo ya lo lee el motor, que antes con varios
+///   ejecutaba solo el último y perdía los demás);
+/// - un bloque ```` ```json ```` (o sin lenguaje) con `{"name", "arguments"}`, como los escriben Gemma, Phi o un
+///   modelo sin plantilla de herramientas, que antes cerraba la tarea con la llamada como respuesta;
+/// - un bloque ```` ```tool_code ```` con `nombre(clave="valor")`, el formato de Gemma.
+fn llamadas_universales(
+    contenido: &str,
+    herramientas: &[HerramientaNativa],
+) -> Option<(String, Vec<Value>)> {
+    let t = quitar_fines(contenido);
+    if let Some(r) = bloques_tool_call(t, herramientas) {
+        return Some(r);
+    }
+    // El mensaje entero es una o varias llamadas en JSON, sin marca.
+    if t.starts_with(['{', '['])
+        && let Some(objetos) = jsons_seguidos(t)
+        && objetos
+            .iter()
+            .all(|o| o.get("name").is_some() || o.get("function").is_some())
+    {
+        let llamadas = objetos
+            .iter()
+            .map(|o| objeto_a_llamada(o, herramientas))
+            .collect::<Option<Vec<_>>>()?;
+        return Some((String::new(), llamadas));
+    }
+    let sin_cierre = t.strip_suffix("```")?;
+    let apertura = sin_cierre.rfind("```")?;
+    let prosa = t[..apertura].trim().to_owned();
+    let bloque = &sin_cierre[apertura + 3..];
+    let (lengua, cuerpo) = bloque.split_once('\n').unwrap_or(("", bloque));
+    let lengua = lengua.trim().to_ascii_lowercase();
+    let cuerpo = cuerpo.trim();
+    let mut llamadas = Vec::new();
+    match lengua.as_str() {
+        "" | "json" | "tool_call" | "tool_calls" if cuerpo.starts_with(['{', '[']) => {
+            for o in jsons_seguidos(cuerpo)? {
+                llamadas.push(objeto_a_llamada(&o, herramientas)?);
+            }
+        }
+        "tool_code" | "tool_call_python" => {
+            for linea in cuerpo.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let (nombre, args) = llamada_python(linea)?;
+                llamadas.push(objeto_a_llamada(
+                    &json!({"name": nombre, "arguments": args}),
+                    herramientas,
+                )?);
+            }
+        }
+        _ => return None,
+    }
+    (!llamadas.is_empty()).then_some((prosa, llamadas))
+}
+
+/// Dos o más bloques `<tool_call>…</tool_call>` que llegan hasta el final del texto, todos legibles.
+fn bloques_tool_call(t: &str, herramientas: &[HerramientaNativa]) -> Option<(String, Vec<Value>)> {
+    const ABRE: &str = "<tool_call>";
+    const CIERRA: &str = "</tool_call>";
+    if !t.ends_with(CIERRA) {
+        return None;
+    }
+    // Desde la primera apertura que deje todo el resto como bloques seguidos.
+    'inicio: for (ini, _) in t.match_indices(ABRE) {
+        let mut resto = &t[ini..];
+        let mut llamadas = Vec::new();
+        while !resto.is_empty() {
+            let Some(r) = resto.strip_prefix(ABRE) else {
+                continue 'inicio;
+            };
+            // El cierre que va seguido de otro bloque o del final (un `</tool_call>` citado dentro de un argumento
+            // no cuenta).
+            let mut desde = 0;
+            let fin = loop {
+                let Some(rel) = r[desde..].find(CIERRA) else {
+                    continue 'inicio;
+                };
+                let idx = desde + rel;
+                let tras = r[idx + CIERRA.len()..].trim_start();
+                if tras.is_empty() || tras.starts_with(ABRE) {
+                    break idx;
+                }
+                desde = idx + CIERRA.len();
+            };
+            let Some((nombre, args)) =
+                crate::motor::llamada_de_bloque(r[..fin].trim(), herramientas)
+            else {
+                continue 'inicio;
+            };
+            llamadas.push(json!({"type": "function", "function": {
+                "name": nombre_herramienta_nativa(&nombre), "arguments": args.to_string()}}));
+            resto = r[fin + CIERRA.len()..].trim_start();
+        }
+        if llamadas.len() >= 2 {
+            return Some((t[..ini].trim().to_owned(), llamadas));
+        }
+        return None;
+    }
+    None
+}
+
+/// `nombre(clave="valor", n=3, b=True)`, también dentro de `print(…)` y con prefijo `default_api.`: el nombre y los
+/// argumentos como objeto. Solo valores simples (textos, números, `True`/`False`/`None`) y argumentos con nombre.
+fn llamada_python(linea: &str) -> Option<(String, Value)> {
+    let mut t = linea.trim();
+    if let Some(r) = t.strip_prefix("print(").and_then(|r| r.strip_suffix(')')) {
+        t = r.trim();
+    }
+    let abre = t.find('(')?;
+    let nombre = t[..abre].trim();
+    let nombre = nombre.strip_prefix("default_api.").unwrap_or(nombre);
+    if nombre.is_empty()
+        || !nombre
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    {
+        return None;
+    }
+    let c: Vec<char> = t[abre + 1..].strip_suffix(')')?.chars().collect();
+    let mut args = serde_json::Map::new();
+    let mut i = 0;
+    let saltar = |i: &mut usize| {
+        while *i < c.len() && c[*i].is_whitespace() {
+            *i += 1;
+        }
+    };
+    loop {
+        saltar(&mut i);
+        if i >= c.len() {
+            break;
+        }
+        let ini = i;
+        while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '_') {
+            i += 1;
+        }
+        let clave: String = c[ini..i].iter().collect();
+        saltar(&mut i);
+        if clave.is_empty() || c.get(i) != Some(&'=') {
+            return None;
+        }
+        i += 1;
+        saltar(&mut i);
+        let valor = match *c.get(i)? {
+            q @ ('"' | '\'') => {
+                let triple = c.get(i + 1) == Some(&q) && c.get(i + 2) == Some(&q);
+                i += if triple { 3 } else { 1 };
+                let mut texto = String::new();
+                loop {
+                    let x = *c.get(i)?;
+                    if x == '\\' {
+                        let e = *c.get(i + 1)?;
+                        texto.push(match e {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            otro => otro,
+                        });
+                        i += 2;
+                        continue;
+                    }
+                    if x == q && (!triple || (c.get(i + 1) == Some(&q) && c.get(i + 2) == Some(&q)))
+                    {
+                        i += if triple { 3 } else { 1 };
+                        break;
+                    }
+                    texto.push(x);
+                    i += 1;
+                }
+                Value::String(texto)
+            }
+            _ => {
+                let ini = i;
+                while i < c.len() && c[i] != ',' {
+                    i += 1;
+                }
+                let crudo: String = c[ini..i].iter().collect();
+                match crudo.trim() {
+                    "True" | "true" => Value::Bool(true),
+                    "False" | "false" => Value::Bool(false),
+                    "None" | "null" => Value::Null,
+                    n => serde_json::from_str::<serde_json::Number>(n)
+                        .ok()
+                        .map(Value::Number)?,
+                }
+            }
+        };
+        args.insert(clave, valor);
+        saltar(&mut i);
+        match c.get(i) {
+            Some(',') => i += 1,
+            None => break,
+            _ => return None,
+        }
+    }
+    Some((nombre.to_owned(), Value::Object(args)))
+}
+
+/// Formato harmony de gpt-oss cuando el servidor no lo separa: `<|channel|>analysis<|message|>…` es razonamiento,
+/// `<|channel|>final<|message|>…` la respuesta y `<|channel|>commentary to=functions.NOMBRE …<|message|>{json}<|call|>`
+/// una llamada.
+fn normalizar_harmony(m: &mut Value, herramientas: &[HerramientaNativa]) {
+    let Some(contenido) = m["content"].as_str() else {
+        return;
+    };
+    if !contenido.contains("<|channel|>") || !contenido.contains("<|message|>") {
+        return;
+    }
+    let (mut analisis, mut final_, mut llamadas) = (Vec::new(), None, Vec::new());
+    for tramo in contenido.split("<|channel|>").skip(1) {
+        let Some((cabecera, cuerpo)) = tramo.split_once("<|message|>") else {
+            return;
+        };
+        let mut cuerpo = cuerpo;
+        for fin in ["<|end|>", "<|call|>", "<|return|>", "<|start|>"] {
+            if let Some(i) = cuerpo.find(fin) {
+                cuerpo = &cuerpo[..i];
+            }
+        }
+        let cuerpo = cuerpo.trim();
+        let canal = cabecera.split_whitespace().next().unwrap_or("");
+        if let Some(destino) = cabecera
+            .split_whitespace()
+            .find_map(|p| p.strip_prefix("to="))
+        {
+            let nombre = destino.strip_prefix("functions.").unwrap_or(destino);
+            let args: Value = match serde_json::from_str(cuerpo) {
+                Ok(v @ Value::Object(_)) => v,
+                _ => return,
+            };
+            let Some(l) =
+                objeto_a_llamada(&json!({"name": nombre, "arguments": args}), herramientas)
+            else {
+                return;
+            };
+            llamadas.push(l);
+        } else if canal == "analysis" {
+            analisis.push(cuerpo.to_owned());
+        } else if canal == "final" {
+            final_ = Some(cuerpo.to_owned());
+        } else {
+            return;
+        }
+    }
+    let ya_hay = ["reasoning_content", "reasoning"]
+        .iter()
+        .any(|k| m[*k].as_str().is_some_and(|s| !s.trim().is_empty()));
+    if !ya_hay && !analisis.is_empty() {
+        m["reasoning_content"] = Value::String(analisis.join("\n"));
+    }
+    m["content"] = final_.map_or(Value::Null, Value::String);
+    if !llamadas.is_empty() && !m["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
+        m["tool_calls"] = Value::Array(llamadas);
+    }
 }
 
 #[cfg(test)]

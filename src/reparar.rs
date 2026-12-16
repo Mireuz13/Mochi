@@ -13,19 +13,88 @@ static FICHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<\|[^|>]{0,12}\|>"
 static NOMBRE_VALIDO: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z_]{3,40}$").expect("nombre"));
 
+/// Nombres con que otros agentes llaman a las mismas herramientas (Claude Code, Gemini CLI, OpenHands, Cline, Codex,
+/// SWE-agent…), ya pasados por `forma_nombre`. Solo se usan si el destino está en el catálogo y el nombre original no.
 const ALIAS: &[(&str, &str)] = &[
     ("crear_archivo", "escribir_archivo"),
+    ("write", "escribir_archivo"),
     ("write_file", "escribir_archivo"),
+    ("write_to_file", "escribir_archivo"),
     ("create_file", "escribir_archivo"),
+    ("save_file", "escribir_archivo"),
+    ("read", "leer_archivo"),
     ("read_file", "leer_archivo"),
+    ("view", "leer_archivo"),
+    ("view_file", "leer_archivo"),
+    ("open_file", "leer_archivo"),
+    ("cat", "leer_archivo"),
+    ("edit", "editar_archivo"),
     ("edit_file", "editar_archivo"),
+    ("replace", "editar_archivo"),
+    ("str_replace", "editar_archivo"),
+    ("replace_in_file", "editar_archivo"),
+    ("search_replace", "editar_archivo"),
     ("list_files", "listar"),
+    ("list_dir", "listar"),
+    ("list_directory", "listar"),
     ("ls", "listar"),
     ("shell", "bash"),
+    ("terminal", "bash"),
     ("run_command", "bash"),
+    ("run_shell_command", "bash"),
+    ("run_terminal_cmd", "bash"),
+    ("execute_bash", "bash"),
+    ("execute_command", "bash"),
+    ("exec_command", "bash"),
     ("grep", "buscar"),
     ("search", "buscar"),
+    ("search_files", "buscar"),
+    ("search_file_content", "buscar"),
+    ("grep_search", "buscar"),
+    ("finish", "finalizar"),
+    ("final_answer", "finalizar"),
+    ("attempt_completion", "finalizar"),
+    ("submit", "finalizar"),
+    ("task_complete", "finalizar"),
 ];
+
+/// Herramientas de edición «todo en uno» que deciden qué hacer por su argumento `command`.
+const EDITORES_MULTIUSO: &[&str] = &[
+    "str_replace_editor",
+    "str_replace_based_edit_tool",
+    "text_editor",
+    "file_editor",
+];
+
+/// Forma común de un nombre de herramienta: sin prefijo de espacio de nombres (`functions.`, `default_api.`…), en
+/// minúsculas y con `_` en vez de mayúsculas internas, guiones, espacios o puntos (`Bash` → `bash`,
+/// `ReadFile` → `read_file`, `leer-archivo` → `leer_archivo`).
+pub fn forma_nombre(nombre: &str) -> String {
+    let mut n = nombre.trim();
+    for prefijo in ["functions.", "function.", "tools.", "tool.", "default_api."] {
+        if let Some(r) = n.strip_prefix(prefijo) {
+            n = r;
+        }
+    }
+    let mut out = String::with_capacity(n.len() + 4);
+    let mut previa_minuscula = false;
+    for c in n.chars() {
+        if c.is_uppercase() {
+            if previa_minuscula {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+            previa_minuscula = false;
+        } else if matches!(c, '-' | ' ' | '.') {
+            out.push('_');
+            previa_minuscula = false;
+        } else {
+            out.push(c);
+            previa_minuscula = c.is_lowercase() || c.is_ascii_digit();
+        }
+    }
+    out
+}
 
 /// Una herramienta del catálogo: nombre y sus argumentos (clave, tipo) en el orden del catálogo.
 #[derive(Debug, Clone, Deserialize)]
@@ -131,14 +200,20 @@ pub fn corregir_nombre(nombre: &str, alias: bool, catalogo: &[Herramienta]) -> S
     if catalogo.iter().any(|h| h.nombre == nombre) || nombre.starts_with("mcp__") {
         return String::new();
     }
+    // `Bash`, `functions.bash` o `leer-archivo`: la misma herramienta escrita de otra forma.
+    let forma = forma_nombre(nombre);
+    if forma != nombre && catalogo.iter().any(|h| h.nombre == forma) {
+        return forma;
+    }
     // Revisar alias ANTES de `NOMBRE_VALIDO` (permite `"ls"` de 2 caracteres) y solo devolverlos
     // si la herramienta destino existe efectivamente en `catalogo`.
     if alias
-        && let Some((_, r)) = ALIAS.iter().find(|(a, _)| *a == nombre)
+        && let Some((_, r)) = ALIAS.iter().find(|(a, _)| *a == forma)
         && catalogo.iter().any(|h| h.nombre == *r)
     {
         return (*r).to_owned();
     }
+    let nombre = forma.as_str();
     if !NOMBRE_VALIDO.is_match(nombre) {
         return String::new();
     }
@@ -281,6 +356,130 @@ fn reparar_varios(texto: &str, claves: &[String]) -> String {
     format!("{{{}}}", partes.join(", "))
 }
 
+/// `str_replace_editor {command: view|create|str_replace, …}` a la herramienta del catálogo que hace eso, con los
+/// argumentos de esa herramienta (`view_range` → `desde`/`lineas`, `file_text` → `contenido`). Los demás nombres en
+/// inglés (`path`, `old_str`…) los repara `footguns::reparar_alias` al ejecutar.
+fn despachar_editor(
+    nombre: &str,
+    args: &Value,
+    alias: bool,
+    catalogo: &[Herramienta],
+) -> Option<(String, Value)> {
+    if !alias
+        || catalogo.iter().any(|h| h.nombre == nombre)
+        || !EDITORES_MULTIUSO.contains(&forma_nombre(nombre).as_str())
+    {
+        return None;
+    }
+    let mut o = args.as_object()?.clone();
+    let comando = o.remove("command")?;
+    let destino = match comando.as_str()? {
+        "view" | "read" => "leer_archivo",
+        "create" | "write" => "escribir_archivo",
+        "str_replace" | "replace" => "editar_archivo",
+        _ => return None,
+    };
+    if !catalogo.iter().any(|h| h.nombre == destino) {
+        return None;
+    }
+    if let Some(rango) = o.remove("view_range")
+        && let Some([a, b]) = rango.as_array().map(Vec::as_slice)
+        && let Some(a) = a.as_i64().filter(|a| *a >= 1)
+    {
+        o.insert("desde".into(), Value::from(a));
+        if let Some(b) = b.as_i64().filter(|b| *b >= a) {
+            o.insert("lineas".into(), Value::from(b - a + 1));
+        }
+    }
+    if let Some(texto) = o.remove("file_text") {
+        o.entry("contenido").or_insert(texto);
+    }
+    Some((destino.to_owned(), Value::Object(o)))
+}
+
+/// JSON como lo escriben a veces los modelos: coma antes de `}` o `]`, comillas simples, `True`/`False`/`None` de
+/// Python o saltos de línea sin escapar dentro de un texto. Solo cambia lo que está fuera de los textos (y escapa los
+/// saltos dentro); devuelve el objeto si así queda JSON válido.
+fn json_laxo(crudo: &str) -> Option<Value> {
+    let t = crudo.trim();
+    if !t.starts_with('{') {
+        return None;
+    }
+    let c: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(t.len() + 8);
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '"' || ch == '\'' {
+            // Un texto entre comillas: se copia con comillas dobles, escapando lo que haga falta.
+            out.push('"');
+            i += 1;
+            let mut cerrado = false;
+            while i < c.len() {
+                let x = c[i];
+                if x == '\\' && i + 1 < c.len() {
+                    if ch == '\'' && c[i + 1] == '\'' {
+                        out.push('\'');
+                    } else {
+                        out.push(x);
+                        out.push(c[i + 1]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if x == ch {
+                    cerrado = true;
+                    i += 1;
+                    break;
+                }
+                match x {
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    x => out.push(x),
+                }
+                i += 1;
+            }
+            if !cerrado {
+                return None;
+            }
+            out.push('"');
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < c.len() && c[j].is_whitespace() {
+                j += 1;
+            }
+            if j < c.len() && (c[j] == '}' || c[j] == ']') {
+                i += 1;
+                continue;
+            }
+        }
+        if ch.is_ascii_alphabetic() && (i == 0 || !c[i - 1].is_ascii_alphanumeric()) {
+            let mut j = i;
+            while j < c.len() && (c[j].is_ascii_alphanumeric() || c[j] == '_') {
+                j += 1;
+            }
+            let palabra: String = c[i..j].iter().collect();
+            out.push_str(match palabra.as_str() {
+                "True" => "true",
+                "False" => "false",
+                "None" => "null",
+                otra => otra,
+            });
+            i = j;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    serde_json::from_str::<Value>(&out)
+        .ok()
+        .filter(Value::is_object)
+}
+
 /// `reparar_llamada(nombre, crudo, varios, alias)`.
 pub fn reparar(
     nombre: &str,
@@ -308,7 +507,25 @@ pub fn reparar(
         nombre = corregido;
     }
     let crudo = if crudo.is_empty() { "{}" } else { crudo };
-    if let Some(args) = json_py(crudo) {
+    let mut args = json_py(crudo);
+    if args.is_none()
+        && let Some(v) = json_laxo(crudo)
+    {
+        notas.push("argumentos con JSON mal formado".into());
+        args = Some(v);
+    }
+    if let Some(args) = args {
+        let (nombre, args) = match despachar_editor(&nombre, &args, alias, catalogo) {
+            Some((destino, nuevos)) => {
+                notas.push(format!(
+                    "{} {} se hizo con {destino}",
+                    nombre.chars().take(60).collect::<String>(),
+                    args["command"].as_str().unwrap_or_default()
+                ));
+                (destino, nuevos)
+            }
+            None => (nombre, args),
+        };
         return Reparada {
             nombre,
             args: Some(args),

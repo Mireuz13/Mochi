@@ -1451,9 +1451,13 @@ fn llamada_a_decision(nombre: &str, args: Value) -> Option<String> {
                 .as_u64()
                 .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         },
-        "finalizar" => Decision::Finalizar {
-            respuesta: args["respuesta"].as_str().unwrap_or_default().to_owned(),
-        },
+        "finalizar" => {
+            // `answer`, `result`… en vez de `respuesta`: sin esto la tarea cerraba con la respuesta vacía.
+            let args = crate::footguns::reparar_alias("finalizar", &args).map_or(args, |(v, _)| v);
+            Decision::Finalizar {
+                respuesta: args["respuesta"].as_str().unwrap_or_default().to_owned(),
+            }
+        }
         otro => Decision::Herramienta {
             nombre: normalizar_nombre_nativo(otro),
             argumentos: args,
@@ -1965,7 +1969,16 @@ fn extraer_tool_call_xml(contenido: &str, herramientas: &[HerramientaNativa]) ->
         .rev()
         .map(|ini| sin_cierre[ini + "<tool_call>".len()..].trim())
         .find(|c| c.starts_with("<function=") || (c.starts_with('{') && c.ends_with('}')))?;
+    let (nombre, args) = llamada_de_bloque(cuerpo, herramientas)?;
+    llamada_a_decision(&nombre, args)
+}
 
+/// Nombre (del catálogo) y argumentos del cuerpo de un bloque `<tool_call>…</tool_call>`, en XML de Qwen
+/// (`<function=…><parameter=…>`) o en JSON (`{"name", "arguments"}`).
+pub(crate) fn llamada_de_bloque(
+    cuerpo: &str,
+    herramientas: &[HerramientaNativa],
+) -> Option<(String, Value)> {
     let resolver_nombre = |raw: &str| -> Option<String> {
         let limpio = raw.trim();
         if limpio.is_empty() {
@@ -2079,7 +2092,7 @@ fn extraer_tool_call_xml(contenido: &str, herramientas: &[HerramientaNativa]) ->
             }
             cur = &v_resto[pfin + "</parameter>".len()..];
         }
-        return llamada_a_decision(&nombre, Value::Object(mapa));
+        return Some((nombre, Value::Object(mapa)));
     }
 
     // Formato JSON dentro de <tool_call>{"name": "...", "arguments": {...}}</tool_call>
@@ -2102,7 +2115,7 @@ fn extraer_tool_call_xml(contenido: &str, herramientas: &[HerramientaNativa]) ->
             }
             otro => otro,
         };
-        return llamada_a_decision(&nombre, args);
+        return Some((nombre, args));
     }
     None
 }
@@ -3331,5 +3344,303 @@ mod pruebas_ergonomia_modelos {
         assert!(
             matches!(&e.en_cola[0], Decision::Herramienta { argumentos, .. } if argumentos["texto_viejo"] == "x")
         );
+    }
+}
+
+#[cfg(test)]
+mod pruebas_otros_agentes {
+    use super::*;
+
+    fn cat() -> Vec<HerramientaNativa> {
+        let p = |props: Value| json!({"type": "object", "properties": props});
+        [
+            ("leer_archivo", json!({"ruta": {"type": "string"}, "desde": {"type": "integer"}})),
+            ("escribir_archivo", json!({"ruta": {"type": "string"}, "contenido": {"type": "string"}})),
+            (
+                "editar_archivo",
+                json!({"ruta": {"type": "string"}, "texto_viejo": {"type": "string"}, "texto_nuevo": {"type": "string"}}),
+            ),
+            ("bash", json!({"comando": {"type": "string"}})),
+            ("listar", json!({"ruta": {"type": "string"}})),
+            ("buscar", json!({"patron": {"type": "string"}, "ruta": {"type": "string"}})),
+        ]
+        .into_iter()
+        .map(|(n, props)| HerramientaNativa {
+            nombre: n.into(),
+            descripcion: String::new(),
+            parametros: p(props),
+        })
+        .collect()
+    }
+
+    fn nativa(nombre: &str, args: &str) -> Value {
+        json!({"choices": [{"finish_reason": "tool_calls", "message": {"content": null,
+            "tool_calls": [{"type": "function", "function": {"name": nombre, "arguments": args}}]}}]})
+    }
+
+    fn texto(c: &str) -> Value {
+        json!({"choices": [{"finish_reason": "stop", "message": {"content": c}}]})
+    }
+
+    /// La decisión que sale de la respuesta, con los argumentos ya reparados como hará el trabajador.
+    fn decision(mut v: Value) -> (Decision, usize) {
+        let c = cat();
+        normalizar_respuesta(&mut v, "un-modelo-cualquiera", true, &c);
+        let e = extraer_respuesta_local(&v, true, &c).unwrap();
+        let d = match parsear(&e.texto).unwrap() {
+            Decision::Herramienta { nombre, argumentos } => Decision::Herramienta {
+                argumentos: crate::footguns::reparar_alias(&nombre, &argumentos)
+                    .map_or(argumentos, |(a, _)| a),
+                nombre,
+            },
+            otra => otra,
+        };
+        (d, e.en_cola.len())
+    }
+
+    fn herramienta(v: Value) -> (String, Value) {
+        match decision(v).0 {
+            Decision::Herramienta { nombre, argumentos } => (nombre, argumentos),
+            otra => panic!("{otra:?}"),
+        }
+    }
+
+    #[test]
+    fn entiende_los_nombres_de_otros_agentes() {
+        for (nombre, args, esperado, clave, valor) in [
+            ("Bash", r#"{"command": "ls"}"#, "bash", "comando", "ls"),
+            (
+                "functions.bash",
+                r#"{"comando": "ls"}"#,
+                "bash",
+                "comando",
+                "ls",
+            ),
+            (
+                "execute_bash",
+                r#"{"command": "ls"}"#,
+                "bash",
+                "comando",
+                "ls",
+            ),
+            (
+                "run_shell_command",
+                r#"{"command": "ls"}"#,
+                "bash",
+                "comando",
+                "ls",
+            ),
+            (
+                "Read",
+                r#"{"file_path": "a.py"}"#,
+                "leer_archivo",
+                "ruta",
+                "a.py",
+            ),
+            (
+                "leer-archivo",
+                r#"{"ruta": "a.py"}"#,
+                "leer_archivo",
+                "ruta",
+                "a.py",
+            ),
+            (
+                "Write",
+                r#"{"file_path": "a.py", "content": "x"}"#,
+                "escribir_archivo",
+                "contenido",
+                "x",
+            ),
+            (
+                "Edit",
+                r#"{"file_path": "a.py", "old_string": "a", "new_string": "b"}"#,
+                "editar_archivo",
+                "texto_viejo",
+                "a",
+            ),
+            (
+                "replace",
+                r#"{"file_path": "a.py", "old_string": "a", "new_string": "b"}"#,
+                "editar_archivo",
+                "texto_nuevo",
+                "b",
+            ),
+            (
+                "Grep",
+                r#"{"pattern": "foo", "path": "."}"#,
+                "buscar",
+                "patron",
+                "foo",
+            ),
+            (
+                "search_file_content",
+                r#"{"pattern": "foo"}"#,
+                "buscar",
+                "patron",
+                "foo",
+            ),
+            ("LS", r#"{"path": "src"}"#, "listar", "ruta", "src"),
+            (
+                "list_directory",
+                r#"{"path": "src"}"#,
+                "listar",
+                "ruta",
+                "src",
+            ),
+        ] {
+            let (n, a) = herramienta(nativa(nombre, args));
+            assert_eq!(
+                (n.as_str(), &a[clave]),
+                (esperado, &json!(valor)),
+                "{nombre}"
+            );
+        }
+        // Un nombre que no se parece a nada sigue sin ejecutarse como otra cosa.
+        assert_eq!(
+            herramienta(nativa("Glob", r#"{"pattern": "*.py"}"#)).0,
+            "Glob"
+        );
+    }
+
+    #[test]
+    fn el_editor_todo_en_uno_se_hace_con_la_herramienta_que_corresponde() {
+        let (n, a) = herramienta(nativa(
+            "str_replace_editor",
+            r#"{"command": "view", "path": "a.py", "view_range": [10, 19]}"#,
+        ));
+        assert_eq!(n, "leer_archivo");
+        assert_eq!(a, json!({"ruta": "a.py", "desde": 10, "lineas": 10}));
+        let (n, a) = herramienta(nativa(
+            "str_replace_editor",
+            r#"{"command": "create", "path": "a.py", "file_text": "x"}"#,
+        ));
+        assert_eq!(
+            (n.as_str(), &a),
+            (
+                "escribir_archivo",
+                &json!({"ruta": "a.py", "contenido": "x"})
+            )
+        );
+        let (n, a) = herramienta(nativa(
+            "str_replace_based_edit_tool",
+            r#"{"command": "str_replace", "path": "a.py", "old_str": "a", "new_str": "b"}"#,
+        ));
+        assert_eq!(
+            (n.as_str(), &a),
+            (
+                "editar_archivo",
+                &json!({"ruta": "a.py", "texto_viejo": "a", "texto_nuevo": "b"})
+            )
+        );
+        // Un comando que no sabe hacer queda como vino.
+        assert_eq!(
+            herramienta(nativa(
+                "str_replace_editor",
+                r#"{"command": "undo_edit", "path": "a.py"}"#
+            ))
+            .0,
+            "str_replace_editor"
+        );
+    }
+
+    #[test]
+    fn cerrar_con_otro_nombre_o_con_answer_no_pierde_la_respuesta() {
+        for (nombre, args) in [
+            ("finalizar", r#"{"answer": "listo"}"#),
+            ("finish", r#"{"answer": "listo"}"#),
+            ("final_answer", r#"{"answer": "listo"}"#),
+            ("attempt_completion", r#"{"result": "listo"}"#),
+        ] {
+            match decision(nativa(nombre, args)).0 {
+                Decision::Finalizar { respuesta } => assert_eq!(respuesta, "listo", "{nombre}"),
+                otra => panic!("{nombre}: {otra:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn repara_argumentos_casi_json() {
+        for args in [
+            r#"{"comando": "ls",}"#,
+            r#"{'comando': 'ls'}"#,
+            "{\"comando\": \"ls\nwc -l a\"}",
+        ] {
+            assert!(
+                herramienta(nativa("bash", args)).1["comando"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("ls"),
+                "{args}"
+            );
+        }
+        let (_, a) = herramienta(nativa(
+            "bash",
+            r#"{"comando": ["grep", "-n", "a b", "x.py"]}"#,
+        ));
+        assert_eq!(a["comando"], "grep -n 'a b' x.py");
+        let (_, a) = herramienta(nativa(
+            "bash",
+            r#"{"comando": ["bash", "-lc", "ls | wc -l"]}"#,
+        ));
+        assert_eq!(a["comando"], "ls | wc -l");
+    }
+
+    #[test]
+    fn llamadas_en_texto_de_otros_formatos() {
+        for c in [
+            "Voy a listar.\n```json\n{\"name\": \"bash\", \"arguments\": {\"comando\": \"ls\"}}\n```",
+            "```tool_code\nprint(default_api.bash(comando=\"ls\"))\n```",
+            "<|channel|>analysis<|message|>miro<|end|><|start|>assistant<|channel|>commentary to=functions.bash <|constrain|>json<|message|>{\"comando\":\"ls\"}<|call|>",
+            "<tool_call>{\"name\": \"bash\", \"arguments\": {\"comando\": \"ls\"}}</tool_call></s>",
+            "<tool_call>{\"name\": \"bash\", \"arguments\": {\"comando\": \"ls\"}}</tool_call><end_of_turn>",
+            r#"{"name": "Bash", "arguments": {"command": "ls"}}"#,
+        ] {
+            let (n, a) = herramienta(texto(c));
+            assert_eq!((n.as_str(), &a["comando"]), ("bash", &json!("ls")), "{c}");
+        }
+        // Dos `<tool_call>` seguidos: se ejecuta el primero y el segundo queda en cola (antes se perdía el primero).
+        let (d, cola) = decision(texto(
+            "<tool_call>{\"name\": \"leer_archivo\", \"arguments\": {\"ruta\": \"a\"}}</tool_call>\n<tool_call>{\"name\": \"leer_archivo\", \"arguments\": {\"ruta\": \"b\"}}</tool_call>",
+        ));
+        match d {
+            Decision::Herramienta { argumentos, .. } => assert_eq!(argumentos["ruta"], "a"),
+            otra => panic!("{otra:?}"),
+        }
+        assert_eq!(cola, 1);
+        // También en el XML de Qwen.
+        let (d, cola) = decision(texto(
+            "<tool_call><function=leer_archivo><parameter=ruta>a</parameter></function></tool_call><tool_call><function=leer_archivo><parameter=ruta>b</parameter></function></tool_call>",
+        ));
+        assert!(
+            matches!(d, Decision::Herramienta { ref argumentos, .. } if argumentos["ruta"] == "a")
+        );
+        assert_eq!(cola, 1);
+        // gpt-oss: el canal final es la respuesta y el de análisis, el razonamiento.
+        let mut v = texto(
+            "<|channel|>analysis<|message|>pienso<|end|><|start|>assistant<|channel|>final<|message|>Listo.<|return|>",
+        );
+        normalizar_respuesta(&mut v, "gpt-oss-20b", true, &cat());
+        assert_eq!(v["choices"][0]["message"]["content"], "Listo.");
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], "pienso");
+    }
+
+    #[test]
+    fn no_convierte_en_llamada_lo_que_no_lo_es() {
+        for c in [
+            // Un bloque de código que no es una llamada, al final de la respuesta.
+            "Así se usa:\n```json\n{\"nombre\": \"ana\", \"edad\": 3}\n```",
+            // Una llamada a algo que no está en el catálogo.
+            "```json\n{\"name\": \"enviar_correo\", \"arguments\": {}}\n```",
+            // Un bloque en medio del texto, no al final.
+            "```json\n{\"name\": \"bash\", \"arguments\": {\"comando\": \"ls\"}}\n```\nEso es lo que haría.",
+            // Python que no es una llamada con argumentos con nombre.
+            "```tool_code\nx = bash(\"ls\")\n```",
+            "```python\nbash(comando=\"ls\")\n```",
+        ] {
+            assert!(
+                matches!(decision(texto(c)).0, Decision::Finalizar { .. }),
+                "{c}"
+            );
+        }
     }
 }

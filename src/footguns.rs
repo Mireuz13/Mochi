@@ -150,7 +150,7 @@ pub fn reparar_alias(nombre: &str, argumentos: &Value) -> Option<(Value, String)
         (
             "escribir_archivo",
             "contenido",
-            &["content", "text", "contents"],
+            &["content", "text", "contents", "file_text"],
         ),
         ("escribir_archivo", "anexar", &["append"]),
         (
@@ -214,6 +214,22 @@ pub fn reparar_alias(nombre: &str, argumentos: &Value) -> Option<(Value, String)
         ("cargar_herramientas", "consulta", &["query", "q"]),
         ("leer_evento", "id", &["evento", "event_id"]),
         ("leer_evento", "desde", &["start", "inicio"]),
+        (
+            "finalizar",
+            "respuesta",
+            &[
+                "answer",
+                "result",
+                "final_answer",
+                "response",
+                "message",
+                "summary",
+                "resumen",
+                "text",
+                "content",
+                "output",
+            ],
+        ),
     ];
     let obj = argumentos.as_object()?;
     let mut nuevo = obj.clone();
@@ -244,6 +260,16 @@ pub fn reparar_alias(nombre: &str, argumentos: &Value) -> Option<(Value, String)
             nuevo.insert((*propio).to_owned(), v);
             cambios.push(format!("`{a}` → `{propio}`"));
         }
+    }
+    // `bash {"comando": ["ls", "-la"]}` (forma de argv que usan Codex y otros agentes): se une como lo haría la shell.
+    if nombre == "bash"
+        && let Some(Value::Array(partes)) = nuevo.get("comando")
+        && !partes.is_empty()
+        && let Some(textos) = partes.iter().map(Value::as_str).collect::<Option<Vec<_>>>()
+    {
+        let unido = unir_argv(&textos);
+        nuevo.insert("comando".to_owned(), Value::from(unido));
+        cambios.push("`comando` lista → texto".to_owned());
     }
     // Coerción suave de enteros/booleanos pasados como texto (`"desde": "40"` -> `40`, `"todas": "true"` -> `true`).
     for clave in ["desde", "lineas", "id", "offset", "max_resultados"] {
@@ -277,6 +303,31 @@ pub fn reparar_alias(nombre: &str, argumentos: &Value) -> Option<(Value, String)
             cambios.join(", ")
         ),
     ))
+}
+
+/// Une un argv en una línea de shell. `["bash", "-lc", "…"]` es el comando mismo; el resto se cita con `'…'` si hace
+/// falta.
+fn unir_argv(partes: &[&str]) -> String {
+    if let [shell, opcion, script] = partes
+        && matches!(*shell, "bash" | "sh" | "zsh" | "/bin/bash" | "/bin/sh")
+        && matches!(*opcion, "-c" | "-lc")
+    {
+        return (*script).to_owned();
+    }
+    partes
+        .iter()
+        .map(|p| {
+            if !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c))
+            {
+                (*p).to_owned()
+            } else {
+                format!("'{}'", p.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

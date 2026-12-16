@@ -1818,7 +1818,31 @@ fn guia_llamada_anterior(db: &Almacen, tarea: &str, hito: i64) -> Result<Option<
     if solo_lotes_limpios {
         return Ok(None);
     }
+    // Un modelo que llama `Bash` o `read_file` por costumbre lo va a seguir haciendo: decírselo en cada turno
+    // gastaba un mensaje (y la caché del prompt) por paso y dejaba sin lugar a los avisos de JEPA y de conductas.
+    // El cambio de nombre se explica la primera vez en la tarea; los errores de formato, siempre.
+    if solo_renombres(aviso)
+        && db
+            .recientes_tarea(tarea, "decision", 200)?
+            .iter()
+            .filter(|e| e.id != previa.id)
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.contenido).ok())
+            .any(|v| v["aviso_llamada"].as_str().is_some_and(solo_renombres))
+    {
+        return Ok(None);
+    }
     Ok(Some(guia_desde_aviso(aviso)))
+}
+
+/// Si el aviso solo dice que una llamada usó otro nombre para una herramienta del catálogo (`herramienta Bash no
+/// existe; se usó bash`, `str_replace_editor view se hizo con leer_archivo`), sin ningún error de formato.
+fn solo_renombres(aviso: &str) -> bool {
+    static RENOMBRE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"herramienta \S+ no existe; se usó \S+|\S+ \S+ se hizo con \S+")
+            .expect("renombre")
+    });
+    let resto = RENOMBRE.replace_all(aviso, "");
+    RENOMBRE.is_match(aviso) && resto.chars().all(|c| c == ';' || c.is_whitespace())
 }
 
 fn guia_desde_aviso(aviso: &str) -> String {
@@ -5377,6 +5401,57 @@ mod pruebas_guia {
     }
 
     use super::guia_desde_aviso;
+
+    #[test]
+    fn el_cambio_de_nombre_se_explica_una_vez_por_tarea() -> anyhow::Result<()> {
+        use crate::persistencia::Almacen;
+        use crate::tipos::MotorConfig;
+        use crate::tipos::ahora;
+        use serde_json::json;
+        assert!(super::solo_renombres(
+            "herramienta Bash no existe; se usó bash"
+        ));
+        assert!(super::solo_renombres(
+            "str_replace_editor view se hizo con leer_archivo"
+        ));
+        assert!(!super::solo_renombres(
+            "herramienta Bash no existe; se usó bash; argumentos con JSON mal formado"
+        ));
+        assert!(!super::solo_renombres("argumentos con JSON mal formado"));
+        let dir = tempfile::tempdir()?;
+        let proy = dir.path().join("proy");
+        std::fs::create_dir(&proy)?;
+        let db = Almacen::abrir(&dir.path().join("estado.sqlite"))?;
+        let perfil = db.crear_raiz("demo", &proy, MotorConfig::Demo, 24_000, true, false)?;
+        let sesion = db.crear_sesion(&perfil.id, None)?;
+        let tarea = db.encolar(&sesion.id, "t", 30, 0, ahora(), ahora() + 3600)?;
+        let decision = |aviso: &str| {
+            json!({"accion": "herramienta", "nombre": "bash", "aviso_llamada": aviso}).to_string()
+        };
+        db.registrar_evento_tarea(
+            &sesion.id,
+            &tarea.id,
+            "decision",
+            &decision("herramienta Bash no existe; se usó bash"),
+        )?;
+        assert!(super::guia_llamada_anterior(&db, &tarea.id, 0)?.is_some());
+        db.registrar_evento_tarea(
+            &sesion.id,
+            &tarea.id,
+            "decision",
+            &decision("herramienta Bash no existe; se usó bash"),
+        )?;
+        assert!(super::guia_llamada_anterior(&db, &tarea.id, 0)?.is_none());
+        // Un error de formato se explica siempre.
+        db.registrar_evento_tarea(
+            &sesion.id,
+            &tarea.id,
+            "decision",
+            &decision("argumentos con JSON mal formado"),
+        )?;
+        assert!(super::guia_llamada_anterior(&db, &tarea.id, 0)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn la_guia_distingue_lecturas_en_cola_efectos_y_reparaciones() {
