@@ -15,7 +15,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -24,9 +23,16 @@ import time
 import urllib.request
 from pathlib import Path
 
-BIN_HV = Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo"
-MOTOR_URL = "http://127.0.0.1:8080"
-OUT_ROOT = Path.home() / ".cache/harness-vivo/ab_hpd7_vs_hpd8"
+import eval_reanudar as R
+
+# Rutas por defecto = el equipo de Eduardo; en otra máquina (Colab) se cambian por entorno.
+BIN_HV = Path(os.environ.get("HARNESS_VIVO_BIN") or Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo")
+MOTOR_URL = os.environ.get("HARNESS_VIVO_EVAL_MOTOR", "http://127.0.0.1:8080").rstrip("/")
+OUT_ROOT = Path(os.environ.get("HARNESS_VIVO_EVAL_SALIDA") or Path.home() / ".cache/harness-vivo") / "ab_hpd7_vs_hpd8"
+E5_ONNX = os.environ.get("HARNESS_VIVO_MEMORIA_ONNX", str(Path.home() / ".cache/harness-vivo/e5-small-761b726"))
+CARGA_TIMEOUT_S = int(os.environ.get("HARNESS_VIVO_EVAL_CARGA_S", "240"))
+if not Path(E5_ONNX).is_dir():
+    print(f"aviso: sin memoria E5 ({E5_ONNX} no existe); el harness corre sin recuperación vectorial", file=sys.stderr)
 
 
 def health_motor() -> dict:
@@ -34,7 +40,7 @@ def health_motor() -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def cargar_modelo(model_id: str, timeout_s: int = 240) -> dict:
+def cargar_modelo(model_id: str, timeout_s: int = CARGA_TIMEOUT_S) -> dict:
     cur = health_motor()
     if cur.get("loaded") and cur.get("model") == model_id:
         return cur
@@ -582,16 +588,49 @@ def _esperar_hv(base_url: str, tok_path: Path) -> str:
         time.sleep(0.3)
     raise RuntimeError(f"harness-vivo no levantó en {base_url}")
 
+def leer_brazos(texto: str) -> list[dict]:
+    """`--brazos` en JSON: [{"etiqueta": "jepa_off", "modelo": "...", "activar": "a,b", "desactivar": "c"}, ...].
 
-def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int = 8798) -> dict:
+    Cada brazo corre con su propia base y sus propios interruptores (`HARNESS_VIVO_ACTIVAR/DESACTIVAR`); `revision`
+    sigue apagada en todos."""
+    brazos = json.loads(texto)
+    if not isinstance(brazos, list) or not brazos:
+        raise SystemExit("--brazos debe ser una lista JSON con al menos un brazo")
+    vistos = set()
+    for b in brazos:
+        if not isinstance(b, dict) or not b.get("modelo") or not re.fullmatch(r"[a-z0-9_]+", str(b.get("etiqueta", ""))):
+            raise SystemExit(f"brazo inválido (necesita 'modelo' y una 'etiqueta' de [a-z0-9_]): {b!r}")
+        if b["etiqueta"] in vistos:
+            raise SystemExit(f"etiqueta repetida: {b['etiqueta']}")
+        vistos.add(b["etiqueta"])
+    return brazos
+
+
+def interruptores(activar: str = "", desactivar: str = "") -> dict:
+    """Variables de entorno de un brazo: `revision` siempre apagada, más lo que pida el brazo."""
+    env = {"HARNESS_VIVO_DESACTIVAR": ",".join(x for x in ["revision", *desactivar.split(",")] if x.strip())}
+    if activar.strip():
+        env["HARNESS_VIVO_ACTIVAR"] = activar
+    return env
+
+
+def correr_brazo(
+    model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int = 8798, activar: str = "", desactivar: str = "",
+    reanudar: bool = False,
+) -> dict:
+    arm_dir = OUT_ROOT / etiqueta
+    config = {"modelo": model_id, "etiqueta": etiqueta, "activar": activar, "desactivar": desactivar}
+    if reanudar and (hecho := R.brazo_terminado(arm_dir, config)):
+        print(f"\n=== {etiqueta}: ya estaba terminado, se reanuda con su resumen ===", flush=True)
+        return hecho
     print(f"\n=== Cargando modelo {model_id} ({etiqueta}) ===", flush=True)
     h = cargar_modelo(model_id)
     print(f"Motor listo: {h}", flush=True)
 
-    arm_dir = OUT_ROOT / etiqueta
-    if arm_dir.exists():
-        shutil.rmtree(arm_dir)
-    arm_dir.mkdir(parents=True, exist_ok=True)
+    hechas = R.preparar_brazo(arm_dir, config, reanudar)
+    sufijo = R.sufijo_sesion(hechas)
+    if hechas:
+        print(f"  se reanuda: {len(hechas)}/16 tareas ya estaban hechas", flush=True)
     db_path = arm_dir / "estado.sqlite"
     tok_path = arm_dir / "servidor.token"
     srv_log = arm_dir / "servidor.log"
@@ -621,9 +660,9 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
         **os.environ,
         "HARNESS_VIVO_MOTOR_URL": f"{MOTOR_URL}/v1",
         "HARNESS_VIVO_MODELO": model_id,
-        "HARNESS_VIVO_MEMORIA_ONNX": str(Path.home() / ".cache/harness-vivo/e5-small-761b726"),
+        **({"HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX} if Path(E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        "HARNESS_VIVO_DESACTIVAR": "revision",
+        **interruptores(activar, desactivar),
     }
     srv = subprocess.Popen(
         [
@@ -638,13 +677,16 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
         stdout=srv_log.open("a", encoding="utf-8"),
         stderr=subprocess.STDOUT,
     )
-    resultados = []
+    resultados = list(hechas)
+    ya = {r["id"] for r in hechas}
     try:
         tok = _esperar_hv(base_url, tok_path)
         for idx, t in enumerate(tareas, 1):
+            if t["id"] in ya:
+                continue
             t0 = time.monotonic()
             resp = _http_hv(
-                f"{base_url}/api/sesiones/ab-{etiqueta}-{t['id']}/mensajes",
+                f"{base_url}/api/sesiones/ab-{etiqueta}-{t['id']}{sufijo}/mensajes",
                 tok,
                 "POST",
                 {
@@ -677,6 +719,8 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
                 f"pipe={met.get('pipe_total',0)} dur={dur:5.1f}s | {orac.get('detalle','')[:60]}",
                 flush=True,
             )
+            R.anotar(arm_dir, config, resultados)
+            R.tras_tarea(arm_dir)
     finally:
         srv.terminate()
         try:
@@ -697,6 +741,8 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
     resumen = {
         "modelo": model_id,
         "etiqueta": etiqueta,
+        "activar": activar,
+        "desactivar": desactivar,
         "n_total": len(resultados),
         "oraculo_ok_total": sum(1 for r in resultados if r["oraculo"]["ok"]),
         "completa_total": sum(1 for r in resultados if r.get("estado") == "completa"),
@@ -729,7 +775,19 @@ def correr_brazo(model_id: str, etiqueta: str, max_pasos: int = 12, puerto: int 
         "resultados": resultados,
     }
     (arm_dir / "resumen.json").write_text(json.dumps(resumen, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    R.tras_tarea(arm_dir)
     return resumen
+
+
+def imprimir_linea(k: str, r: dict) -> None:
+    print(
+        f"{k:10s}: ok={r['oraculo_ok_total']}/{r['n_total']} | "
+        f"A_pipe(ok={r['A_pipe']['ok']}/6, pipes={r['A_pipe']['pipe_tareas']}/6, cmds={r['A_pipe']['pipe_total_cmds']}) | "
+        f"B_audit(exacto={r['B_auditoria']['ok_exacto']}/6, TP={r['B_auditoria']['tp']}/3, FP={r['B_auditoria']['fp']}, "
+        f"prec={r['B_auditoria']['precision']:.2f}, sanos_fp={r['B_auditoria']['falsas_alarmas_en_3_sanos']}/3) | "
+        f"C_herr(ok={r['C_herramientas']['ok']}/4, err={r['C_herramientas']['errores_herr']}) | "
+        f"err_tot={r['errores_herr_total']} raz_tok={r['raz_tokens_medio']} dur={r['duracion_media_s']}s"
+    )
 
 
 def main() -> None:
@@ -738,28 +796,34 @@ def main() -> None:
     ap.add_argument("--modelo-b", default="qwen4-35b-a3b-gsq-iq3xxs-abl-hpd8-auto")
     ap.add_argument("--solo-a", action="store_true")
     ap.add_argument("--solo-b", action="store_true")
+    ap.add_argument("--brazos", help="lista JSON de brazos con sus interruptores; reemplaza a --modelo-a/--modelo-b")
+    ap.add_argument("--salida", default="comparacion.json", help="nombre del resumen comparado dentro de la carpeta de salida")
+    ap.add_argument("--reanudar", action="store_true", help="sigue brazos y tareas ya hechos en vez de empezar de cero")
     args = ap.parse_args()
 
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
+    if args.brazos:
+        comp = {
+            b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], activar=b.get("activar", ""), desactivar=b.get("desactivar", ""),
+                                        reanudar=args.reanudar)
+            for b in leer_brazos(args.brazos)
+        }
+        (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print("\n=== RESUMEN POR BRAZO ===")
+        for k, r in comp.items():
+            imprimir_linea(k, r)
+        return
     comp = {}
     if not args.solo_b:
-        comp["hpd7"] = correr_brazo(args.modelo_a, "hpd7")
+        comp["hpd7"] = correr_brazo(args.modelo_a, "hpd7", reanudar=args.reanudar)
     if not args.solo_a:
-        comp["hpd8_auto"] = correr_brazo(args.modelo_b, "hpd8_auto")
+        comp["hpd8_auto"] = correr_brazo(args.modelo_b, "hpd8_auto", reanudar=args.reanudar)
 
     if "hpd7" in comp and "hpd8_auto" in comp:
-        (OUT_ROOT / "comparacion.json").write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print("\n=== RESUMEN A/B PAREADO (hpd7 vs hpd8-auto) ===")
         for k in ("hpd7", "hpd8_auto"):
-            r = comp[k]
-            print(
-                f"{k:10s}: ok={r['oraculo_ok_total']}/{r['n_total']} | "
-                f"A_pipe(ok={r['A_pipe']['ok']}/6, pipes={r['A_pipe']['pipe_tareas']}/6, cmds={r['A_pipe']['pipe_total_cmds']}) | "
-                f"B_audit(exacto={r['B_auditoria']['ok_exacto']}/6, TP={r['B_auditoria']['tp']}/3, FP={r['B_auditoria']['fp']}, "
-                f"prec={r['B_auditoria']['precision']:.2f}, sanos_fp={r['B_auditoria']['falsas_alarmas_en_3_sanos']}/3) | "
-                f"C_herr(ok={r['C_herramientas']['ok']}/4, err={r['C_herramientas']['errores_herr']}) | "
-                f"err_tot={r['errores_herr_total']} raz_tok={r['raz_tokens_medio']} dur={r['duracion_media_s']}s"
-            )
+            imprimir_linea(k, comp[k])
 
 
 if __name__ == "__main__":

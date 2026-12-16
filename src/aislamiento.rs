@@ -10,6 +10,138 @@ use std::path::{Path, PathBuf};
 /// Con más entradas no corre ningún comando. A ~2 µs cada una, revisar 500.000 toma cerca de un segundo.
 pub const MAX_VISITADOS: usize = 500_000;
 
+/// Opción solo para entornos donde Bubblewrap no puede crear espacios de nombres, como Colab (el kernel no deja a un
+/// usuario sin privilegios crearlos y el contenedor tampoco lo deja a root). Con `HARNESS_VIVO_SIN_AISLAMIENTO=1` los
+/// comandos corren en el equipo, con el mismo entorno limpio, carpeta, topes y `/tmp` que adentro, pero **sin** jaula:
+/// hay red, se ve todo el disco y los demás procesos, y los archivos protegidos del proyecto no se ocultan. Nunca se
+/// activa sola: sin la variable, sin Bubblewrap sigue sin haber bash. La evolución del harness se niega igual.
+pub const VAR_SIN_AISLAMIENTO: &str = "HARNESS_VIVO_SIN_AISLAMIENTO";
+/// Primer argumento con el que el harness se llama a sí mismo en lugar de `bwrap` (ver [`ejecutar_sin_aislamiento`]).
+pub const MARCA_SIN_AISLAMIENTO: &str = "__sin-aislamiento";
+
+pub fn sin_aislamiento() -> bool {
+    std::env::var(VAR_SIN_AISLAMIENTO).is_ok_and(|v| v.trim() == "1")
+}
+
+/// Programa (y su primer argumento) que recibe las opciones de Bubblewrap: `bwrap`, o el propio harness sin aislamiento.
+fn lanzador_bwrap() -> Vec<String> {
+    if sin_aislamiento()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        return vec![
+            exe.to_string_lossy().into_owned(),
+            MARCA_SIN_AISLAMIENTO.into(),
+        ];
+    }
+    vec![bwrap()]
+}
+
+/// Corre lo que habría corrido Bubblewrap con estas opciones, pero sin jaula: aplica `--clearenv`, `--setenv`,
+/// `--unsetenv`, `--chdir`, `--die-with-parent` y `--new-session`, ignora los montajes y los espacios de nombres, y
+/// reemplaza este proceso por el comando que va después de `--`. Una opción desconocida termina con error en vez de
+/// adivinar cuántos argumentos lleva.
+pub fn ejecutar_sin_aislamiento(args: &[String]) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    let error = |m: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, m);
+    let mut entorno: Vec<(String, Option<String>)> = Vec::new();
+    let mut limpiar = false;
+    let (mut carpeta, mut morir_con_padre, mut sesion_nueva) = (None, false, false);
+    let mut i = 0;
+    let programa = loop {
+        let Some(op) = args.get(i) else {
+            return error("sin aislamiento: falta `--` y el comando".into());
+        };
+        let tomar = |n: usize| -> Option<&[String]> { args.get(i + 1..i + 1 + n) };
+        let n = match op.as_str() {
+            "--" => break &args[i + 1..],
+            "--clearenv" => {
+                limpiar = true;
+                entorno.clear();
+                0
+            }
+            "--die-with-parent" => {
+                morir_con_padre = true;
+                0
+            }
+            "--new-session" => {
+                sesion_nueva = true;
+                0
+            }
+            "--unshare-all"
+            | "--unshare-user"
+            | "--unshare-user-try"
+            | "--unshare-ipc"
+            | "--unshare-pid"
+            | "--unshare-net"
+            | "--unshare-uts"
+            | "--unshare-cgroup"
+            | "--unshare-cgroup-try"
+            | "--share-net"
+            | "--as-pid-1" => 0,
+            "--chdir" => {
+                carpeta = tomar(1).map(|v| v[0].clone());
+                1
+            }
+            "--unsetenv" => {
+                if let Some(v) = tomar(1) {
+                    entorno.push((v[0].clone(), None));
+                }
+                1
+            }
+            "--setenv" => {
+                if let Some(v) = tomar(2) {
+                    entorno.push((v[0].clone(), Some(v[1].clone())));
+                }
+                2
+            }
+            "--proc" | "--dev" | "--tmpfs" | "--dir" | "--remount-ro" | "--perms" | "--size"
+            | "--hostname" | "--uid" | "--gid" => 1,
+            "--bind" | "--bind-try" | "--ro-bind" | "--ro-bind-try" | "--dev-bind"
+            | "--dev-bind-try" | "--symlink" => 2,
+            otra => {
+                return error(format!(
+                    "sin aislamiento: opción de bwrap desconocida {otra}"
+                ));
+            }
+        };
+        if tomar(n).is_none() {
+            return error(format!("sin aislamiento: a {op} le faltan argumentos"));
+        }
+        i += 1 + n;
+    };
+    let Some((exe, resto)) = programa.split_first() else {
+        return error("sin aislamiento: falta el comando después de `--`".into());
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(resto);
+    if limpiar {
+        cmd.env_clear();
+    }
+    for (k, v) in entorno {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    if let Some(c) = carpeta {
+        cmd.current_dir(c);
+    }
+    // SAFETY: solo llamadas async-signal-safe entre fork y exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            // Falla solo si ya lidera su grupo (lo lanzaron con `process_group(0)`): la terminal ya está aparte.
+            if sesion_nueva {
+                libc::setsid();
+            }
+            if morir_con_padre {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            }
+            Ok(())
+        });
+    }
+    cmd.exec()
+}
+
 fn bwrap() -> String {
     let path = std::env::var("PATH").unwrap_or_default();
     for d in path.split(':') {
@@ -25,8 +157,10 @@ fn bwrap() -> String {
 /// gastaba pasos buscando la causa (2026-12-13: 40 de 256 pasos en un repo de 7.862 archivos por los certificados):
 /// certificados raíz (TLS), `localhost`, el nombre del usuario y los datos del hardware (`/sys`, como Flatpak). Y la zona horaria:
 /// adentro era UTC, así que una prueba con fechas podía pasar ahí y fallar en el equipo (2026-12-14).
-const PUBLICOS: [&str; 14] = [
+/// `/etc/alternatives`: en Debian/Ubuntu `cc`, `python3` o `gcc` son enlaces que pasan por ahí; sin él no arrancaban.
+const PUBLICOS: [&str; 15] = [
     "/etc/localtime",
+    "/etc/alternatives",
     "/etc/ssl/certs",
     "/etc/ssl/cert.pem",
     "/etc/ssl/openssl.cnf",
@@ -43,53 +177,80 @@ const PUBLICOS: [&str; 14] = [
 ];
 
 pub fn base() -> Vec<String> {
-    let mut args: Vec<String> = [
-        bwrap().as_str(),
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib",
-        "/lib64",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-        "--dir",
-        "/etc",
-        "--ro-bind-try",
-        "/etc/ld.so.cache",
-        "/etc/ld.so.cache",
-        // Varios paquetes empaquetan sus librerías fuera de /usr (p. ej. Blender depende de
-        // `hiprt`/`intel-oneapi-*-runtime-libs`, instaladas en /opt/rocm y /opt/intel): sin estos
-        // binds, `blender --version` fallaba dentro de la sandbox con "libhiprt....so: cannot
-        // open shared object file" aunque el binario funcionara perfecto fuera de ella (visto
-        // 2026-12-11, tarea qwen-hero). Carpetas puntuales, no todo /opt: `evolucion.rs` monta
-        // ahí mismo `/opt/cargo-bin` y `/opt/rustup` (de $HOME) y necesita crearlos él mismo; un
-        // `--ro-bind-try /opt /opt` aquí se lo impedía ("Read-only file system").
-        "--ro-bind-try",
-        "/opt/rocm",
-        "/opt/rocm",
-        "--ro-bind-try",
-        "/opt/intel",
-        "/opt/intel",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    let mut args = lanzador_bwrap();
+    args.extend(
+        [
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/etc",
+            "--ro-bind-try",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.cache",
+            // Varios paquetes empaquetan sus librerías fuera de /usr (p. ej. Blender depende de
+            // `hiprt`/`intel-oneapi-*-runtime-libs`, instaladas en /opt/rocm y /opt/intel): sin estos
+            // binds, `blender --version` fallaba dentro de la sandbox con "libhiprt....so: cannot
+            // open shared object file" aunque el binario funcionara perfecto fuera de ella (visto
+            // 2026-12-11, tarea qwen-hero). Carpetas puntuales, no todo /opt: `evolucion.rs` monta
+            // ahí mismo `/opt/cargo-bin` y `/opt/rustup` (de $HOME) y necesita crearlos él mismo; un
+            // `--ro-bind-try /opt /opt` aquí se lo impedía ("Read-only file system").
+            "--ro-bind-try",
+            "/opt/rocm",
+            "/opt/rocm",
+            "--ro-bind-try",
+            "/opt/intel",
+            "/opt/intel",
+        ]
+        .map(str::to_owned),
+    );
+    args.extend(enlaces_raiz());
     for p in PUBLICOS {
         args.extend(["--ro-bind-try", p, p].map(str::to_owned));
+    }
+    args
+}
+
+/// Enlaces de `/bin`, `/sbin`, `/lib` y `/lib64` copiados del sistema. Antes eran fijos al estilo Arch
+/// (`/lib64 -> usr/lib`); en Debian/Ubuntu `/lib64 -> usr/lib64`, el cargador dinámico no aparecía y
+/// toda la sandbox fallaba con `execvp /usr/bin/true: No such file or directory`.
+fn enlaces_raiz() -> Vec<String> {
+    let mut args = Vec::new();
+    for (enlace, defecto) in [
+        ("/bin", Some("usr/bin")),
+        ("/sbin", None),
+        ("/lib", Some("usr/lib")),
+        ("/lib64", Some("usr/lib")),
+    ] {
+        let destino = std::fs::read_link(enlace)
+            .ok()
+            .map(|d| d.to_string_lossy().into_owned())
+            // Solo enlaces que apunten dentro de /usr (lo único montado); otro destino quedaría colgando.
+            .filter(|d| {
+                let rel = d.trim_start_matches('/');
+                rel == "usr" || rel.starts_with("usr/")
+            })
+            .or_else(|| {
+                // Sistemas sin /usr fusionado: /lib64 real con el cargador adentro.
+                (Path::new(enlace).is_dir() && defecto.is_some()).then(|| String::new())
+            })
+            .or_else(|| defecto.map(str::to_owned));
+        match destino {
+            Some(d) if d.is_empty() => {
+                args.extend(["--ro-bind".to_owned(), enlace.to_owned(), enlace.to_owned()])
+            }
+            Some(d) => args.extend(["--symlink".to_owned(), d, enlace.to_owned()]),
+            None => {}
+        }
     }
     args
 }
@@ -150,6 +311,15 @@ impl TmpTarea {
 
 /// `aislamiento.estado()`: ¿se puede crear el aislamiento? (disponible, motivo)
 pub fn estado() -> (bool, String) {
+    if sin_aislamiento() {
+        return match std::env::current_exe() {
+            Ok(_) => (
+                true,
+                "Sin aislamiento (HARNESS_VIVO_SIN_AISLAMIENTO=1): el proyecto no está aislado y hay red".into(),
+            ),
+            Err(e) => (false, e.to_string()),
+        };
+    }
     let b = bwrap();
     if b == "bwrap" {
         return (false, "Bubblewrap no está instalado".into());

@@ -637,6 +637,11 @@ pub struct SandboxEvolucion {
 
 impl SandboxEvolucion {
     pub fn preparar(origen: &Path, target_cache: Option<&Path>) -> Result<Self> {
+        ensure!(
+            !crate::aislamiento::sin_aislamiento(),
+            "el sandbox de evolución requiere aislamiento bwrap real (fail-closed): {} está activo",
+            crate::aislamiento::VAR_SIN_AISLAMIENTO
+        );
         let (bwrap_ok, motivo) = crate::aislamiento::estado();
         ensure!(
             bwrap_ok,
@@ -1253,6 +1258,10 @@ mod pruebas {
     #[tokio::test]
     async fn sandbox_aislado_valida_parche_bueno_y_rechaza_parche_roto_sin_tocar_origen()
     -> Result<()> {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let origen = tempdir()?;
         std::fs::create_dir_all(origen.path().join("src"))?;
         std::fs::write(
@@ -1342,6 +1351,10 @@ mod tests {
     #[tokio::test]
     async fn sandbox_bwrap_aplica_diff_unificado_y_bloquea_escape_y_red_en_build_rs_y_tests()
     -> Result<()> {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let externo = tempdir()?;
         let origen = externo.path().join("crate-base");
         std::fs::create_dir_all(origen.join("src"))?;

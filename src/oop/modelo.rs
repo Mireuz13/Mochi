@@ -226,10 +226,12 @@ mod tests {
 
     #[test]
     fn modelos_intercambiables_via_dyn() {
-        let local: Box<dyn Modelo> =
-            Box::new(ModeloLocalStrata::desde_calibracion("inkling-v4", 65_536));
+        let local: Box<dyn Modelo> = Box::new(ModeloLocalStrata::desde_calibracion(
+            "modelo-local-v4",
+            65_536,
+        ));
         let sim: Box<dyn Modelo> = Box::new(ModeloSimulado::nuevo("sim", 4096, 2));
-        assert_eq!(local.id(), "inkling-v4");
+        assert_eq!(local.id(), "modelo-local-v4");
         assert_eq!(local.presupuesto_contexto(), 65_536);
         assert_eq!(local.nivel_razonamiento_max(), 3);
         assert_eq!(sim.nivel_razonamiento_max(), 2);

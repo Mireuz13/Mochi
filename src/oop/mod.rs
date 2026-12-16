@@ -8,11 +8,14 @@
 //! - `selector::SelectorSistema1`: decisión conjunta de razonamiento (R0-R3) y selección de
 //!   recuerdo (máx. 2 candidatos) en <= 50 ms, con adaptador `SelectorAdaptativo` y puente
 //!   `SelectorLayaOnnx` cuando compila con `--features laya-piloto`.
+//! - `dialecto::Dialecto`: cómo escribe cada familia de modelos su razonamiento y sus llamadas; las lleva a una sola forma.
 //! - `harness::HarnessOop`: valida en Rust toda propuesta del selector y degrada con seguridad.
 
 pub mod adaptador_regimen;
+pub mod adaptador_regimen_v2;
 pub mod aduana;
 pub mod conductas;
+pub mod dialecto;
 pub mod harness;
 pub mod herramientas;
 pub mod jepa;

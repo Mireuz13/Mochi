@@ -85,7 +85,8 @@ pub fn exportar(db: &Almacen, perfil: &str, ruta: &Path) -> Result<usize> {
     exportar_correcciones(db, perfil, ruta, true, None)
 }
 
-pub fn exportar_inkling(db: &Almacen, perfil: &str, ruta: &Path) -> Result<usize> {
+/// Solo correcciones que no dependían de herramientas u observaciones frescas (las usa `ciclo --evaluar-reserva`).
+pub fn exportar_sin_contextuales(db: &Almacen, perfil: &str, ruta: &Path) -> Result<usize> {
     exportar_correcciones(db, perfil, ruta, false, None)
 }
 

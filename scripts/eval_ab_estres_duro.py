@@ -10,7 +10,6 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -18,9 +17,16 @@ import time
 import urllib.request
 from pathlib import Path
 
-BIN_HV = Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo"
-MOTOR_URL = "http://127.0.0.1:8080"
-OUT_ROOT = Path.home() / ".cache/harness-vivo/ab_estres_duro"
+import eval_reanudar as R
+
+# Rutas por defecto = el equipo de Eduardo; en otra máquina (Colab) se cambian por entorno.
+BIN_HV = Path(os.environ.get("HARNESS_VIVO_BIN") or Path.home() / "ai/herramientas/harness-vivo/target/release/harness-vivo")
+MOTOR_URL = os.environ.get("HARNESS_VIVO_EVAL_MOTOR", "http://127.0.0.1:8080").rstrip("/")
+OUT_ROOT = Path(os.environ.get("HARNESS_VIVO_EVAL_SALIDA") or Path.home() / ".cache/harness-vivo") / "ab_estres_duro"
+E5_ONNX = os.environ.get("HARNESS_VIVO_MEMORIA_ONNX", str(Path.home() / ".cache/harness-vivo/e5-small-761b726"))
+CARGA_TIMEOUT_S = int(os.environ.get("HARNESS_VIVO_EVAL_CARGA_S", "240"))
+if not Path(E5_ONNX).is_dir():
+    print(f"aviso: sin memoria E5 ({E5_ONNX} no existe); el harness corre sin recuperación vectorial", file=sys.stderr)
 
 
 def health_motor() -> dict:
@@ -28,7 +34,7 @@ def health_motor() -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def cargar_modelo(model_id: str, timeout_s: int = 240) -> dict:
+def cargar_modelo(model_id: str, timeout_s: int = CARGA_TIMEOUT_S) -> dict:
     cur = health_motor()
     if cur.get("loaded") and cur.get("model") == model_id:
         return cur
@@ -405,14 +411,45 @@ def metricas_tarea(db_path: Path, tid: str) -> dict:
         "raz_tok_aprox": raz_chars // 4,
     }
 
+def leer_brazos(texto: str) -> list[dict]:
+    """`--brazos` en JSON: [{"etiqueta": "jepa_off", "modelo": "...", "activar": "a,b", "desactivar": "c"}, ...].
 
-def correr_brazo(model_id: str, etiqueta: str, puerto: int = 8799) -> dict:
+    Cada brazo corre con su propia base y sus propios interruptores (`HARNESS_VIVO_ACTIVAR/DESACTIVAR`); `revision`
+    sigue apagada en todos."""
+    brazos = json.loads(texto)
+    if not isinstance(brazos, list) or not brazos:
+        raise SystemExit("--brazos debe ser una lista JSON con al menos un brazo")
+    vistos = set()
+    for b in brazos:
+        if not isinstance(b, dict) or not b.get("modelo") or not re.fullmatch(r"[a-z0-9_]+", str(b.get("etiqueta", ""))):
+            raise SystemExit(f"brazo inválido (necesita 'modelo' y una 'etiqueta' de [a-z0-9_]): {b!r}")
+        if b["etiqueta"] in vistos:
+            raise SystemExit(f"etiqueta repetida: {b['etiqueta']}")
+        vistos.add(b["etiqueta"])
+    return brazos
+
+
+def interruptores(activar: str = "", desactivar: str = "") -> dict:
+    """Variables de entorno de un brazo: `revision` siempre apagada, más lo que pida el brazo."""
+    env = {"HARNESS_VIVO_DESACTIVAR": ",".join(x for x in ["revision", *desactivar.split(",")] if x.strip())}
+    if activar.strip():
+        env["HARNESS_VIVO_ACTIVAR"] = activar
+    return env
+
+
+def correr_brazo(model_id: str, etiqueta: str, puerto: int = 8799, activar: str = "", desactivar: str = "",
+                 reanudar: bool = False) -> dict:
     print(f"\n=== ESTRÉS DURO: {model_id} ({etiqueta}) ===", flush=True)
-    cargar_modelo(model_id)
     arm_dir = OUT_ROOT / etiqueta
-    if arm_dir.exists():
-        shutil.rmtree(arm_dir)
-    arm_dir.mkdir(parents=True)
+    config = {"modelo": model_id, "etiqueta": etiqueta, "activar": activar, "desactivar": desactivar}
+    if reanudar and (hecho := R.brazo_terminado(arm_dir, config)):
+        print("  ya estaba terminado: se reanuda con su resumen", flush=True)
+        return hecho
+    cargar_modelo(model_id)
+    hechas = R.preparar_brazo(arm_dir, config, reanudar)
+    sufijo = R.sufijo_sesion(hechas)
+    if hechas:
+        print(f"  se reanuda: {len(hechas)}/8 tareas ya estaban hechas", flush=True)
     db_path = arm_dir / "estado.sqlite"
     tok_path = arm_dir / "servidor.token"
     srv_log = arm_dir / "servidor.log"
@@ -423,21 +460,24 @@ def correr_brazo(model_id: str, etiqueta: str, puerto: int = 8799) -> dict:
         **os.environ,
         "HARNESS_VIVO_MOTOR_URL": f"{MOTOR_URL}/v1",
         "HARNESS_VIVO_MODELO": model_id,
-        "HARNESS_VIVO_MEMORIA_ONNX": str(Path.home() / ".cache/harness-vivo/e5-small-761b726"),
+        **({"HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX} if Path(E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        "HARNESS_VIVO_DESACTIVAR": "revision",
+        **interruptores(activar, desactivar),
     }
     srv = subprocess.Popen(
         [str(BIN_HV), "servir", "--bind", f"127.0.0.1:{puerto}", "--estado", str(db_path), "--proyecto", str(arm_dir), "--token-archivo", str(tok_path)],
         env=env, cwd=arm_dir, stdout=srv_log.open("a", encoding="utf-8"), stderr=subprocess.STDOUT,
     )
-    res = []
+    res = list(hechas)
+    ya = {r["id"] for r in hechas}
     try:
         tok = _esperar_hv(base_url, tok_path)
         for idx, t in enumerate(tareas, 1):
+            if t["id"] in ya:
+                continue
             t0 = time.monotonic()
             resp = _http_hv(
-                f"{base_url}/api/sesiones/duro-{etiqueta}-{t['id']}/mensajes",
+                f"{base_url}/api/sesiones/duro-{etiqueta}-{t['id']}{sufijo}/mensajes",
                 tok, "POST",
                 {"mensaje": t["objetivo"], "cwd": str(t["ws"]), "modo": "auto", "pasos": 14, "plazo_segundos": 180, "privado": True},
                 timeout=210,
@@ -454,6 +494,8 @@ def correr_brazo(model_id: str, etiqueta: str, puerto: int = 8799) -> dict:
                 f"raz={met['raz_tok_aprox']:4d} dur={dur:5.1f}s | {ev}",
                 flush=True,
             )
+            R.anotar(arm_dir, config, res)
+            R.tras_tarea(arm_dir)
     finally:
         srv.terminate()
         try:
@@ -468,6 +510,9 @@ def correr_brazo(model_id: str, etiqueta: str, puerto: int = 8799) -> dict:
     fn = sum(r["oraculo"]["fn"] for r in ds)
     out = {
         "modelo": model_id,
+        "etiqueta": etiqueta,
+        "activar": activar,
+        "desactivar": desactivar,
         "ok_total": sum(1 for r in res if r["oraculo"]["ok"]),
         "pipes_en_P": sum(r["pipes_bash"] for r in ps),
         "tareas_con_pipe_P": sum(1 for r in ps if r["pipes_bash"] > 0 or r["anom_pipe"] > 0),
@@ -483,24 +528,44 @@ def correr_brazo(model_id: str, etiqueta: str, puerto: int = 8799) -> dict:
         "resultados": res,
     }
     (arm_dir / "resumen.json").write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    R.tras_tarea(arm_dir)
     return out
 
 
+def imprimir_linea(k: str, r: dict) -> None:
+    print(
+        f"{k:10s}: ok={r['ok_total']}/8 | pipes_P={r['pipes_en_P']} ({r['tareas_con_pipe_P']}/4 tareas) | "
+        f"audit(exacto={r['audit_exacto']}/4, TP={r['audit_tp']}/2, FP={r['audit_fp']}, prec={r['audit_precision']:.2f}, sanos_fp={r['sanos_con_fp']}/2) | "
+        f"err={r['errores_herr_total']} raz={r['raz_tok_medio']} dur={r['duracion_media_s']}s"
+    )
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--modelo-a", default="qwen4-35b-a3b-gsq-iq3xxs-abl-hpd7")
+    ap.add_argument("--modelo-b", default="qwen4-35b-a3b-gsq-iq3xxs-abl-hpd8-auto")
+    ap.add_argument("--brazos", help="lista JSON de brazos con sus interruptores; reemplaza a --modelo-a/--modelo-b")
+    ap.add_argument("--salida", default="comparacion_estres.json", help="nombre del resumen comparado dentro de la carpeta de salida")
+    ap.add_argument("--reanudar", action="store_true", help="sigue brazos y tareas ya hechos en vez de empezar de cero")
+    args = ap.parse_args()
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    # hpd8-auto ya está cargado en :8080 -> lo medimos primero, luego hpd7!
-    r8 = correr_brazo("qwen4-35b-a3b-gsq-iq3xxs-abl-hpd8-auto", "hpd8_auto")
-    r7 = correr_brazo("qwen4-35b-a3b-gsq-iq3xxs-abl-hpd7", "hpd7")
-    comp = {"hpd7": r7, "hpd8_auto": r8}
-    (OUT_ROOT / "comparacion_estres.json").write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print("\n=== ESTRÉS DURO A/B (hpd7 vs hpd8-auto) ===")
-    for k in ("hpd7", "hpd8_auto"):
-        r = comp[k]
-        print(
-            f"{k:10s}: ok={r['ok_total']}/8 | pipes_P={r['pipes_en_P']} ({r['tareas_con_pipe_P']}/4 tareas) | "
-            f"audit(exacto={r['audit_exacto']}/4, TP={r['audit_tp']}/2, FP={r['audit_fp']}, prec={r['audit_precision']:.2f}, sanos_fp={r['sanos_con_fp']}/2) | "
-            f"err={r['errores_herr_total']} raz={r['raz_tok_medio']} dur={r['duracion_media_s']}s"
-        )
+    if args.brazos:
+        comp = {
+            b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], activar=b.get("activar", ""), desactivar=b.get("desactivar", ""),
+                                        reanudar=args.reanudar)
+            for b in leer_brazos(args.brazos)
+        }
+        titulo = "POR BRAZO"
+    else:
+        # hpd8-auto suele estar cargado en :8080 -> lo medimos primero, luego hpd7
+        r8 = correr_brazo(args.modelo_b, "hpd8_auto", reanudar=args.reanudar)
+        r7 = correr_brazo(args.modelo_a, "hpd7", reanudar=args.reanudar)
+        comp = {"hpd7": r7, "hpd8_auto": r8}
+        titulo = "A/B (hpd7 vs hpd8-auto)"
+    (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"\n=== ESTRÉS DURO {titulo} ===")
+    for k, r in comp.items():
+        imprimir_linea(k, r)
 
 
 if __name__ == "__main__":

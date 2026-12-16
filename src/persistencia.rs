@@ -149,6 +149,17 @@ impl Almacen {
             }
             tx.commit()?;
         }
+        // `tareas.modelo`: el modelo que corrió cada tarea, para que `conductas --contrastar-modelos` no la
+        // atribuya al modelo que el perfil tenga hoy. Columna opcional sin subir `user_version`: un binario
+        // anterior sigue abriendo la base y simplemente no la llena.
+        let tiene_modelo: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tareas') WHERE name='modelo')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !tiene_modelo {
+            db.execute_batch("ALTER TABLE tareas ADD COLUMN modelo TEXT")?;
+        }
         Ok(Self { db, ruta })
     }
 
@@ -723,6 +734,15 @@ impl Almacen {
         let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Anota el modelo con que corre la tarea la primera vez que se le pide un paso (no lo pisa después).
+    pub fn anotar_modelo_tarea(&self, tarea: &str, modelo: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE tareas SET modelo=?2 WHERE id=?1 AND modelo IS NULL",
+            params![tarea, modelo],
+        )?;
+        Ok(())
     }
 
     pub fn sesion(&self, id: &str) -> Result<Sesion> {

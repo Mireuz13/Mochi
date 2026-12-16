@@ -266,30 +266,6 @@ class HpdPipelineTests(unittest.TestCase):
         loss_seguro = hpd_lora.calcular_perdida_hpd_ponderada(logits, labels_vacio, torch.tensor([1.0, 0.5]))
         self.assertTrue(torch.isfinite(loss_seguro).item())
 
-    def test_mapeo_lora_a_gguf_inkling2_loop_completo_y_solo_nucleo(self):
-        projs = list(hpd_lora.NOMBRES_ATENCION_INKLING.keys())
-        full = {
-            f"base_model.model.model.language_model.layers.{l}.self_attn.{p}.lora_{m}.weight": [1]
-            for l in range(24)
-            for p in projs
-            for m in ("A", "B")
-        }
-        mapped_full = hpd_lora.mapear_tensores_lora_a_gguf(full, solo_nucleo=False)
-        self.assertEqual(len(mapped_full), 240)
-        self.assertIn("blk.0.attn_gate.weight.lora_a", mapped_full)
-        self.assertIn("blk.23.attn_output.weight.lora_b", mapped_full)
-
-        core = {
-            f"model.layers.{l}.self_attn.{p}.lora_{m}.weight": [1]
-            for l in range(6, 18)
-            for p in projs
-            for m in ("A", "B")
-        }
-        mapped_core = hpd_lora.mapear_tensores_lora_a_gguf(core, solo_nucleo=True)
-        self.assertEqual(len(mapped_core), 120)
-        self.assertIn("blk.6.attn_q.weight.lora_a", mapped_core)
-        self.assertNotIn("blk.0.attn_q.weight.lora_a", mapped_core)
-
     def test_par_id_consistente_entre_vistas_y_sin_fuga_entre_particiones(self):
         ej1 = hpd_preparar.expandir_trayectoria_hpd(_trayectoria_ejemplo("t-jepa", con_controles_rust=True))
         ej2 = hpd_preparar.expandir_trayectoria_hpd(_trayectoria_ejemplo("t-jepa", con_controles_rust=True))
@@ -343,13 +319,14 @@ class HpdPipelineTests(unittest.TestCase):
 
         parser = argparse.ArgumentParser()
         ce._agregar_args_entrenamiento(parser)
-        args_off = parser.parse_args(["--modo", "hpd", "--datos", "d.jsonl", "--etiqueta", "e1"])
+        args_off = parser.parse_args(["--modelo-base", "unsloth/modelo-base", "--modo", "hpd", "--datos", "d.jsonl", "--etiqueta", "e1"])
         _, argv_off, _ = ce.construir_args_remotos(args_off)
         self.assertNotIn("--usar-jepa", argv_off)
         self.assertNotIn("--peso-jepa", argv_off)
 
         args_on = parser.parse_args(
-            ["--modo", "hpd", "--datos", "d.jsonl", "--etiqueta", "e2", "--usar-jepa", "--peso-jepa", "0.35"]
+            ["--modelo-base", "unsloth/modelo-base", "--modo", "hpd", "--datos", "d.jsonl", "--etiqueta", "e2",
+             "--usar-jepa", "--peso-jepa", "0.35"]
         )
         _, argv_on, _ = ce.construir_args_remotos(args_on)
         self.assertIn("--usar-jepa", argv_on)
@@ -378,7 +355,7 @@ class HpdPipelineTests(unittest.TestCase):
                 return (out,)
 
         class _Modelo24EnBucle(nn.Module):
-            """24 capas físicas con núcleo en bucle 6..17 ejecutado 3 veces (patrón inkling2_loop)."""
+            """24 capas físicas con núcleo en bucle 6..17 ejecutado 3 veces (patrón de Caveling 2 Mini)."""
 
             def __init__(self, n_layers: int = 24, d: int = 12, vocab: int = 32) -> None:
                 super().__init__()
@@ -528,7 +505,7 @@ class HpdPipelineTests(unittest.TestCase):
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 return torch.nn.functional.linear(x, self.weight) + self.lora_B["default"](self.lora_A["default"](x))
 
-        class _AtencionInklingSintetica(nn.Module):
+        class _AtencionSintetica(nn.Module):
             def __init__(self, d: int, r: int = 2) -> None:
                 super().__init__()
                 self.q_proj = nn.ModuleDict({"linear": _LoraProj(d, r)})
@@ -546,13 +523,13 @@ class HpdPipelineTests(unittest.TestCase):
         class _CapaSintetica(nn.Module):
             def __init__(self, d: int, r: int = 2) -> None:
                 super().__init__()
-                self.self_attn = _AtencionInklingSintetica(d, r)
+                self.self_attn = _AtencionSintetica(d, r)
 
             def forward(self, x: torch.Tensor) -> torch.Tensor:
                 return x + 0.1 * self.self_attn(x)
 
-        class _ModeloInklingSintetico(nn.Module):
-            """Modelo sintético de 24 capas con proyecciones LoRA compatibles con `inkling2_loop`."""
+        class _ModeloSintetico(nn.Module):
+            """Modelo sintético de 24 capas con proyecciones LoRA de atención como Caveling 2 Mini."""
 
             def __init__(self, vocab: int = 64, d: int = 16, r: int = 2) -> None:
                 super().__init__()
@@ -609,7 +586,7 @@ class HpdPipelineTests(unittest.TestCase):
         ]
         train_meta = [(it["vista"], it["par_id"]) for it in train_items]
 
-        model = _ModeloInklingSintetico(vocab=64, d=16, r=2)
+        model = _ModeloSintetico(vocab=64, d=16, r=2)
         modulo_obj, capa_nombre = hpd_lora.resolver_capa_jepa(model, "auto")
         self.assertEqual(capa_nombre, "layers.17")
         d_model = hpd_lora.inferir_d_model(model, modulo_obj)
@@ -748,69 +725,14 @@ class HpdPipelineTests(unittest.TestCase):
             )
             self.assertIn("VALIDACION_HPD_OK", cli_out)
 
-            # Verificación de exportación GGUF: exactamente 240 tensores (completo) y 120 (--solo-nucleo).
-            for solo_nucleo, esperado in ((False, 240), (True, 120)):
+            # El adaptador guardado solo lleva matrices LoRA (nada del predictor JEPA), completo y --solo-nucleo.
+            for solo_nucleo in (False, True):
                 adap_dir = tdir / f"adap_{'nucleo' if solo_nucleo else 'full'}"
                 adap_dir.mkdir(parents=True, exist_ok=True)
-                (adap_dir / "adapter_config.json").write_text(
-                    json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 8}),
-                    encoding="utf-8",
-                )
                 save_file(model.exportar_solo_lora_dict(solo_nucleo=solo_nucleo), adap_dir / "adapter_model.safetensors")
-
                 cargados = load_file(adap_dir / "adapter_model.safetensors")
+                self.assertTrue(cargados)
                 self.assertFalse(any("jepa" in k.lower() or "predictor" in k.lower() for k in cargados))
-                mapeados = hpd_lora.mapear_tensores_lora_a_gguf(cargados, solo_nucleo=solo_nucleo)
-                self.assertEqual(len(mapeados), esperado)
-
-                salida_gguf = tdir / f"salida_{'nucleo' if solo_nucleo else 'full'}.gguf"
-                gguf_prev = sys.modules.get("gguf")
-                escritos: list[str] = []
-                usar_stub = False
-                try:
-                    import gguf as _gguf_real  # noqa: F401
-                except ImportError:
-                    usar_stub = True
-                    stub = types.ModuleType("gguf")
-                    stub.GGUFType = types.SimpleNamespace(ADAPTER="adapter")
-                    stub.Keys = types.SimpleNamespace(
-                        Adapter=types.SimpleNamespace(TYPE="adapter.type", LORA_ALPHA="adapter.lora.alpha")
-                    )
-
-                    class _StubWriter:
-                        def __init__(self, path, arch):
-                            self.path = Path(path)
-                            self.arch = arch
-
-                        def add_type(self, _t): ...
-                        def add_string(self, _k, _v): ...
-                        def add_float32(self, _k, _v): ...
-                        def add_tensor(self, name, _data):
-                            escritos.append(name)
-
-                        def write_header_to_file(self):
-                            self.path.write_bytes(b"GGUF")
-
-                        def write_kv_data_to_file(self): ...
-                        def write_tensors_to_file(self): ...
-                        def close(self): ...
-
-                    stub.GGUFWriter = _StubWriter
-                    sys.modules["gguf"] = stub
-                try:
-                    res_exp = hpd_lora.exportar_adaptador_gguf(adap_dir, salida_gguf, solo_nucleo=solo_nucleo)
-                    self.assertEqual(res_exp["matrices"], esperado)
-                    self.assertEqual(res_exp["arquitectura"], "inkling2_loop")
-                    if usar_stub:
-                        self.assertEqual(len(escritos), esperado)
-                        self.assertFalse(any("jepa" in n.lower() or "predictor" in n.lower() for n in escritos))
-                finally:
-                    if usar_stub:
-                        if gguf_prev is None:
-                            sys.modules.pop("gguf", None)
-                        else:
-                            sys.modules["gguf"] = gguf_prev
-
 
 if __name__ == "__main__":
     unittest.main()

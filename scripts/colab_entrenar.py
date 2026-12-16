@@ -4,7 +4,7 @@
 Se apoya directamente en el flujo ya configurado en el equipo:
   - `~/ai/herramientas/colab/scripts/l4.py` (lock anti-duplicados, verificación `nvidia-smi` L4 y liberación).
   - CLI `colab` (`google-colab-cli`: `exec`, `upload`, `download`) siempre con `-s <sesion>`.
-  - Stack fijado de Unsloth/Transformers/TRL probado para `inkling2_loop` (Caveling / Inkling 2 Mini).
+  - Stack fijado de Unsloth/Transformers/TRL probado con Caveling 2 Mini.
 
 Subcomandos:
   - `plan`: muestra el plan exacto y valida el dataset local sin crear ni tocar VMs (0 unidades).
@@ -13,7 +13,7 @@ Subcomandos:
   - `lanzar`: asegura la L4 (`l4.py iniciar`), aprovisiona dependencias idempotentemente, sube el `.tgz`
     y arranca el entrenamiento desacoplado (`hpd_lora.py` o `latent_harness_entrenar.py`) en `/content/harness-vivo-colab`.
   - `observar`: inspecciona sin bloquear el kernel el estado real (`prep_ok`, PID vivo, pérdida por vista, artefactos).
-  - `descargar`: baja `<etiqueta>.tar.gz` (o `<etiqueta>.slh`) y opcionalmente exporta/fusiona GGUF y detiene la VM.
+  - `descargar`: baja `<etiqueta>.tar.gz` (o `<etiqueta>.slh`) y detiene la VM.
   - `detener`: libera la sesión L4 (`l4.py detener`).
 """
 from __future__ import annotations
@@ -38,8 +38,6 @@ import hpd_lora
 
 L4_HELPER_DEFECTO = Path.home() / "ai/herramientas/colab/scripts/l4.py"
 WORK_REMOTO = "/content/harness-vivo-colab"
-MODELO_BASE_DEFECTO = "unsloth/Inkling-2-Mini-unsloth-bnb-4bit"
-REVISION_DEFECTO = "22035f8bf3fd71a588d78591f8b3ec45c0994524"
 
 RE_IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
@@ -146,12 +144,8 @@ work.mkdir(parents=True, exist_ok=True)
 prep_log = work / "preparacion.log"
 pid_file = work / "provision.pid"
 
-# Reutiliza aprovisionamiento ya completado en esta misma VM (propio o de inkling-brevedad).
-ya_listo = (
-    (prep_log.exists() and "PREPARACION_OK" in prep_log.read_text(errors="replace"))
-    or (Path("/content/inkling-brevedad/preparacion.log").exists()
-        and "PREPARACION_OK" in Path("/content/inkling-brevedad/preparacion.log").read_text(errors="replace"))
-)
+# Reutiliza el aprovisionamiento ya completado en esta misma VM.
+ya_listo = prep_log.exists() and "PREPARACION_OK" in prep_log.read_text(errors="replace")
 if ya_listo:
     if not prep_log.exists() or "PREPARACION_OK" not in prep_log.read_text(errors="replace"):
         prep_log.write_text("PREPARACION_OK (reutilizada)\\n", encoding="utf-8")
@@ -506,22 +500,6 @@ def _cmd_descargar(args: argparse.Namespace) -> None:
         pass
 
     post: dict[str, Any] = {}
-    tar_local = args.destino / f"adapter-{etiqueta}.tar.gz"
-    if args.exportar_gguf and tar_local.is_file():
-        unpack_dir = args.destino / f"adapter-{etiqueta}"
-        unpack_dir.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(tar_local, "r:gz") as tar:
-            tar.extractall(unpack_dir, filter="data")
-        gguf_out = args.destino / f"adapter-{etiqueta}.gguf"
-        post["exportar_gguf"] = hpd_lora.exportar_adaptador_gguf(
-            unpack_dir, gguf_out, solo_nucleo=args.solo_nucleo
-        )
-        if args.fusionar_base is not None:
-            fusionado = args.destino / f"Caveling-2-Mini-{etiqueta}.gguf"
-            post["fusionar_gguf"] = hpd_lora.fusionar_adaptador_gguf(
-                args.fusionar_base, gguf_out, fusionado, solo_nucleo=args.solo_nucleo
-            )
-
     # Regla del usuario: apagar siempre al terminar y verificar con `colab usage` (salvo --mantener-instancia).
     if not args.mantener_instancia:
         post["detener"] = _detener_y_verificar(args.l4_helper, sesion)
@@ -534,8 +512,8 @@ def _agregar_args_entrenamiento(p: argparse.ArgumentParser) -> None:
     p.add_argument("--datos", type=Path, required=True, help="JSONL generado por hpd_preparar.py")
     p.add_argument("--etiqueta", default="caveling-hpd", help="Nombre del experimento/artefacto")
     p.add_argument("-s", "--sesion", default="caveling-l4", help="Nombre de sesión en Colab CLI")
-    p.add_argument("--modelo-base", default=MODELO_BASE_DEFECTO)
-    p.add_argument("--revision", default=REVISION_DEFECTO)
+    p.add_argument("--modelo-base", required=True, help="Repo HF o carpeta del modelo base a ajustar (sin valor por defecto)")
+    p.add_argument("--revision", default=None, help="Commit del repo HF para fijar la base (opcional)")
     p.add_argument("--backend", choices=("unsloth", "peft"), default="unsloth")
     p.add_argument("--steps", type=int, default=64)
     p.add_argument("--lr", type=float, default=5e-5)
@@ -550,7 +528,7 @@ def _agregar_args_entrenamiento(p: argparse.ArgumentParser) -> None:
     p.add_argument("--usar-jepa", action="store_true", help="Activa pérdida auxiliar LLM-JEPA (solo modo hpd)")
     p.add_argument("--peso-jepa", type=float, default=0.2, help="Peso objetivo de la pérdida LLM-JEPA (solo modo hpd)")
     p.add_argument("--fase", choices=("generation", "prompt", "both"), default="generation", help="Solo modo latent")
-    p.add_argument("--visitas-logicas", type=int, default=48, help="Solo modo latent (48 para Caveling/Inkling 2 Mini)")
+    p.add_argument("--visitas-logicas", type=int, default=48, help="Solo modo latent (48 para Caveling 2 Mini)")
     p.add_argument("--trust-remote-code", action="store_true")
     p.add_argument("--timeout-min", type=int, default=130)
     p.add_argument("--l4-helper", type=Path, default=L4_HELPER_DEFECTO)
@@ -577,14 +555,11 @@ def main() -> int:
     p_obs.add_argument("-s", "--sesion", default="caveling-l4")
     p_obs.add_argument("--etiqueta", default="caveling-hpd")
 
-    p_des = sub.add_parser("descargar", help="Descarga artefactos y opcionalmente exporta/fusiona GGUF y detiene la VM.")
+    p_des = sub.add_parser("descargar", help="Descarga artefactos y detiene la VM.")
     p_des.add_argument("-s", "--sesion", default="caveling-l4")
     p_des.add_argument("--etiqueta", default="caveling-hpd")
     p_des.add_argument("--destino", type=Path, required=True)
     p_des.add_argument("--forzar", action="store_true")
-    p_des.add_argument("--exportar-gguf", action="store_true")
-    p_des.add_argument("--solo-nucleo", action="store_true")
-    p_des.add_argument("--fusionar-base", type=Path, default=None, help="GGUF base (p. ej. Caveling-2-Mini-Q4_K_M.gguf)")
     p_des.add_argument("--mantener-instancia", action="store_true",
                        help="no apagar la L4 al descargar (por omisión se apaga y se verifica con colab usage)")
     p_des.add_argument("--l4-helper", type=Path, default=L4_HELPER_DEFECTO)

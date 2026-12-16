@@ -67,6 +67,15 @@ enum Comando {
         #[arg(long)]
         excluir: Vec<String>,
     },
+    /// Repasa las tareas de esas trazas en el orden en que corrieron y compara, antes de que aprendan de cada una,
+    /// cómo predicen JEPA solo, el adaptador v1 y el v2 (`jepa_adaptador_v2`). No corre modelos. Solo lectura.
+    JepaRepasar {
+        /// Archivo de texto con una ruta SQLite por línea.
+        #[arg(long)]
+        lista: PathBuf,
+        #[arg(long)]
+        excluir: Vec<String>,
+    },
     /// `guardia_final` a mano sobre una tarea terminada (necesita el interruptor `guardia_final`).
     GuardiaFinal { tarea: String },
     /// Crea un harness hijo con memoria, herramientas y skills heredadas.
@@ -727,8 +736,19 @@ fn mostrar(x: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn main() -> Result<()> {
+    // Antes que nada: el harness llamándose a sí mismo en lugar de `bwrap` (HARNESS_VIVO_SIN_AISLAMIENTO).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(harness_vivo::aislamiento::MARCA_SIN_AISLAMIENTO) {
+        let e = harness_vivo::aislamiento::ejecutar_sin_aislamiento(&args[2..]);
+        eprintln!("harness-vivo: {e}");
+        std::process::exit(127);
+    }
+    principal()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn principal() -> Result<()> {
     let c = Cli::parse();
     if let Comando::JepaExportar {
         lista,
@@ -754,6 +774,19 @@ async fn main() -> Result<()> {
             }
         }
         return mostrar(serde_json::json!({"tareas": tareas, "bases_ilegibles": ilegibles}));
+    }
+    if let Comando::JepaRepasar { lista, excluir } = &c.comando {
+        let mut trazas = Vec::new();
+        for ruta in std::fs::read_to_string(lista)?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+        {
+            trazas.extend(harness_vivo::oop::jepa_trazas::exportar(
+                std::path::Path::new(ruta.trim()),
+                excluir,
+            )?);
+        }
+        return mostrar(harness_vivo::oop::jepa_trazas::repasar(&trazas));
     }
     if let Comando::ProbarContrato {
         proyecto,
@@ -816,6 +849,7 @@ async fn main() -> Result<()> {
             }
             None => Arc::new(harness_vivo::mcp::RegistroMcp::vacio()),
         };
+        harness_vivo::servidor::detectar_modelo_de_arranque().await;
         let estado = harness_vivo::servidor::EstadoServidor::nuevo(ruta, proyecto.clone(), mcp)
             .con_laya(selector.laya_onnx.clone(), selector.laya_plazo_ms)
             .con_memoria(
@@ -1277,9 +1311,9 @@ async fn main() -> Result<()> {
                 ensure!(
                     matches!(
                         argumentos.first().map(String::as_str),
-                        Some("entrenar" | "ciclo" | "preparar-inkling")
+                        Some("entrenar" | "ciclo")
                     ),
-                    "--perfil exporta ejemplos para entrenar, preparar Inkling o ejecutar un ciclo"
+                    "--perfil exporta ejemplos para entrenar o ejecutar un ciclo"
                 );
                 ensure!(
                     !argumentos
@@ -1309,10 +1343,8 @@ async fn main() -> Result<()> {
                         selector.politica()?,
                         incluir_directos,
                     )?;
-                } else if argumentos.first().is_some_and(|a| a == "preparar-inkling")
-                    || argumentos.iter().any(|a| a == "--evaluar-reserva")
-                {
-                    aprendizaje::exportar_inkling(&db, &perfil, &datos)?;
+                } else if argumentos.iter().any(|a| a == "--evaluar-reserva") {
+                    aprendizaje::exportar_sin_contextuales(&db, &perfil, &datos)?;
                 } else {
                     aprendizaje::exportar(&db, &perfil, &datos)?;
                 }
@@ -1373,6 +1405,7 @@ async fn main() -> Result<()> {
         Comando::Revertir { perfil } => aprendizaje::revertir(&db, &perfil),
         Comando::ProbarContrato { .. }
         | Comando::JepaExportar { .. }
+        | Comando::JepaRepasar { .. }
         | Comando::Servir { .. }
         | Comando::Evolucionar { .. } => {
             unreachable!("se atiende antes de abrir el estado")

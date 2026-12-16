@@ -1948,6 +1948,10 @@ mod pruebas {
 
     #[test]
     fn gestor_procesos_inicia_espera_lee_y_confina_al_proyecto() -> Result<()> {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let dir = tempdir()?;
         let gestor = GestorProcesos::nuevo(dir.path());
 

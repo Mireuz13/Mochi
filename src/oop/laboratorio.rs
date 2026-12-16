@@ -1378,6 +1378,10 @@ mod pruebas {
 
     #[tokio::test]
     async fn modo_solo_informe_aisla_pruebas_y_no_toca_origen_ni_secretos() -> Result<()> {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let base_home = raiz_lab_en_home()?;
         let origen = base_home.path().join("proy");
         fs::create_dir_all(&origen)?;
@@ -1425,6 +1429,10 @@ mod pruebas {
 
     #[tokio::test]
     async fn promover_bloquea_antitoctou_y_residuos_debug_y_limpiar_optimiza() -> Result<()> {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let base_home = raiz_lab_en_home()?;
         let origen = base_home.path().join("proy2");
         fs::create_dir_all(&origen)?;
@@ -1522,6 +1530,10 @@ mod pruebas {
     #[tokio::test]
     async fn limpiar_y_promover_revierte_al_snapshot_verde_si_la_limpieza_rompe_pruebas()
     -> Result<()> {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let base_home = raiz_lab_en_home()?;
         let origen = base_home.path().join("proy3");
         fs::create_dir_all(&origen)?;

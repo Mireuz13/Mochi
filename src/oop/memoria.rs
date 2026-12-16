@@ -133,16 +133,34 @@ pub trait Memoria: Send + Sync {
 }
 
 /// Normaliza palabras significativas (>= 3 caracteres) para puntuación léxica rápida.
+/// Minúsculas y sin tildes, como el `unicode61` de la memoria en SQLite: un modelo que escribe "edicion" o "rapido" tiene
+/// que encontrar el recuerdo "edición rápida".
+pub(crate) fn plegar(texto: &str) -> String {
+    texto
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ä' | 'ã' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'ö' | 'õ' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            otro => otro,
+        })
+        .collect()
+}
+
 pub(crate) fn tokens_significativos(texto: &str) -> HashSet<String> {
     const STOPWORDS: &[&str] = &[
         "para", "como", "pero", "este", "esta", "esto", "unos", "unas", "sobre", "desde", "hasta",
         "entre", "cuando", "donde", "porque", "quien", "todo", "toda", "todos", "todas", "solo",
         "puede", "pueden", "debe", "deben", "tiene", "tienen", "hacer", "con", "sin", "por", "que",
-        "los", "las", "del", "una", "uno", "mas", "más", "the", "and", "for", "with", "that",
-        "this", "from", "into",
+        "los", "las", "del", "una", "uno", "mas", "the", "and", "for", "with", "that", "this",
+        "from", "into",
     ];
-    texto
-        .to_lowercase()
+    plegar(texto)
         .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
         .filter(|w| w.chars().count() >= 3 && !STOPWORDS.contains(w))
         .map(String::from)
@@ -150,12 +168,12 @@ pub(crate) fn tokens_significativos(texto: &str) -> HashSet<String> {
 }
 
 pub(crate) fn puntuacion_relevancia(consulta: &str, recuerdo: &Recuerdo) -> f32 {
-    let q_trim = consulta.trim().to_lowercase();
+    let q_trim = plegar(consulta.trim());
     if q_trim.is_empty() {
         return 0.0;
     }
-    let clave_l = recuerdo.clave.to_lowercase();
-    let cont_l = recuerdo.contenido.to_lowercase();
+    let clave_l = plegar(&recuerdo.clave);
+    let cont_l = plegar(&recuerdo.contenido);
     if clave_l.contains(&q_trim) || cont_l.contains(&q_trim) {
         return 1.0;
     }
@@ -538,6 +556,20 @@ mod tests {
         assert_eq!(cand.len(), 1);
         assert_eq!(cand[0].ambito, Ambito::Proyecto);
         assert_eq!(cand[0].contenido, "estilo proyecto vigente");
+    }
+
+    #[test]
+    fn la_relevancia_no_depende_de_las_tildes() {
+        let r = Recuerdo::nuevo(
+            "estilo",
+            1,
+            true,
+            Ambito::Global,
+            "Prefiere la edición rápida de archivos pequeños",
+            None,
+        );
+        assert_eq!(puntuacion_relevancia("edicion rapida", &r), 1.0);
+        assert!(puntuacion_relevancia("rapido edicion archivos", &r) > 0.4);
     }
 
     #[test]

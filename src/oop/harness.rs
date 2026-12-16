@@ -511,7 +511,7 @@ mod tests {
         let sel = Arc::new(SelectorReglas::nuevo(NivelRazon::R3Maximo, 0.9));
 
         let h_local = HarnessOop::nuevo(
-            Arc::new(ModeloLocalStrata::nuevo("inkling-v4", 65_536, 3)),
+            Arc::new(ModeloLocalStrata::nuevo("modelo-local-v4", 65_536, 3)),
             mem.clone(),
             sel.clone(),
             0.5,
@@ -565,7 +565,10 @@ mod tests {
         ));
 
         let harness = HarnessOop::nuevo(
-            Arc::new(ModeloLocalStrata::desde_calibracion("inkling-v4", 65_536)),
+            Arc::new(ModeloLocalStrata::desde_calibracion(
+                "modelo-local-v4",
+                65_536,
+            )),
             mem,
             Arc::new(SelectorAdaptativo::default()),
             0.35,
@@ -711,7 +714,10 @@ mod tests {
             capturas: Arc::clone(&capturas),
         });
         let h = HarnessOop::nuevo(
-            Arc::new(ModeloLocalStrata::desde_calibracion("inkling-v4", 65_536)),
+            Arc::new(ModeloLocalStrata::desde_calibracion(
+                "modelo-local-v4",
+                65_536,
+            )),
             Arc::new(MemoriaHeredada::nueva()),
             sel,
             0.35,

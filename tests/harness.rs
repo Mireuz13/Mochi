@@ -1441,17 +1441,17 @@ fn una_leccion_cruza_sesiones_del_linaje_y_se_invalida_con_el_comando() -> Resul
     e.db.completar(&reserva, "respuesta", "DATO-ANTIGUO-123", true, 0)?;
     let aprendida = lecciones::listar(&e.db, "raiz", 10)?.remove(0);
     assert!(aprendida.fallo < aprendida.evidencia && aprendida.evidencia < aprendida.cierre);
-    let datos_inkling = e.base.path().join("inkling.jsonl");
-    assert!(aprendizaje::exportar_inkling(&e.db, "raiz", &datos_inkling).is_err());
-    assert!(!datos_inkling.exists());
+    let datos_estaticos = e.base.path().join("estaticos.jsonl");
+    assert!(aprendizaje::exportar_sin_contextuales(&e.db, "raiz", &datos_estaticos).is_err());
+    assert!(!datos_estaticos.exists());
     let estatica = e.tarea("Define qué mide el caudal")?;
     e.db.control(&estatica, "cancelar", false)?;
     aprendizaje::corregir(&e.db, &estatica, "Volumen por unidad de tiempo")?;
     assert_eq!(
-        aprendizaje::exportar_inkling(&e.db, "raiz", &datos_inkling)?,
+        aprendizaje::exportar_sin_contextuales(&e.db, "raiz", &datos_estaticos)?,
         1
     );
-    let datos = std::fs::read_to_string(datos_inkling)?;
+    let datos = std::fs::read_to_string(datos_estaticos)?;
     assert!(datos.contains("Volumen por unidad de tiempo"));
     assert!(!datos.contains("DATO-ANTIGUO-123"));
 

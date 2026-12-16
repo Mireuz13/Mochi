@@ -1172,6 +1172,14 @@ async fn enviar_mensaje(
     let cwd_opt = cuerpo.cwd.clone();
     let motor_url_opt = cuerpo.motor_url.clone();
     let modelo_opt = cuerpo.modelo.clone();
+    if modelo_opt.as_deref().is_none_or(|m| m.trim().is_empty()) && modelo_del_entorno().is_none() {
+        let url = motor_url_opt
+            .clone()
+            .or_else(|| std::env::var("HARNESS_VIVO_MOTOR_URL").ok())
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| URL_MOTOR_DEFECTO.to_owned());
+        detectar_modelo_servido(&url).await;
+    }
     let lab_turno = cuerpo.laboratorio_efimero.unwrap_or(false);
     let esfuerzo_opt = cuerpo.esfuerzo.clone();
     let modo_opt = cuerpo.modo.clone();
@@ -1504,6 +1512,121 @@ async fn enviar_mensaje(
     }
 }
 
+/// Modelo que se asume si no se indica ninguno y el servidor no dice cuál sirve.
+pub const MODELO_DEFECTO: &str = "qwen4-35b-a3b-iq4_xs-hpd7";
+const URL_MOTOR_DEFECTO: &str = "http://127.0.0.1:8080/v1";
+/// Cuánto se recuerda que un servidor no respondió, para no esperarlo en cada turno.
+const OLVIDAR_SIN_RESPUESTA: std::time::Duration = std::time::Duration::from_secs(60);
+
+type CacheModelos = std::sync::RwLock<HashMap<String, (Option<String>, std::time::Instant)>>;
+
+fn modelos_detectados() -> &'static CacheModelos {
+    static C: std::sync::OnceLock<CacheModelos> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// El modelo que publica `GET {url}/models`: el único de la lista, o el único cargado si el servidor carga varios
+/// a pedido. Un id que es la ruta de un `.gguf` (llama.cpp sin `--alias`) queda como el nombre del archivo, sin la
+/// parte `-00001-of-0000N`; llama.cpp no usa el campo `model`, así que se le puede mandar ese nombre.
+fn elegir_modelo_servido(datos: &Value) -> Option<String> {
+    let lista = datos["data"].as_array()?;
+    let elegido = match lista.as_slice() {
+        [solo] => solo,
+        varios => {
+            let mut cargados = varios
+                .iter()
+                .filter(|m| m.pointer("/status/value").and_then(Value::as_str) == Some("loaded"));
+            match (cargados.next(), cargados.next()) {
+                (Some(m), None) => m,
+                _ => return None,
+            }
+        }
+    };
+    let id = elegido["id"].as_str()?.trim();
+    let id = if id.ends_with(".gguf") {
+        let archivo = id.rsplit(['/', '\\']).next().unwrap_or(id);
+        let base = archivo.trim_end_matches(".gguf");
+        match base.rfind("-00001-of-") {
+            Some(i) => &base[..i],
+            None => base,
+        }
+    } else {
+        id
+    };
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// El modelo a usar con `url` cuando nadie lo indicó: el que el servidor dijo que sirve, o `MODELO_DEFECTO`.
+/// Antes era siempre Qwen4, y con otro modelo lo que aprenden JEPA y la experiencia quedaba a nombre de Qwen4 (y
+/// se le aplicaba el perfil de Qwen4).
+fn modelo_por_defecto(url: &str) -> String {
+    modelos_detectados()
+        .read()
+        .ok()
+        .and_then(|c| {
+            c.get(url.trim_end_matches('/'))
+                .and_then(|(m, _)| m.clone())
+        })
+        .unwrap_or_else(|| MODELO_DEFECTO.to_owned())
+}
+
+/// Pregunta al servidor de `url` qué modelo sirve, si no se le preguntó ya. Se llama antes de resolver el motor.
+pub async fn detectar_modelo_servido(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    if url.is_empty() || url.eq_ignore_ascii_case("demo") {
+        return None;
+    }
+    if let Ok(c) = modelos_detectados().read()
+        && let Some((m, cuando)) = c.get(url)
+        && (m.is_some() || cuando.elapsed() < OLVIDAR_SIN_RESPUESTA)
+    {
+        return m.clone();
+    }
+    let datos = async {
+        let r = reqwest::Client::new()
+            .get(format!("{url}/models"))
+            .timeout(std::time::Duration::from_millis(1500))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        r.json::<Value>().await.ok()
+    }
+    .await;
+    let modelo = datos.as_ref().and_then(elegir_modelo_servido);
+    if let Ok(mut c) = modelos_detectados().write() {
+        c.insert(url.to_owned(), (modelo.clone(), std::time::Instant::now()));
+    }
+    modelo
+}
+
+/// Al arrancar: si no hay `HARNESS_VIVO_MODELO`, pregunta al motor de `HARNESS_VIVO_MOTOR_URL` (o al local por
+/// defecto) qué modelo sirve, y lo dice.
+pub async fn detectar_modelo_de_arranque() {
+    if modelo_del_entorno().is_some() {
+        return;
+    }
+    let url = std::env::var("HARNESS_VIVO_MOTOR_URL")
+        .ok()
+        .map(|u| u.trim().to_owned())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| URL_MOTOR_DEFECTO.to_owned());
+    if let Some(m) = detectar_modelo_servido(&url).await {
+        eprintln!(
+            "harness-vivo: el motor sirve {m} (dialecto {})",
+            crate::oop::dialecto::dialecto_para(&m).familia()
+        );
+    }
+}
+
+fn modelo_del_entorno() -> Option<String> {
+    std::env::var("HARNESS_VIVO_MODELO")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn motor_defecto_desde_entorno() -> Option<crate::tipos::MotorConfig> {
     let url = std::env::var("HARNESS_VIVO_MOTOR_URL").ok()?;
     let url = url.trim();
@@ -1517,7 +1640,7 @@ fn motor_defecto_desde_entorno() -> Option<crate::tipos::MotorConfig> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "qwen4-35b-a3b-iq4_xs-hpd7".to_owned());
+        .unwrap_or_else(|| modelo_por_defecto(url));
     Some(crate::tipos::MotorConfig::Polystrata {
         url: url.to_owned(),
         modelo,
@@ -1542,7 +1665,7 @@ fn resolver_motor_interactivo(
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or_else(|| "qwen4-35b-a3b-iq4_xs-hpd7".to_owned());
+            .unwrap_or_else(|| modelo_por_defecto(u));
         return crate::tipos::MotorConfig::Polystrata {
             url: u.to_owned(),
             modelo: m,
@@ -1562,10 +1685,10 @@ fn resolver_motor_interactivo(
     let m = modelo
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("qwen4-35b-a3b-iq4_xs-hpd7");
+        .map_or_else(|| modelo_por_defecto(URL_MOTOR_DEFECTO), str::to_owned);
     crate::tipos::MotorConfig::Polystrata {
-        url: "http://127.0.0.1:8080/v1".to_owned(),
-        modelo: m.to_owned(),
+        url: URL_MOTOR_DEFECTO.to_owned(),
+        modelo: m,
     }
 }
 
@@ -2184,6 +2307,74 @@ pub async fn servir(bind: &str, ruta_token: Option<PathBuf>, estado: EstadoServi
 }
 
 #[cfg(test)]
+mod pruebas_modelo_servido {
+    use super::*;
+
+    #[test]
+    fn elige_el_modelo_que_publica_el_servidor() {
+        // llama.cpp sin `--alias`: la ruta del primer trozo del .gguf.
+        let llama = json!({"data": [{"id": "/content/drive/MyDrive/m/Qwen4-35B-IQ3_XXS-00001-of-00002.gguf"}]});
+        assert_eq!(
+            elegir_modelo_servido(&llama).as_deref(),
+            Some("Qwen4-35B-IQ3_XXS")
+        );
+        let alias = json!({"data": [{"id": "llama-3.1-8b"}]});
+        assert_eq!(
+            elegir_modelo_servido(&alias).as_deref(),
+            Some("llama-3.1-8b")
+        );
+        // Varios: solo si uno está cargado; si no, no adivina.
+        let varios = json!({"data": [
+            {"id": "a", "status": {"value": "unloaded"}},
+            {"id": "b", "status": {"value": "loaded"}}
+        ]});
+        assert_eq!(elegir_modelo_servido(&varios).as_deref(), Some("b"));
+        let sin_cargar = json!({"data": [{"id": "a"}, {"id": "b"}]});
+        assert_eq!(elegir_modelo_servido(&sin_cargar), None);
+        assert_eq!(elegir_modelo_servido(&json!({"data": []})), None);
+    }
+
+    #[tokio::test]
+    async fn sin_modelo_indicado_usa_el_que_sirve_el_motor() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1", listener.local_addr()?);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut c, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = c.read(&mut buf).await;
+                let cuerpo = r#"{"object":"list","data":[{"id":"granite-3.3-8b-instruct"}]}"#;
+                let r = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}",
+                    cuerpo.len()
+                );
+                let _ = c.write_all(r.as_bytes()).await;
+            }
+        });
+        assert_eq!(modelo_por_defecto(&url), MODELO_DEFECTO);
+        assert_eq!(
+            detectar_modelo_servido(&url).await.as_deref(),
+            Some("granite-3.3-8b-instruct")
+        );
+        // Ya queda en caché: no vuelve a preguntar (el servidor de prueba atiende una sola vez).
+        assert_eq!(
+            detectar_modelo_servido(&url).await.as_deref(),
+            Some("granite-3.3-8b-instruct")
+        );
+        match resolver_motor_interactivo(Some(&url), None) {
+            crate::tipos::MotorConfig::Polystrata { modelo, .. } => {
+                assert_eq!(modelo, "granite-3.3-8b-instruct")
+            }
+            otro => panic!("{otro:?}"),
+        }
+        // Un servidor que no responde deja el modelo por defecto.
+        assert_eq!(detectar_modelo_servido("http://127.0.0.1:9/v1").await, None);
+        assert_eq!(modelo_por_defecto("http://127.0.0.1:9/v1"), MODELO_DEFECTO);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod pruebas {
     use super::*;
 
@@ -2512,6 +2703,10 @@ mod pruebas {
     #[tokio::test]
     async fn servidor_ag_ui_atiende_salud_sse_tareas_procesos_confirmaciones_y_turno() -> Result<()>
     {
+        if !crate::aislamiento::estado().0 {
+            eprintln!("sin bubblewrap: se omite");
+            return Ok(());
+        }
         let dir = tempdir()?;
         let db_path = dir.path().join("estado.sqlite");
         let proyecto = dir.path().join("proy");
