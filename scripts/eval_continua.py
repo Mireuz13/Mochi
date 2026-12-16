@@ -141,10 +141,14 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
             if prog["fin"]:
                 break
             ultimo = prog["turnos"][-1]["eval"] if prog["turnos"] else None
+            # Si el modelo cambió las pruebas, se vuelven a poner las originales antes del turno y se le avisa.
+            restauradas = P.restaurar_pruebas(ws)
+            if prog["turnos"] and restauradas:
+                prog["turnos"][-1]["pruebas_restauradas"] = restauradas
             if primero:
-                msg = P.OBJETIVO + ("\n\n" + P.mensaje_siguiente(ultimo) if ultimo else "")
+                msg = P.OBJETIVO + ("\n\n" + P.mensaje_siguiente(ultimo, restauradas) if ultimo else "")
             else:
-                msg = P.mensaje_siguiente(ultimo)
+                msg = P.mensaje_siguiente(ultimo, restauradas)
             plazo_t = int(max(60, min(plazo, limite - prog["segundos"])))
             t0 = time.monotonic()
             try:

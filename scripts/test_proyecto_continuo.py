@@ -78,9 +78,36 @@ class Proyecto(unittest.TestCase):
             self.assertNotIn("// error", limpio)
 
     def test_mensaje_siguiente(self):
-        m = P.mensaje_siguiente({"pasan": 40, "total": 203, "primera_que_falla": "05"})
+        ev = {"pasan": 40, "total": 203, "primera_que_falla": "05",
+              "por_etapa": {"04_control": [14, 14], "05_funciones": [3, 18], "06_clausuras": [0, 12]},
+              "fallan": [[f"05_funciones/{i:02d}.pampa", "salida ['1'], se esperaba ['2']"] for i in range(9)]}
+        m = P.mensaje_siguiente(ev)
         self.assertIn("40 de 203", m)
         self.assertIn("tests/correr.py 05", m)
+        self.assertIn("05 3/18, 06 0/12", m)
+        self.assertNotIn("04 14/14", m)
+        self.assertIn("05_funciones/00.pampa: salida", m)
+        self.assertNotIn(f"05_funciones/{P.FALLAN_EN_MENSAJE:02d}.pampa", m)
+        self.assertNotIn("Restauré", m)
+        self.assertTrue(P.mensaje_siguiente(ev, ["casos/05_funciones/01.pampa"]).startswith("Restauré tests/"))
+
+    def test_evaluar_nombra_los_casos_que_fallan(self):
+        ev = P.evaluar(self.ws)
+        self.assertEqual(len(ev["fallan"]), ev["total"] - ev["pasan"])
+        caso, problema = ev["fallan"][0]
+        self.assertTrue(caso.startswith("01_lexico/"), caso)
+        self.assertNotIn("casos_ocultos", problema)
+
+    def test_restaurar_pruebas(self):
+        self.assertEqual(P.restaurar_pruebas(self.ws), [])
+        caso = self.ws / "tests" / "casos" / "04_control" / "11_romper_fuera.pampa"
+        caso.write_text("imprimir 1;\n// imprime: 1\n", encoding="utf-8")
+        (self.ws / "tests" / "mio.py").write_text("", encoding="utf-8")
+        (self.ws / "tests" / "__pycache__").mkdir(exist_ok=True)
+        self.assertEqual(P.restaurar_pruebas(self.ws), ["casos/04_control/11_romper_fuera.pampa", "mio.py"])
+        self.assertIn("'romper' fuera de un ciclo", caso.read_text(encoding="utf-8"))
+        self.assertFalse((self.ws / "tests" / "mio.py").exists())
+        self.assertEqual(P.pruebas_cambiadas(self.ws), [])
 
 
 class Reanudar(unittest.TestCase):

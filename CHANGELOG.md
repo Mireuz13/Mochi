@@ -4,6 +4,8 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 
 ## Sin versionar — Proyecto continuo de 10 horas
 - `scripts/eval_continua.py`: una sola sesión escribe un intérprete del lenguaje Pampa durante horas (`scripts/proyecto_pampa/`: especificación, esqueleto, 203 casos en 14 etapas y una referencia que pasa los 203). Tras cada turno mide los casos con las respuestas quitadas, guarda el avance y sigue desde ahí con `--reanudar`. Para con todos los casos, al acabar las horas o tras N turnos sin mejorar. Avisa si el modelo tocó las pruebas y cuánto se parece su código a la referencia.
+- JEPA: el freno de bucles quedaba puesto hasta el final de la tarea desde la primera vez que la red veía venir un bucle. En la corrida de 10 horas del 16-12 se ponía hacia el paso 15 de turnos de hasta 220 pasos: 2422 de 3268 pasos quedaron con el razonamiento resumido y fuera del aprendizaje, y la atención llegó al modelo 4 veces. Ahora se suelta 12 pasos después del último bucle previsto, y la atención depende de lo que la red ve en ese paso, no del freno (va en el aviso final, que no toca la caché).
+- Proyecto continuo: antes de cada turno se restauran las pruebas si el modelo las cambió, y se le dice. El mensaje de cada turno nombra las etapas que fallan y los primeros casos con su problema. En la corrida del 16-12 el modelo cambió un caso de la etapa 04; su `correr.py` le decía que la etapa pasaba y el mensaje, que fallaba, durante 34 turnos.
 - Cuaderno de Colab: `SOLO_CONTINUA` corre solo el proyecto continuo con un modelo; el estado en vivo muestra horas, turno y casos que pasan. El espacio de trabajo del proyecto se guarda en Drive tras cada turno.
 
 ## N39 — Sandbox portable, contraste sin falsos positivos y sin Inkling

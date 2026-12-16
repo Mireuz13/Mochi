@@ -678,6 +678,10 @@ pub struct SenalAtencionJepa {
 const UMBRAL_ATENCION: f64 = 0.65;
 /// Pasos que deja pasar JEPA antes de repetir una directiva de atención.
 const ENFRIAMIENTO_ATENCION: u64 = 6;
+/// Pasos que el freno de bucles sigue puesto desde la última vez que la red predijo un bucle. Sostenerlo evita releer
+/// el historial (unos 17 s) cada vez que la predicción cambia; antes duraba hasta el final de la tarea, y en un turno
+/// de 200 pasos quedaba puesto desde el paso 15: apagaba la atención y dejaba esos pasos fuera del aprendizaje.
+const FRENO_SOSTENIDO: u64 = 12;
 
 /// Evalúa JEPA (+ adaptador FiLM) para el paso actual: devuelve si hay que comprimir razonamientos
 /// (`BucleCortes`) y una directiva opcional de atención adaptativa (con enfriamiento de 6 pasos).
@@ -690,7 +694,15 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
         .first()
         .and_then(|e| serde_json::from_str(&e.contenido).ok())
         .unwrap_or_default();
-    let frena = p.viene_bucle() || ultima["frena"] == true;
+    let bucle = p.viene_bucle();
+    // Último paso en que la red vio venir un bucle (de esta señal o de la anterior, que lo arrastra).
+    let paso = u64::from(tarea.paso);
+    let bucle_en = if bucle {
+        Some(paso)
+    } else {
+        ultima["bucle_en"].as_u64()
+    };
+    let frena = bucle_en.is_some_and(|b| paso < b + FRENO_SOSTENIDO);
     // Enfriamiento: no repetir una directiva que el modelo recibió hace menos de 6 pasos. Cuenta solo la que de
     // verdad le llegó (`aviso_jepa`); antes contaba también la que otro aviso del turno había dejado fuera.
     let ya_oriento_reciente = oriento_hace_poco(db, tarea)?;
@@ -698,7 +710,9 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
     // dejó menos errores que la anterior, decirle que está atascado solo lo distrae.
     let avanzando = p.regimen == RegimenTrayectoria::AtascadoCompilacion
         && errores_bajando(&pasos_de(db, tarea)?);
-    let (etiqueta, directiva) = if !frena && !ya_oriento_reciente {
+    // La atención depende de lo que la red ve ahora, no del freno sostenido: va en el aviso final, que no toca el
+    // prefijo de la caché, así que darla mientras el freno sigue puesto no cuesta releer nada.
+    let (etiqueta, directiva) = if !bucle && !ya_oriento_reciente {
         match p.regimen {
             RegimenTrayectoria::ParalisisLectura
                 if p.probabilidades[RegimenTrayectoria::ParalisisLectura.indice()]
@@ -738,6 +752,7 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
             "clase": p.regimen,
             "probs": probs,
             "frena": frena,
+            "bucle_en": bucle_en,
             // Lo que JEPA propuso; si llegó al modelo lo dice el `aviso_jepa` del mismo paso.
             "propuesta": etiqueta,
             "avanzando": avanzando,
@@ -784,8 +799,8 @@ pub fn registrar_atencion_entregada(db: &Almacen, tarea: &Tarea, etiqueta: &str)
     Ok(())
 }
 
-/// Si viene un bucle, o ya se avisó uno en esta tarea: seguir hasta el final evita releer el historial (unos 17 s) cada
-/// vez que la predicción cambia. Deja una señal por paso en la traza; nunca entra al prompt.
+/// Si viene un bucle, o la red vio uno hace menos de [`FRENO_SOSTENIDO`] pasos. Deja una señal por paso en la traza;
+/// nunca entra al prompt.
 pub fn anticipa_bucle(db: &Almacen, tarea: &Tarea) -> Result<bool> {
     Ok(evaluar_atencion(db, tarea)?.frena_bucle)
 }
@@ -1073,6 +1088,7 @@ mod pruebas {
         db.crear_raiz("raiz", &proyecto, motor, 131_072, false, false)?;
         let sesion = db.crear_sesion("raiz", None)?.id;
         let mut tarea = db.encolar(&sesion, "x", 60, 0, ahora(), ahora() + 600)?;
+        let sesion_tarea = tarea.id.clone();
         // Agrega un paso y devuelve el primer razonamiento tal como lo vería el modelo.
         let mut sigue = |razon: &str, comando: &str| -> Result<(String, bool)> {
             for e in [decision(razon, 1041), paso(comando)] {
@@ -1113,15 +1129,33 @@ mod pruebas {
                 && visto.0.ends_with("Decido leer el servidor primero."),
             "{visto:?}"
         );
-        // El aviso dura lo que queda de la tarea, aunque la red ya no vea el bucle.
+        // El freno se sostiene unos pasos aunque la red ya no vea el bucle, para no releer el historial a cada cambio.
+        let mut sin_bucle = 0;
         for i in 0..8 {
             visto = sigue(
                 &format!("Paso {i}."),
                 &format!("sed -i s/{i}/x/ src/a.rs && cargo test"),
             )?;
+            let senal: Value =
+                serde_json::from_str(&db.recientes_tarea(&sesion_tarea, "senal_jepa", 1)?[0].contenido)?;
+            sin_bucle = if senal["bucle_en"] == senal["paso"] {
+                0
+            } else {
+                sin_bucle + 1
+            };
         }
-        assert!(!predecir(&db, &tarea)?.unwrap().viene_bucle());
+        assert!(sin_bucle > 0, "la red ya no ve el bucle");
         assert!(visto.1 && visto.0.len() <= 800, "{visto:?}");
+        // Pero no hasta el final de la tarea: sin bucles a la vista se suelta y el razonamiento vuelve entero.
+        let mut i = 8;
+        while visto.1 && i < 40 {
+            visto = sigue(
+                &format!("Paso {i}."),
+                &format!("sed -i s/{i}/x/ src/a.rs && cargo test"),
+            )?;
+            i += 1;
+        }
+        assert!(!visto.1 && visto.0 == largo, "el freno no se soltó en {i} pasos: {visto:?}");
         Ok(())
     }
 
