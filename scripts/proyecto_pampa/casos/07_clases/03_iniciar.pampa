@@ -1,0 +1,7 @@
+clase Punto {
+  iniciar(x, z) { este.x = x; este.z = z; }
+  suma() { retornar este.x + este.z; }
+}
+var p = Punto(2, 5);
+imprimir p.suma(); // imprime: 7
+imprimir p.x; // imprime: 2

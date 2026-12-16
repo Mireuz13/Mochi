@@ -1,0 +1,4 @@
+var n = 3;
+imprimir n.x;
+// error: [línea 2] Error: solo las instancias tienen propiedades
+// código: 70

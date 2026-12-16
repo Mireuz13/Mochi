@@ -1,0 +1,3 @@
+var vueltas = 0;
+para (var i = 0; i < 5; i = i + 1) { vueltas = vueltas + 1; continuar; }
+imprimir vueltas; // imprime: 5

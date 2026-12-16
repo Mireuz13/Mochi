@@ -1,0 +1,45 @@
+// Una máquina de pila pequeña que corre un programa en una lista.
+clase Maquina {
+  iniciar(codigo) { este.codigo = codigo; este.pila = []; este.pc = 0; este.salida = []; este.vars = {}; }
+  correr() {
+    var pasos = 0;
+    mientras (este.pc < largo(este.codigo)) {
+      pasos = pasos + 1;
+      si (pasos > 10000) lanzar "demasiados pasos";
+      var ins = este.codigo[este.pc];
+      este.pc = este.pc + 1;
+      var op = ins[0];
+      si (op == "empujar") este.pila.agregar(ins[1]);
+      sino si (op == "sumar") { var b = este.pila.sacar(); este.pila.agregar(este.pila.sacar() + b); }
+      sino si (op == "restar") { var b = este.pila.sacar(); este.pila.agregar(este.pila.sacar() - b); }
+      sino si (op == "mult") { var b = este.pila.sacar(); este.pila.agregar(este.pila.sacar() * b); }
+      sino si (op == "guardar") este.vars[ins[1]] = este.pila.sacar();
+      sino si (op == "cargar") este.pila.agregar(este.vars[ins[1]]);
+      sino si (op == "saltar_si_cero") { si (este.pila.sacar() == 0) este.pc = ins[1]; }
+      sino si (op == "saltar") este.pc = ins[1];
+      sino si (op == "mostrar") este.salida.agregar(este.pila.sacar());
+      sino lanzar "instrucción desconocida: " + op;
+    }
+    retornar este.salida;
+  }
+}
+// factorial de 6 con un ciclo
+var prog = [
+  ["empujar", 6], ["guardar", "n"], ["empujar", 1], ["guardar", "r"],
+  ["cargar", "n"], ["saltar_si_cero", 15],
+  ["cargar", "r"], ["cargar", "n"], ["mult"], ["guardar", "r"],
+  ["cargar", "n"], ["empujar", 1], ["restar"], ["guardar", "n"],
+  ["saltar", 4],
+  ["cargar", "r"], ["mostrar"]
+];
+imprimir Maquina(prog).correr();
+imprimir Maquina([["empujar", 2], ["empujar", 3], ["sumar"], ["mostrar"], ["empujar", "a"], ["empujar", "b"], ["sumar"], ["mostrar"]]).correr();
+intentar { Maquina([["dividir"]]).correr(); } capturar (e) { imprimir e; }
+intentar { Maquina([["saltar", 0]]).correr(); } capturar (e) { imprimir e; }
+intentar { Maquina([["sumar"]]).correr(); } capturar (e) { imprimir e; }
+
+// imprime: [720]
+// imprime: [5, "ab"]
+// imprime: instrucción desconocida: dividir
+// imprime: demasiados pasos
+// imprime: la lista está vacía

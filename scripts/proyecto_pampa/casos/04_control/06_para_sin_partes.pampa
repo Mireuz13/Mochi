@@ -1,0 +1,3 @@
+var n = 0;
+para (;;) { n = n + 1; si (n == 4) romper; }
+imprimir n; // imprime: 4

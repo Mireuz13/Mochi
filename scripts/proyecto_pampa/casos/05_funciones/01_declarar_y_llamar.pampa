@@ -1,0 +1,6 @@
+func suma(a, b) { retornar a + b; }
+imprimir suma(2, 3); // imprime: 5
+func saludo() { imprimir "hola"; }
+saludo(); // imprime: hola
+imprimir saludo(); // imprime: hola
+// imprime: nulo

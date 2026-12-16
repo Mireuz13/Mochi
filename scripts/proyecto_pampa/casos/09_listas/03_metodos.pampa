@@ -1,0 +1,8 @@
+var l = [];
+l.agregar(1);
+imprimir l.agregar(2); // imprime: nulo
+imprimir l; // imprime: [1, 2]
+imprimir l.sacar(); // imprime: 2
+imprimir largo(l); // imprime: 1
+imprimir l.contiene(1); // imprime: verdadero
+imprimir l.contiene("1"); // imprime: falso

@@ -84,6 +84,8 @@ python3 scripts/eval_ab_estres_duro.py --salida comparacion_jepa.json --brazos \
 
 `scripts/eval_ab_largas.py --brazos … --rondas 2` corre 8 tareas de 9 pasos o más (varios bugs, errores en cascada, exploración, una función nueva y un renombre); cada una se da por buena solo si pasan sus pruebas originales. Son las que dejan a JEPA ventanas para aprender.
 
+`scripts/eval_continua.py --brazos … --horas 10` deja a una sola sesión escribir durante horas un intérprete del lenguaje Pampa (`scripts/proyecto_pampa/SPEC.md`, 14 etapas, 203 casos). Tras cada turno mide los casos que pasan, guarda el avance y, con `--reanudar`, sigue desde el último turno.
+
 Para correr todas las pruebas en Google Colab con una L4 (las de Rust y Python, las suites, la A/B de JEPA y el repaso de JEPA), abre [`notebooks/colab_l4_eval_ab.ipynb`](notebooks/colab_l4_eval_ab.ipynb).
 
 ## Verificar

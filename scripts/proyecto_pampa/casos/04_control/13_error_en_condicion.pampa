@@ -1,0 +1,11 @@
+var i = 0;
+mientras (i < 3) {
+  imprimir i;
+  si (i == 2) imprimir i + "x";
+  i = i + 1;
+}
+// imprime: 0
+// imprime: 1
+// imprime: 2
+// error: [línea 4] Error: los operandos de + deben ser dos números o dos textos
+// código: 70

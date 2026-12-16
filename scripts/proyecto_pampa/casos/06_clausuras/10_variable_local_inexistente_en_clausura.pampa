@@ -1,0 +1,8 @@
+func f() {
+  retornar func () { retornar z; };
+}
+var g = f();
+imprimir "ok"; // imprime: ok
+g();
+// error: [línea 2] Error: variable 'z' no definida
+// código: 70

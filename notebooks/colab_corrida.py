@@ -52,13 +52,13 @@ PUNTO_DRIVE = os.path.join(CONTENT, "drive")
 DRIVE_FALSO = os.environ.get("CORRIDA_DRIVE_FALSO", "")
 HOME = os.path.expanduser("~")
 BASE_EVAL = os.path.join(HOME, ".cache", "harness-vivo")
-SUBS_EVAL = ("ab_estres_duro", "ab_hpd7_vs_hpd8", "ab_largas")
+SUBS_EVAL = ("ab_estres_duro", "ab_hpd7_vs_hpd8", "ab_largas", "ab_continua")
 ESTE = os.environ.get("CORRIDA_SCRIPT") or os.path.abspath(__file__)   # otro solo en las pruebas
 
 AJUSTES = {
     "mochi": os.path.join(HOME, "mochi"),
     "url_mochi": "https://github.com/Mireuz13/Mochi.git",
-    "rama_mochi": "optimiza-n39-sin-inkling",
+    "rama_mochi": "main",
     "rama_base": "main",
     "comparar_con_main": True,
     "suites_main": ["estres", "largas"],
@@ -79,6 +79,13 @@ AJUSTES = {
     "pasos_largas": 30,
     "plazo_largas_s": 600,
     "brazos_jepa": {},
+    # Proyecto continuo: una sola sesión escribe un intérprete durante horas (scripts/eval_continua.py).
+    "correr_continua": False,
+    "horas_continua": 10,         # horas de trabajo por brazo, sin contar la preparación
+    "pasos_continua": 120,        # pasos por turno (el harness acepta hasta 128)
+    "plazo_continua_s": 1800,     # segundos por turno; tras cada turno se guarda en Drive
+    "sin_avance_continua": 8,     # turnos seguidos sin mejorar antes de parar
+    "brazos_continua": {"rama": {}},
     "correr_repaso_jepa": True,
     "drive_trazas": "",
     "drive_e5": "",
@@ -90,15 +97,16 @@ AJUSTES = {
     "reanudar": True,
     "apt": True,
     "guiones": {"estres": "scripts/eval_ab_estres_duro.py", "pareado": "scripts/eval_ab_hpd7_vs_hpd8.py",
-                "largas": "scripts/eval_ab_largas.py"},
+                "largas": "scripts/eval_ab_largas.py", "continua": "scripts/eval_continua.py"},
 }
 # Lo que tiene que coincidir para seguir una corrida anterior en vez de empezar otra.
 CLAVES_REANUDAR = ("rama_mochi", "rama_base", "comparar_con_main", "suites_main", "modelo_a", "modelo_b",
                    "correr_ab_pareado", "correr_estres_duro", "correr_ab_jepa", "modelo_jepa", "suites_jepa",
-                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s")
+                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s", "correr_continua",
+                   "horas_continua", "pasos_continua", "plazo_continua_s", "sin_avance_continua", "brazos_continua")
 
 SUITES = ("ab_pareado", "estres_duro", "jepa_largas", "jepa_estres", "jepa_pareado", "main_estres", "rama_estres",
-          "main_largas", "rama_largas", "main_pareado", "rama_pareado")
+          "main_largas", "rama_largas", "main_pareado", "rama_pareado", "continua")
 PASOS = ("sistema", "compilar", "compilar_main", "pruebas", "modelos", "polystrata", "servidor", *SUITES,
          "tablas", "repaso_jepa", "empaquetar")
 NOMBRES = {
@@ -120,6 +128,7 @@ NOMBRES = {
     "rama_largas": "Harness de la rama, tareas largas",
     "main_pareado": "Harness de main, 16 tareas",
     "rama_pareado": "Harness de la rama, 16 tareas",
+    "continua": "Proyecto continuo (intérprete de Pampa)",
     "tablas": "Tablas",
     "repaso_jepa": "Repaso de JEPA",
     "empaquetar": "Juntar los resultados",
@@ -127,8 +136,8 @@ NOMBRES = {
 LOGS_CONTENT = ("cargo_test.log", "python_test.log", "polystrata-server.log", *(f"{s}.log" for s in SUITES))
 TABLAS = ("tabla_brazos.csv", "tabla_repaso_jepa.csv", "jepa_repaso.json")
 ARCHIVOS_COMP = ("comparacion_estres.json", "comparacion.json", "comparacion_jepa.json", "comparacion_main.json",
-                 "comparacion_rama.json")
-SUITE_DE = {"ab_estres_duro": "estrés", "ab_hpd7_vs_hpd8": "pareado", "ab_largas": "largas"}
+                 "comparacion_rama.json", "comparacion_continua.json")
+SUITE_DE = {"ab_estres_duro": "estrés", "ab_hpd7_vs_hpd8": "pareado", "ab_largas": "largas", "ab_continua": "continuo"}
 
 
 class Fallo(Exception):
@@ -432,7 +441,8 @@ def actualizar_local(e, final=False) -> str:
         if not os.path.isdir(d):
             continue
         for raiz, dirs, archivos in os.walk(d):
-            dirs[:] = [x for x in dirs if not x.startswith("ws_")]     # espacios de trabajo: se rehacen
+            # Los espacios de trabajo ws_* se rehacen; el del proyecto continuo (proyecto/) se guarda, sin cachés.
+            dirs[:] = [x for x in dirs if not x.startswith("ws_") and x not in ("__pycache__", ".venv", "venv", "node_modules")]
             for a in archivos:
                 if a.endswith((".token", "-wal", "-shm", ".tmp")):
                     continue
@@ -681,7 +691,7 @@ class Corrida:
         if self.aj["correr_tests_python"]:
             log = os.path.join(CONTENT, "python_test.log")
             pruebas = ["test_hpd", "test_colab_entrenar", "test_jepa_nucleo", "test_ab_secuencial",
-                       "test_latent_harness", "test_eval_reanudar", "test_tareas_largas"]
+                       "test_latent_harness", "test_eval_reanudar", "test_tareas_largas", "test_proyecto_continuo"]
             with open(log, "w", encoding="utf-8") as f:
                 subprocess.run([sys.executable, "-m", "unittest", *pruebas], cwd=os.path.join(self.mochi, "scripts"),
                                stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -864,7 +874,17 @@ class Corrida:
         aj = self.aj
         guion = aj["guiones"]
         env = None
-        if nombre in ("ab_pareado", "estres_duro"):
+        if nombre == "continua":
+            if not aj["correr_continua"] or not aj["brazos_continua"]:
+                raise Saltar("apagado en Ajustes")
+            if aj["modelo_jepa"] not in self.presentes:
+                raise Fallo(f"MODELO_JEPA ({aj['modelo_jepa']}) no está en Drive")
+            brazos = json.dumps([{"etiqueta": k, "modelo": aj["modelo_jepa"], **v}
+                                 for k, v in aj["brazos_continua"].items()])
+            args = [guion["continua"], "--brazos", brazos, "--horas", str(aj["horas_continua"]),
+                    "--pasos", str(aj["pasos_continua"]), "--plazo", str(aj["plazo_continua_s"]),
+                    "--sin-avance", str(aj["sin_avance_continua"]), "--salida", "comparacion_continua.json"]
+        elif nombre in ("ab_pareado", "estres_duro"):
             if not aj["correr_ab_pareado" if nombre == "ab_pareado" else "correr_estres_duro"]:
                 raise Saltar("apagado en Ajustes")
             los_dos = aj["modelo_a"] in self.presentes and aj["modelo_b"] in self.presentes and aj["modelo_a"] != aj["modelo_b"]
@@ -993,7 +1013,12 @@ def escribir_tabla_brazos(e) -> int:
                     "harness": f"{base} {commits.get('base', '')[:7]}" if etiqueta == "main" else f"rama {commits.get('rama', '')[:7]}",
                     "modelo": r["modelo"],
                 }
-                if sub == "ab_largas":
+                if sub == "ab_continua":
+                    fila.update({"ok": f"{r['pasan']}/{r['total']}", "errores_herr": r["errores_herr"],
+                                 "horas": r["horas"], "turnos": r["turnos"], "etapas_completas": r["etapas_completas"],
+                                 "fin": r["fin"], "tocó_pruebas": r["tocó_pruebas"],
+                                 "parecido_referencia": r.get("parecido_referencia", 0)})
+                elif sub == "ab_largas":
                     fila.update({"ok": f"{r['ok']}/{r['n']}", "errores_herr": r["errores_herr"],
                                  "raz_tok": r["raz_tok_medio"], "dur_s": r["duracion_media_s"],
                                  **{f"ok_ronda{k}": f"{v['ok']}/{v['n']}" for k, v in r.get("por_ronda", {}).items()},
@@ -1216,7 +1241,7 @@ def lanzar(ajustes_ruta) -> int:
 def brazos_de(e, nombre) -> tuple[str, int, list[str]] | None:
     """Carpeta, tareas por brazo y brazos de una suite según los ajustes; None si no va a correr."""
     aj, est = e["ajustes"], e["pasos"][nombre].get("estado")
-    if est == "saltado":
+    if est == "saltado" or nombre == "continua":   # el proyecto continuo se mide en horas: ver avance_continua
         return None
     modelos = e.get("modelos")   # None hasta copiar los modelos: se cuenta como si estuvieran
     raiz = {"estres": ("ab_estres_duro", 8), "pareado": ("ab_hpd7_vs_hpd8", 16),
@@ -1239,6 +1264,32 @@ def brazos_de(e, nombre) -> tuple[str, int, list[str]] | None:
     if e["pasos"]["compilar_main"].get("estado") in ("falló", "saltado"):
         return None
     return sub, n, [quien]
+
+
+def avance_continua(e) -> dict | None:
+    """Horas trabajadas y casos que pasan en el proyecto continuo, por brazo (de su progreso.json)."""
+    aj = e["ajustes"]
+    if not aj.get("correr_continua") or e["pasos"].get("continua", {}).get("estado") == "saltado":
+        return None
+    horas = float(aj.get("horas_continua") or 0)
+    brazos, actual = [], None
+    for b in aj.get("brazos_continua") or {}:
+        prog = leer_json(os.path.join(BASE_EVAL, "ab_continua", b, "progreso.json"), {}) or {}
+        turnos = prog.get("turnos") or []
+        ult = turnos[-1]["eval"] if turnos else {}
+        h = min(horas, (prog.get("segundos") or 0) / 3600)
+        if prog.get("fin"):
+            h = horas
+        fila = {"brazo": b, "horas": round(h, 2), "horas_reales": round((prog.get("segundos") or 0) / 3600, 2),
+                "turno": len(turnos), "pasan": ult.get("pasan", 0),
+                "total": ult.get("total", 203), "etapas": ult.get("etapas_completas", 0), "fin": prog.get("fin")}
+        brazos.append(fila)
+        if actual is None and not prog.get("fin") and e["pasos"]["continua"].get("estado") == "corriendo":
+            actual = fila
+    hechas = sum(f["horas"] for f in brazos)
+    total = horas * len(brazos)
+    return {"brazos": brazos, "actual": actual, "horas_hechas": round(hechas, 2), "horas_total": total,
+            "falta_s": round((total - hechas) * 3600) if total else 0}
 
 
 def progreso(e) -> dict:
@@ -1264,9 +1315,23 @@ def progreso(e) -> dict:
         total += h_paso if est == "falló" else n * len(brazos)
     media = sum(duraciones) / len(duraciones) if duraciones else None
     falta = total - hechas
-    return {"hechas": hechas, "total": total, "pct": round(100 * hechas / total, 1) if total else 0.0,
-            "media_s": round(media, 1) if media else None, "falta_s": round(falta * media) if media else None,
-            "actual": actual}
+    falta_s = round(falta * media) if media else None
+    cont = avance_continua(e)
+    pct = round(100 * hechas / total, 1) if total else 0.0
+    if cont and cont["horas_total"]:
+        # Con el proyecto continuo, el porcentaje pesa por tiempo: sus horas contra el tiempo estimado de las tareas.
+        t_tareas = (media or 0) * total
+        t_hecho = (media or 0) * hechas + cont["horas_hechas"] * 3600
+        pct = round(100 * t_hecho / (t_tareas + cont["horas_total"] * 3600), 1)
+        falta_s = (falta_s or 0) + cont["falta_s"]
+        if actual is None and cont["actual"]:
+            a = cont["actual"]
+            actual = {"paso": NOMBRES["continua"], "brazo": a["brazo"], "turno": a["turno"] + 1,
+                      "horas": a["horas"], "de_horas": cont["horas_total"] / max(1, len(cont["brazos"])),
+                      "pasan": a["pasan"], "total_casos": a["total"]}
+    return {"hechas": hechas, "total": total, "pct": pct,
+            "media_s": round(media, 1) if media else None, "falta_s": falta_s,
+            "actual": actual, "continua": cont}
 
 
 def estado_vivo() -> str:

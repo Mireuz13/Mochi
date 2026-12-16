@@ -1,0 +1,5 @@
+var notas = {"ana": 6, "luis": 4, "eva": 7};
+var ks = claves(notas);
+var total = 0;
+para (var i = 0; i < largo(ks); i = i + 1) total = total + notas[ks[i]];
+imprimir total; // imprime: 17

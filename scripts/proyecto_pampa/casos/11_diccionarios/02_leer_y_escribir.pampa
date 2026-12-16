@@ -1,0 +1,6 @@
+var d = {"uno": 1};
+d["dos"] = 2;
+d["uno"] = 10;
+imprimir d; // imprime: {"uno": 10, "dos": 2}
+imprimir d["dos"]; // imprime: 2
+imprimir largo(d); // imprime: 2

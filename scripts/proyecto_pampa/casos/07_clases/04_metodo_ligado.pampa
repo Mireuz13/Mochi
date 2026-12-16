@@ -1,0 +1,10 @@
+clase Persona {
+  iniciar(n) { este.nombre = n; }
+  saludar() { retornar "hola " + este.nombre; }
+}
+var f = Persona("Ana").saludar;
+imprimir f(); // imprime: hola Ana
+var g = Persona("Luis");
+var m = g.saludar;
+g.nombre = "Lucho";
+imprimir m(); // imprime: hola Lucho

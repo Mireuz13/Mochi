@@ -1,0 +1,6 @@
+imprimir 1; #
+imprimir 2;
+$ imprimir 3;
+// error: [línea 1] Error: carácter inesperado: '#'
+// error: [línea 3] Error: carácter inesperado: '$'
+// código: 65

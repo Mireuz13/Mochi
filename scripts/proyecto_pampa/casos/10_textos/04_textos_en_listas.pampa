@@ -1,0 +1,3 @@
+imprimir ["a", "b\"c"]; // imprime: ["a", "b"c"]
+imprimir texto(["x"]); // imprime: ["x"]
+imprimir largo(texto([1, 2])); // imprime: 6

@@ -1,0 +1,8 @@
+var d = {"a": 1, "b": 2, "c": 3};
+imprimir d.tiene("b"); // imprime: verdadero
+imprimir d.tiene("z"); // imprime: falso
+imprimir d.quitar("b"); // imprime: 2
+imprimir d; // imprime: {"a": 1, "c": 3}
+imprimir claves(d); // imprime: ["a", "c"]
+d["b"] = 5;
+imprimir claves(d); // imprime: ["a", "c", "b"]

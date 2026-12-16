@@ -1,0 +1,4 @@
+imprimir 1;
+romper;
+// error: [línea 2] Error: 'romper' fuera de un ciclo
+// código: 65

@@ -1,0 +1,20 @@
+// Un programa que hace trabajo útil y termina con un error de ejecución sin capturar.
+func suma_digitos(n) { var s = 0; mientras (n > 0) { s = s + n % 10; n = (n - n % 10) / 10; } retornar s; }
+var tabla = {};
+para (var i = 1; i <= 30; i = i + 1) {
+  var s = suma_digitos(i * i);
+  si (!tabla.tiene(s)) tabla[s] = [];
+  tabla[s].agregar(i);
+}
+imprimir tabla[9];
+imprimir largo(claves(tabla));
+var cuenta = 0;
+para (var i = 1; i <= 30; i = i + 1) si (suma_digitos(i) == 3) cuenta = cuenta + 1;
+imprimir cuenta;
+imprimir tabla[2];
+
+// imprime: [3, 6, 9, 12, 15, 18, 21, 30]
+// imprime: 9
+// imprime: 4
+// error: [línea 14] Error: clave no encontrada: 2
+// código: 70

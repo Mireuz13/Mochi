@@ -1,0 +1,5 @@
+func f() {
+  var q = q;
+}
+// error: [línea 2] Error: no se puede leer 'q' en su propio inicializador
+// código: 65

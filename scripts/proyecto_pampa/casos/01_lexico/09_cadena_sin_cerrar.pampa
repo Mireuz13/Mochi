@@ -1,0 +1,5 @@
+// código: 65
+// error: [línea 4] Error: cadena sin cerrar
+imprimir 1;
+"no termina;
+imprimir 2;

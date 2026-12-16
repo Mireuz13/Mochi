@@ -1,0 +1,5 @@
+clase Animal { hablar() { retornar "..."; } comer() { retornar "come"; } }
+clase Perro < Animal { hablar() { retornar "guau"; } }
+var p = Perro();
+imprimir p.hablar(); // imprime: guau
+imprimir p.comer(); // imprime: come

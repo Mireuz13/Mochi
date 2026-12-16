@@ -1,0 +1,4 @@
+var d = {};
+d[[1]] = 2;
+// error: [línea 2] Error: clave inválida
+// código: 70

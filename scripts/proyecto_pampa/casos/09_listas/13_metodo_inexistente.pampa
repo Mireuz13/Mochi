@@ -1,0 +1,4 @@
+var l = [];
+l.ordenar();
+// error: [línea 2] Error: propiedad 'ordenar' no definida
+// código: 70

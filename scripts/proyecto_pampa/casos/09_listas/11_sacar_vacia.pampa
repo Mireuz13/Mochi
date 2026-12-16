@@ -1,0 +1,4 @@
+var l = [];
+l.sacar();
+// error: [línea 2] Error: la lista está vacía
+// código: 70

@@ -1,0 +1,4 @@
+var doble = func (x) { retornar x * 2; };
+imprimir doble(21); // imprime: 42
+imprimir func () {}; // imprime: <func anónima>
+imprimir (func (a, b) { retornar a + b; })(1, 2); // imprime: 3

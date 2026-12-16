@@ -1,0 +1,7 @@
+var a = [1];
+var b = [1];
+imprimir a == b; // imprime: falso
+imprimir a == a; // imprime: verdadero
+var c = a;
+c.agregar(2);
+imprimir a; // imprime: [1, 2]

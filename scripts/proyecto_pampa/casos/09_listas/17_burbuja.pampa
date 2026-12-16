@@ -1,0 +1,8 @@
+func ordenar(l) {
+  var n = largo(l);
+  para (var i = 0; i < n; i = i + 1)
+    para (var j = 0; j < n - 1 - i; j = j + 1)
+      si (l[j] > l[j + 1]) { var t = l[j]; l[j] = l[j + 1]; l[j + 1] = t; }
+  retornar l;
+}
+imprimir ordenar([5, 3, 8, 1, 9, 2]); // imprime: [1, 2, 3, 5, 8, 9]

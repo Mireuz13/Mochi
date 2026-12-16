@@ -1,0 +1,5 @@
+clase Constructor {
+  iniciar() { este.partes = ""; }
+  con(p) { este.partes = este.partes + p; retornar este; }
+}
+imprimir Constructor().con("a").con("b").con("c").partes; // imprime: abc

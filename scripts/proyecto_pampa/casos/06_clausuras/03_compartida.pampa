@@ -1,0 +1,10 @@
+func par() {
+  var v = 0;
+  func op(n) { si (n == nulo) retornar v; v = n; }
+  retornar op;
+}
+var p = par();
+var q = par();
+p(42);
+imprimir p(nulo); // imprime: 42
+imprimir q(nulo); // imprime: 0

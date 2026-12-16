@@ -1,0 +1,5 @@
+imprimir "uno";
+imprimir "dos";
+imprimir 3 +;
+// error-línea: 3
+// código: 65

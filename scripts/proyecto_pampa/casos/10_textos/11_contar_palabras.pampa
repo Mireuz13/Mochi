@@ -1,0 +1,6 @@
+var frase = "el sol y el mar y el cielo";
+var palabras = frase.partir(" ");
+var n = 0;
+para (var i = 0; i < largo(palabras); i = i + 1) si (palabras[i] == "el") n = n + 1;
+imprimir n; // imprime: 3
+imprimir largo(palabras); // imprime: 8

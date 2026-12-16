@@ -1,0 +1,5 @@
+imprimir "primera
+segunda";
+// imprime: primera
+// imprime: segunda
+imprimir 1; // imprime: 1

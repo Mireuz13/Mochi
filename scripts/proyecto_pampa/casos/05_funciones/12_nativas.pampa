@@ -1,0 +1,11 @@
+imprimir largo("pampa"); // imprime: 5
+imprimir largo(""); // imprime: 0
+imprimir texto(3) + texto(2.5); // imprime: 32.5
+imprimir texto(verdadero); // imprime: verdadero
+imprimir numero("3.5") + 1; // imprime: 4.5
+imprimir numero("-12"); // imprime: -12
+imprimir tipo(1); // imprime: número
+imprimir tipo("a"); // imprime: texto
+imprimir tipo(falso); // imprime: lógico
+imprimir tipo(nulo); // imprime: nulo
+imprimir tipo(largo); // imprime: función

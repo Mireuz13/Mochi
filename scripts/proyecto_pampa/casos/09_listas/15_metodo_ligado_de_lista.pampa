@@ -1,0 +1,4 @@
+var l = [];
+var ag = l.agregar;
+ag(1); ag(2);
+imprimir l; // imprime: [1, 2]

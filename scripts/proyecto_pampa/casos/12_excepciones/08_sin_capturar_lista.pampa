@@ -1,0 +1,6 @@
+func f() {
+  lanzar [1, "a"];
+}
+f();
+// error: [línea 2] Error: excepción no capturada: [1, "a"]
+// código: 70

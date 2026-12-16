@@ -1,0 +1,10 @@
+var a = "afuera";
+{
+  var a = "adentro";
+  imprimir a; // imprime: adentro
+  {
+    var b = a + "!";
+    imprimir b; // imprime: adentro!
+  }
+}
+imprimir a; // imprime: afuera

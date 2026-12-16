@@ -1,0 +1,8 @@
+var a = "global";
+{
+  func muestra() { imprimir a; }
+  muestra(); // imprime: global
+  var a = "bloque";
+  muestra(); // imprime: global
+  imprimir a; // imprime: bloque
+}

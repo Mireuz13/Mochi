@@ -1,0 +1,5 @@
+imprimir 1;
+imprimir x;
+// imprime: 1
+// error: [línea 2] Error: variable 'x' no definida
+// código: 70

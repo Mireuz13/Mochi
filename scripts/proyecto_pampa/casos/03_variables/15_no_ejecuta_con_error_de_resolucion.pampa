@@ -1,0 +1,7 @@
+imprimir "no debería salir";
+{
+  var x = 1;
+  var x = 2;
+}
+// error: [línea 4] Error: ya existe una variable 'x' en este alcance
+// código: 65

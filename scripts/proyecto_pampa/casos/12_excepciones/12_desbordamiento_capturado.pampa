@@ -1,0 +1,4 @@
+func sinfin() { retornar sinfin(); }
+intentar { sinfin(); } capturar (e) { imprimir e; } // imprime: desbordamiento de pila
+func cuenta(n) { si (n == 0) retornar 0; retornar 1 + cuenta(n - 1); }
+imprimir cuenta(2000); // imprime: 2000

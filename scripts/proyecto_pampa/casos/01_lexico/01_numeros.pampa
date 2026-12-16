@@ -1,0 +1,4 @@
+imprimir 12; // imprime: 12
+imprimir 3.5; // imprime: 3.5
+imprimir 007; // imprime: 7
+imprimir 10.250; // imprime: 10.25

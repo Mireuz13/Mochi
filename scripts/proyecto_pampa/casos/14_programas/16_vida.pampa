@@ -1,0 +1,53 @@
+// Juego de la vida en un tablero toroidal de 8x8.
+var N = 8;
+func vacio() {
+  var t = [];
+  para (var i = 0; i < N; i = i + 1) { var f = []; para (var j = 0; j < N; j = j + 1) f.agregar(0); t.agregar(f); }
+  retornar t;
+}
+func vecinos(t, i, j) {
+  var n = 0;
+  para (var di = -1; di <= 1; di = di + 1)
+    para (var dj = -1; dj <= 1; dj = dj + 1) {
+      si (di == 0 y dj == 0) continuar;
+      n = n + t[(i + di + N) % N][(j + dj + N) % N];
+    }
+  retornar n;
+}
+func paso(t) {
+  var u = vacio();
+  para (var i = 0; i < N; i = i + 1)
+    para (var j = 0; j < N; j = j + 1) {
+      var v = vecinos(t, i, j);
+      si (v == 3 o (v == 2 y t[i][j] == 1)) u[i][j] = 1;
+    }
+  retornar u;
+}
+func dibujar(t) {
+  para (var i = 0; i < N; i = i + 1) {
+    var linea = "";
+    para (var j = 0; j < N; j = j + 1) si (t[i][j] == 1) linea = linea + "#"; sino linea = linea + ".";
+    imprimir linea;
+  }
+}
+func vivos(t) { var n = 0; para (var i = 0; i < N; i = i + 1) para (var j = 0; j < N; j = j + 1) n = n + t[i][j]; retornar n; }
+var t = vacio();
+t[0][1] = 1; t[1][2] = 1; t[2][0] = 1; t[2][1] = 1; t[2][2] = 1;
+para (var g = 0; g < 4; g = g + 1) t = paso(t);
+dibujar(t);
+imprimir vivos(t);
+para (var g = 0; g < 28; g = g + 1) t = paso(t);
+imprimir vivos(t);
+imprimir t[0][1] + t[1][2] + t[2][0] + t[2][1] + t[2][2];
+
+// imprime: ........
+// imprime: ..#.....
+// imprime: ...#....
+// imprime: .###....
+// imprime: ........
+// imprime: ........
+// imprime: ........
+// imprime: ........
+// imprime: 5
+// imprime: 5
+// imprime: 5

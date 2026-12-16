@@ -1,0 +1,3 @@
+func f() { retornar super.m(); }
+// error: [línea 1] Error: no se puede usar 'super' fuera de una clase
+// código: 65

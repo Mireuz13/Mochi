@@ -1,0 +1,3 @@
+z = 3;
+// error: [línea 1] Error: variable 'z' no definida
+// código: 70

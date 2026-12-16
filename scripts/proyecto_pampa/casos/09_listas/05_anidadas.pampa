@@ -1,0 +1,4 @@
+var m = [[1, 2], [3, 4]];
+m[1][0] = 9;
+imprimir m[1]; // imprime: [9, 4]
+imprimir m[0][1] + m[1][0]; // imprime: 11

@@ -1,0 +1,6 @@
+imprimir 1 + 2 * 3; // imprime: 7
+imprimir (1 + 2) * 3; // imprime: 9
+imprimir 10 - 4 - 3; // imprime: 3
+imprimir 2 * 3 / 4; // imprime: 1.5
+imprimir 7 / 2; // imprime: 3.5
+imprimir 8 / 2 / 2; // imprime: 2

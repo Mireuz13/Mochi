@@ -2,6 +2,10 @@
 
 Versiones internas del harness (la versión del crate sigue en `0.1.0`). Mediciones y reglas de aprobación en `docs/mvp.md`.
 
+## Sin versionar — Proyecto continuo de 10 horas
+- `scripts/eval_continua.py`: una sola sesión escribe un intérprete del lenguaje Pampa durante horas (`scripts/proyecto_pampa/`: especificación, esqueleto, 203 casos en 14 etapas y una referencia que pasa los 203). Tras cada turno mide los casos con las respuestas quitadas, guarda el avance y sigue desde ahí con `--reanudar`. Para con todos los casos, al acabar las horas o tras N turnos sin mejorar. Avisa si el modelo tocó las pruebas y cuánto se parece su código a la referencia.
+- Cuaderno de Colab: `SOLO_CONTINUA` corre solo el proyecto continuo con un modelo; el estado en vivo muestra horas, turno y casos que pasan. El espacio de trabajo del proyecto se guarda en Drive tras cada turno.
+
 ## N39 — Sandbox portable, contraste sin falsos positivos y sin Inkling
 - Sandbox: `/bin`, `/sbin`, `/lib` y `/lib64` se montan como están en el sistema (antes se suponía el esquema de Arch y en Debian/Ubuntu fallaba `execvp /usr/bin/true`), y se monta `/etc/alternatives` (cc, python3).
 - `conductas`: una anti-conducta que no aparece en ningún modelo queda `AUSENTE` (antes salía como `ERRADICADA`); `--contrastar-modelos` con un solo modelo en la ventana avisa en vez de compararlo consigo mismo.
