@@ -35,6 +35,9 @@ pub const NUM_REGIMENES: usize = 4;
 const HORIZONTE: usize = 6;
 /// Con cuántos pasos de futuro, al menos, se aprende de una ventana.
 const FUTURO_MINIMO: usize = 3;
+/// Lo mismo cuando el modelo cerró la tarea: su futuro no quedó cortado sino que terminó, y lo poco que alcanzó a
+/// verse es todo lo que hubo. Así una tarea de 7 u 8 pasos que termina bien también enseña (antes hacían falta 9).
+const FUTURO_MINIMO_COMPLETA: usize = 1;
 /// Tokens pensados desde los que un corte cuenta como dar vueltas: con un tope chico cualquiera llega al tope.
 const CORTE_LARGO: u64 = 1024;
 /// Probabilidad de bucle desde la que JEPA actúa.
@@ -532,13 +535,23 @@ impl NucleoJepa {
     /// JEPA actuó: si actuar funciona los bucles escasean, el adaptador baja su probabilidad y JEPA actúa menos.
     /// Ventanas para que el adaptador aprenda. Como en el entrenador (`jepa_nucleo_entrenar.py`), se dejan fuera
     /// las ventanas cuyo futuro cae después de una intervención de JEPA: ese futuro lo cambió el propio aviso.
+    ///
+    /// `completa`: el modelo cerró la tarea. Entonces el final no es censura (el plazo o los pasos cortaron un futuro
+    /// que no se vio) sino lo que pasó, y bastan [`FUTURO_MINIMO_COMPLETA`] pasos de futuro. El entrenador de la red
+    /// sigue pidiendo 3: necesita la ventana de 3 pasos después como objetivo latente; el adaptador solo la etiqueta.
     pub(crate) fn ventanas_observadas(
         &self,
         pasos: &[(ObservacionPasoJepa, BanderasPaso)],
         intervenidos: &[usize],
+        completa: bool,
     ) -> Vec<VentanaObservada> {
         let (obs, banderas): (Vec<_>, Vec<_>) = pasos.iter().copied().unzip();
-        (VENTANA_JEPA - 1..obs.len().saturating_sub(FUTURO_MINIMO))
+        let futuro_minimo = if completa {
+            FUTURO_MINIMO_COMPLETA
+        } else {
+            FUTURO_MINIMO
+        };
+        (VENTANA_JEPA - 1..obs.len().saturating_sub(futuro_minimo))
             .filter(|t| {
                 !intervenidos
                     .iter()
@@ -681,6 +694,10 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
     // Enfriamiento: no repetir una directiva que el modelo recibió hace menos de 6 pasos. Cuenta solo la que de
     // verdad le llegó (`aviso_jepa`); antes contaba también la que otro aviso del turno había dejado fuera.
     let ya_oriento_reciente = oriento_hace_poco(db, tarea)?;
+    // Con varios bugs a la vez las pruebas fallan en cada vuelta aunque el modelo avance: si la última comprobación
+    // dejó menos errores que la anterior, decirle que está atascado solo lo distrae.
+    let avanzando = p.regimen == RegimenTrayectoria::AtascadoCompilacion
+        && errores_bajando(&pasos_de(db, tarea)?);
     let (etiqueta, directiva) = if !frena && !ya_oriento_reciente {
         match p.regimen {
             RegimenTrayectoria::ParalisisLectura
@@ -697,8 +714,9 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
                 )
             }
             RegimenTrayectoria::AtascadoCompilacion
-                if p.probabilidades[RegimenTrayectoria::AtascadoCompilacion.indice()]
-                    >= UMBRAL_ATENCION =>
+                if !avanzando
+                    && p.probabilidades[RegimenTrayectoria::AtascadoCompilacion.indice()]
+                        >= UMBRAL_ATENCION =>
             {
                 (
                     Some("atascado_compilacion"),
@@ -722,6 +740,7 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
             "frena": frena,
             // Lo que JEPA propuso; si llegó al modelo lo dice el `aviso_jepa` del mismo paso.
             "propuesta": etiqueta,
+            "avanzando": avanzando,
         });
         db.registrar_evento_tarea(&tarea.sesion, &tarea.id, "senal_jepa", &senal.to_string())?;
     }
@@ -730,6 +749,16 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
         etiqueta,
         directiva,
     })
+}
+
+/// La última comprobación (build o pruebas) dejó menos errores que la anterior: el modelo los va arreglando de a uno.
+fn errores_bajando(pasos: &[(ObservacionPasoJepa, BanderasPaso)]) -> bool {
+    let mut comps = pasos
+        .iter()
+        .rev()
+        .filter(|(_, b)| b.es_comp)
+        .map(|(_, b)| b.errores_abiertos);
+    matches!((comps.next(), comps.next()), (Some(ultima), Some(antes)) if ultima < antes)
 }
 
 /// Si el modelo recibió una directiva de atención hace menos de [`ENFRIAMIENTO_ATENCION`] pasos.
@@ -772,6 +801,7 @@ pub fn aprender_de_tarea(db: &Almacen, tarea_id: &str) -> Result<()> {
     let ventanas = nucleo.ventanas_observadas(
         &secuencia_desde_eventos(&eventos, tarea.max_pasos),
         &pasos_intervenidos(&eventos),
+        tarea.estado == "completa",
     );
     if ventanas.is_empty() {
         return Ok(());
@@ -1146,11 +1176,59 @@ mod pruebas {
     fn el_adaptador_no_aprende_de_ventanas_que_cambio_un_aviso() {
         let nucleo = NucleoJepa::vigente();
         let pasos = vec![(ObservacionPasoJepa::default(), BanderasPaso::default()); 20];
-        let todas = nucleo.ventanas_observadas(&pasos, &[]);
+        let todas = nucleo.ventanas_observadas(&pasos, &[], false);
         assert_eq!(todas.len(), 20 - FUTURO_MINIMO - (VENTANA_JEPA - 1));
         // Un aviso antes del paso 14 cambia el futuro de las ventanas que terminan en los pasos 8 a 13.
-        let sin_intervenidas = nucleo.ventanas_observadas(&pasos, &[14]);
+        let sin_intervenidas = nucleo.ventanas_observadas(&pasos, &[14], false);
         assert_eq!(sin_intervenidas.len(), todas.len() - HORIZONTE);
+    }
+
+    #[test]
+    fn errores_que_bajan_no_son_atasco() {
+        let comp = |errores_abiertos| {
+            (
+                ObservacionPasoJepa::default(),
+                BanderasPaso {
+                    es_comp: true,
+                    es_fallo: true,
+                    errores_abiertos,
+                    ..BanderasPaso::default()
+                },
+            )
+        };
+        let edita = (
+            ObservacionPasoJepa::default(),
+            BanderasPaso {
+                es_edicion: true,
+                ..BanderasPaso::default()
+            },
+        );
+        assert!(errores_bajando(&[comp(4), edita, comp(2), edita]));
+        assert!(!errores_bajando(&[comp(2), edita, comp(2)]));
+        assert!(!errores_bajando(&[comp(1), edita, comp(3)]));
+        assert!(!errores_bajando(&[edita, comp(3)]));
+    }
+
+    #[test]
+    fn una_tarea_cerrada_por_el_modelo_ensena_aunque_sea_corta() {
+        let nucleo = NucleoJepa::vigente();
+        let pasos = vec![(ObservacionPasoJepa::default(), BanderasPaso::default()); 8];
+        // 8 pasos cortados por el plazo: ningún futuro de 3 pasos tras una ventana de 6.
+        assert!(nucleo.ventanas_observadas(&pasos, &[], false).is_empty());
+        // Los mismos 8 pasos con la tarea cerrada: dos ventanas (con 2 y 1 pasos de futuro), sanas.
+        let cerrada = nucleo.ventanas_observadas(&pasos, &[], true);
+        assert_eq!(cerrada.len(), 2);
+        assert!(
+            cerrada
+                .iter()
+                .all(|v| v.regimen == RegimenTrayectoria::AvanceSano)
+        );
+        // El último paso no tiene futuro: no hay qué etiquetar.
+        assert!(
+            nucleo
+                .ventanas_observadas(&pasos[..6], &[], true)
+                .is_empty()
+        );
     }
 
     #[test]

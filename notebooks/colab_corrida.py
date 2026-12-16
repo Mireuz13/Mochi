@@ -52,7 +52,7 @@ PUNTO_DRIVE = os.path.join(CONTENT, "drive")
 DRIVE_FALSO = os.environ.get("CORRIDA_DRIVE_FALSO", "")
 HOME = os.path.expanduser("~")
 BASE_EVAL = os.path.join(HOME, ".cache", "harness-vivo")
-SUBS_EVAL = ("ab_estres_duro", "ab_hpd7_vs_hpd8")
+SUBS_EVAL = ("ab_estres_duro", "ab_hpd7_vs_hpd8", "ab_largas")
 ESTE = os.environ.get("CORRIDA_SCRIPT") or os.path.abspath(__file__)   # otro solo en las pruebas
 
 AJUSTES = {
@@ -61,7 +61,7 @@ AJUSTES = {
     "rama_mochi": "optimiza-n39-sin-inkling",
     "rama_base": "main",
     "comparar_con_main": True,
-    "suites_main": ["estres"],
+    "suites_main": ["estres", "largas"],
     "drive_modelos": os.path.join(PUNTO_DRIVE, "MyDrive", "modelos"),
     "drive_resultados": os.path.join(PUNTO_DRIVE, "MyDrive", "harness-vivo-colab"),
     "modelo_a": "qwen4-hpd7",
@@ -74,7 +74,10 @@ AJUSTES = {
     "correr_tests_python": True,
     "correr_ab_jepa": True,
     "modelo_jepa": "qwen4-hpd8-auto",
-    "suites_jepa": ["estres", "pareado"],
+    "suites_jepa": ["largas", "estres"],
+    "rondas_largas": 2,      # 2: la segunda ronda llega con lo que JEPA aprendió en la primera
+    "pasos_largas": 30,
+    "plazo_largas_s": 600,
     "brazos_jepa": {},
     "correr_repaso_jepa": True,
     "drive_trazas": "",
@@ -86,15 +89,16 @@ AJUSTES = {
     "guardar_cada_min": 0,      # 0 = tras cada tarea
     "reanudar": True,
     "apt": True,
-    "guiones": {"estres": "scripts/eval_ab_estres_duro.py", "pareado": "scripts/eval_ab_hpd7_vs_hpd8.py"},
+    "guiones": {"estres": "scripts/eval_ab_estres_duro.py", "pareado": "scripts/eval_ab_hpd7_vs_hpd8.py",
+                "largas": "scripts/eval_ab_largas.py"},
 }
 # Lo que tiene que coincidir para seguir una corrida anterior en vez de empezar otra.
 CLAVES_REANUDAR = ("rama_mochi", "rama_base", "comparar_con_main", "suites_main", "modelo_a", "modelo_b",
                    "correr_ab_pareado", "correr_estres_duro", "correr_ab_jepa", "modelo_jepa", "suites_jepa",
-                   "brazos_jepa", "drive_e5")
+                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s")
 
-SUITES = ("ab_pareado", "estres_duro", "jepa_estres", "jepa_pareado", "main_estres", "rama_estres",
-          "main_pareado", "rama_pareado")
+SUITES = ("ab_pareado", "estres_duro", "jepa_largas", "jepa_estres", "jepa_pareado", "main_estres", "rama_estres",
+          "main_largas", "rama_largas", "main_pareado", "rama_pareado")
 PASOS = ("sistema", "compilar", "compilar_main", "pruebas", "modelos", "polystrata", "servidor", *SUITES,
          "tablas", "repaso_jepa", "empaquetar")
 NOMBRES = {
@@ -107,10 +111,13 @@ NOMBRES = {
     "servidor": "Levantar el servidor de PolyStrata",
     "ab_pareado": "A/B entre modelos, 16 tareas",
     "estres_duro": "A/B entre modelos, estrés",
+    "jepa_largas": "A/B de JEPA, tareas largas",
     "jepa_estres": "A/B de JEPA, estrés",
     "jepa_pareado": "A/B de JEPA, 16 tareas",
     "main_estres": "Harness de main, estrés",
     "rama_estres": "Harness de la rama, estrés",
+    "main_largas": "Harness de main, tareas largas",
+    "rama_largas": "Harness de la rama, tareas largas",
     "main_pareado": "Harness de main, 16 tareas",
     "rama_pareado": "Harness de la rama, 16 tareas",
     "tablas": "Tablas",
@@ -121,6 +128,7 @@ LOGS_CONTENT = ("cargo_test.log", "python_test.log", "polystrata-server.log", *(
 TABLAS = ("tabla_brazos.csv", "tabla_repaso_jepa.csv", "jepa_repaso.json")
 ARCHIVOS_COMP = ("comparacion_estres.json", "comparacion.json", "comparacion_jepa.json", "comparacion_main.json",
                  "comparacion_rama.json")
+SUITE_DE = {"ab_estres_duro": "estrés", "ab_hpd7_vs_hpd8": "pareado", "ab_largas": "largas"}
 
 
 class Fallo(Exception):
@@ -673,7 +681,7 @@ class Corrida:
         if self.aj["correr_tests_python"]:
             log = os.path.join(CONTENT, "python_test.log")
             pruebas = ["test_hpd", "test_colab_entrenar", "test_jepa_nucleo", "test_ab_secuencial",
-                       "test_latent_harness", "test_eval_reanudar"]
+                       "test_latent_harness", "test_eval_reanudar", "test_tareas_largas"]
             with open(log, "w", encoding="utf-8") as f:
                 subprocess.run([sys.executable, "-m", "unittest", *pruebas], cwd=os.path.join(self.mochi, "scripts"),
                                stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
@@ -885,6 +893,9 @@ class Corrida:
                     env["PATH"] = self.bwrap_sin_jaula + ":" + os.environ["PATH"]
             args = [guion[suite], "--brazos", json.dumps([{"etiqueta": quien, "modelo": m}]),
                     "--salida", f"comparacion_{quien}.json"]
+        if nombre.endswith("_largas"):
+            args += ["--rondas", str(aj["rondas_largas"]), "--pasos", str(aj["pasos_largas"]),
+                     "--plazo", str(aj["plazo_largas_s"])]
         if self.sin and drive_montado():
             desmontar_drive()   # Abortar si no se puede: con el modelo sin jaula Drive no puede estar montado
         if self.reanudando:
@@ -975,18 +986,25 @@ def escribir_tabla_brazos(e) -> int:
             datos = leer_json(os.path.join(BASE_EVAL, sub, archivo))
             if not datos:
                 continue
-            estres = sub == "ab_estres_duro"
             for etiqueta, r in datos.items():
                 fila = {
-                    "suite": "estrés" if estres else "pareado",
+                    "suite": SUITE_DE[sub],
                     "brazo": etiqueta,
                     "harness": f"{base} {commits.get('base', '')[:7]}" if etiqueta == "main" else f"rama {commits.get('rama', '')[:7]}",
                     "modelo": r["modelo"],
-                    "ok": f"{r['ok_total']}/8" if estres else f"{r['oraculo_ok_total']}/{r['n_total']}",
-                    "errores_herr": r["errores_herr_total"],
-                    "raz_tok": r["raz_tok_medio"] if estres else r["raz_tokens_medio"],
-                    "dur_s": r["duracion_media_s"],
                 }
+                if sub == "ab_largas":
+                    fila.update({"ok": f"{r['ok']}/{r['n']}", "errores_herr": r["errores_herr"],
+                                 "raz_tok": r["raz_tok_medio"], "dur_s": r["duracion_media_s"],
+                                 **{f"ok_ronda{k}": f"{v['ok']}/{v['n']}" for k, v in r.get("por_ronda", {}).items()},
+                                 "pasos_herr": r["pasos_herr_medio"], "tareas_9_pasos": r["tareas_9_pasos"],
+                                 "tocó_pruebas": r["tocó_pruebas"]})
+                elif sub == "ab_estres_duro":
+                    fila.update({"ok": f"{r['ok_total']}/8", "errores_herr": r["errores_herr_total"],
+                                 "raz_tok": r["raz_tok_medio"], "dur_s": r["duracion_media_s"]})
+                else:
+                    fila.update({"ok": f"{r['oraculo_ok_total']}/{r['n_total']}", "errores_herr": r["errores_herr_total"],
+                                 "raz_tok": r["raz_tokens_medio"], "dur_s": r["duracion_media_s"]})
                 db = os.path.join(BASE_EVAL, sub, etiqueta, "estado.sqlite")
                 if os.path.isfile(db):
                     fila.update(actividad_jepa(db))
@@ -1201,7 +1219,8 @@ def brazos_de(e, nombre) -> tuple[str, int, list[str]] | None:
     if est == "saltado":
         return None
     modelos = e.get("modelos")   # None hasta copiar los modelos: se cuenta como si estuvieran
-    raiz = {"estres": ("ab_estres_duro", 8), "pareado": ("ab_hpd7_vs_hpd8", 16)}
+    raiz = {"estres": ("ab_estres_duro", 8), "pareado": ("ab_hpd7_vs_hpd8", 16),
+            "largas": ("ab_largas", 8 * int(aj.get("rondas_largas") or 1))}
     if nombre in ("ab_pareado", "estres_duro"):
         if not aj["correr_ab_pareado" if nombre == "ab_pareado" else "correr_estres_duro"]:
             return None

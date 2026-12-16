@@ -28,6 +28,8 @@ pub struct TrazaJepa {
     pub banderas: Vec<BanderasPaso>,
     /// Pasos (índice en `rasgos`) después de los que JEPA intervino: su futuro pudo cambiar.
     pub avisos: Vec<usize>,
+    /// El modelo cerró la tarea (estado `completa`): el final de la traza es real, no un corte.
+    pub completa: bool,
 }
 
 /// Lee todas las tareas de `ruta` en solo lectura. `excluir`: si el nombre del archivo o el objetivo contiene alguno
@@ -40,7 +42,7 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
         .to_string_lossy()
         .into_owned();
     let mut tareas = db.prepare(
-        "SELECT t.id,t.objetivo,t.max_pasos,COALESCE(p.datos,'{}') FROM tareas t
+        "SELECT t.id,t.objetivo,t.max_pasos,COALESCE(p.datos,'{}'),t.estado FROM tareas t
          JOIN sesiones s ON s.id=t.sesion LEFT JOIN perfiles p ON p.id=s.perfil ORDER BY t.rowid",
     )?;
     let filas = tareas
@@ -50,6 +52,7 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -57,7 +60,7 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
         "SELECT id,sesion,tarea,tipo,contenido,fecha FROM eventos WHERE tarea=?1 ORDER BY id ASC",
     )?;
     let mut salida = Vec::new();
-    for (id, objetivo, max_pasos, perfil) in filas {
+    for (id, objetivo, max_pasos, perfil, estado) in filas {
         let donde = format!("{archivo} {objetivo}").to_lowercase();
         if excluir.iter().any(|x| donde.contains(&x.to_lowercase())) {
             continue;
@@ -88,6 +91,7 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
             rasgos,
             banderas,
             avisos: super::jepa::pasos_intervenidos(&eventos),
+            completa: estado == "completa",
         });
     }
     Ok(salida)
@@ -139,7 +143,7 @@ pub fn repasar(trazas: &[TrazaJepa]) -> Value {
             .copied()
             .zip(t.banderas.iter().copied())
             .collect();
-        let ventanas = nucleo.ventanas_observadas(&pasos, &t.avisos);
+        let ventanas = nucleo.ventanas_observadas(&pasos, &t.avisos, t.completa);
         if ventanas.is_empty() {
             continue;
         }
@@ -193,6 +197,7 @@ mod pruebas {
             rasgos: vec![ObservacionPasoJepa::default(); 30],
             banderas: banderas.clone(),
             avisos: vec![],
+            completa: false,
         };
         let r = repasar(&[traza("m1", 2), traza("m1", 1), traza("m2", 3)]);
         assert_eq!(r["total"]["tareas"], 3);

@@ -82,7 +82,9 @@ python3 scripts/eval_ab_estres_duro.py --salida comparacion_jepa.json --brazos \
   '[{"etiqueta":"jepa_v1","modelo":"M"},{"etiqueta":"jepa_off","modelo":"M","desactivar":"nucleo_jepa"},{"etiqueta":"jepa_v2","modelo":"M","activar":"jepa_adaptador_v2"}]'
 ```
 
-Para correr todas las pruebas en Google Colab con una L4 (las de Rust y Python, las dos suites, la A/B de JEPA y el repaso de JEPA), abre [`notebooks/colab_l4_eval_ab.ipynb`](notebooks/colab_l4_eval_ab.ipynb).
+`scripts/eval_ab_largas.py --brazos … --rondas 2` corre 8 tareas de 9 pasos o más (varios bugs, errores en cascada, exploración, una función nueva y un renombre); cada una se da por buena solo si pasan sus pruebas originales. Son las que dejan a JEPA ventanas para aprender.
+
+Para correr todas las pruebas en Google Colab con una L4 (las de Rust y Python, las suites, la A/B de JEPA y el repaso de JEPA), abre [`notebooks/colab_l4_eval_ab.ipynb`](notebooks/colab_l4_eval_ab.ipynb).
 
 ## Verificar
 
