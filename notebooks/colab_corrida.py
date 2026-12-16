@@ -20,9 +20,11 @@ Subcomandos: lanzar, estado, pausar, reanudar, guardar, tablas, detener; `correr
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import fcntl
 import glob
+import io
 import json
 import os
 import shutil
@@ -333,7 +335,8 @@ def montar_drive() -> None:
     from google.colab import _message, drive   # noqa: PLC0415  (solo existe en Colab)
     # El permiso lo dio el cuaderno al montar Drive la primera vez; aquí no hay navegador al que pedírselo.
     _message.blocking_request = lambda *a, **k: None
-    drive.mount(PUNTO_DRIVE, timeout_ms=60000)
+    with contextlib.redirect_stdout(io.StringIO()):   # «Mounted at …» llenaba los registros de las suites
+        drive.mount(PUNTO_DRIVE, timeout_ms=60000)
     if not drive_montado():
         raise Fallo("Drive no quedó montado")
 
