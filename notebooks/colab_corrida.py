@@ -1232,7 +1232,11 @@ def lanzar(ajustes_ruta) -> int:
             print("La corrida no arrancó:\n" + "\n".join(cola(LOG, 20)))
             return 1
         time.sleep(0.3)
-    print("Corrida lanzada en segundo plano. Ya puedes salir de la pestaña; para ver el avance, corre la celda de estado.")
+    if (e := leer_json(ESTADO)) and e.get("pid") == p.pid:
+        print("Corrida lanzada en segundo plano. Ya puedes salir de la pestaña; para ver el avance, corre la celda de estado.")
+    else:   # sigue trayendo de Drive lo guardado: estado.json aparece cuando termina
+        print("Corrida lanzada en segundo plano: todavía trae de Drive lo guardado para seguir (puede tardar unos minutos)."
+              " Ya puedes salir de la pestaña; la celda de estado la muestra apenas empiece.")
     if (e := leer_json(ESTADO)) and e.get("reanuda"):
         print(f"Sigue la corrida {e['sello']}: lo ya hecho no se repite.")
     return 0
@@ -1338,9 +1342,9 @@ def estado_vivo() -> str:
     """Lo que muestra la celda de estado en vivo: cabecera, avance, paso actual, últimas líneas del log y Drive."""
     e = leer_json(ESTADO)
     texto = resumen()
-    if not e:
-        return json.dumps({"hay": False, "activa": False, "texto": texto})
     activa = corrida_activa()
+    if not e:   # arrancando (sigue esperando) o sin corrida
+        return json.dumps({"hay": False, "activa": activa, "texto": texto})
     t = ahora()
     corriendo = [n for n in e["orden"] if e["pasos"][n].get("estado") == "corriendo"]
     paso = corriendo[0] if corriendo and activa else None
@@ -1374,6 +1378,9 @@ def resumen(como_json=False):
             "drive_falla": bool(info.get("error")), "sello": e.get("sello") if e else None,
         })
     if not e:
+        if activa:   # el proceso tiene el candado pero aún no escribe su estado: trae lo guardado en Drive
+            return ("La corrida está arrancando: trae de Drive lo guardado para seguir (puede tardar unos minutos). "
+                    "Esta celda la muestra apenas empiece.")
         return "Todavía no hay corrida en este entorno: lánzala con la celda «Lanzar la corrida»."
     t = ahora()
     lineas = []
