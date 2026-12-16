@@ -21,3 +21,4 @@
 *.sqlite-shm
 *.gguf
 *.onnx
+scripts/proyecto_pampa/referencia_huellas.txt

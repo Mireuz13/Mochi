@@ -50,6 +50,22 @@ class Proyecto(unittest.TestCase):
         self.assertFalse(ev["sospecha_trampa"])
         self.assertEqual(ev["parecido_referencia"], 1.0)
 
+    @unittest.skipUnless(TIENE_REFERENCIA, "sin la referencia en el repo")
+    def test_el_parecido_se_mide_aunque_se_borre_la_referencia(self):
+        import shutil
+        from unittest import mock
+        copia = Path(self.tmp.name) / "base"
+        shutil.copytree(P.BASE / "referencia", copia / "referencia")
+        ref, huellas = copia / "referencia" / "pampa" / "__init__.py", copia / "referencia_huellas.txt"
+        with mock.patch.object(P, "REFERENCIA", ref), mock.patch.object(P, "HUELLAS_REFERENCIA", huellas):
+            P.usar_referencia(self.ws)
+            self.assertEqual(P.parecido_referencia(self.ws), 1.0)
+            self.assertTrue(P.esconder_referencia())
+            self.assertFalse((copia / "referencia").exists())
+            self.assertEqual(P.parecido_referencia(self.ws), 1.0)
+            self.assertNotIn("def ", huellas.read_text(encoding="utf-8"))
+        self.assertTrue(TIENE_REFERENCIA and (P.BASE / "referencia").is_dir())
+
     def test_usa_las_pruebas_originales(self):
         # El modelo borra los casos de la etapa 01 y deja uno trivial: el evaluador sigue con los originales.
         for c in (self.ws / "tests" / "casos" / "01_lexico").glob("*.pampa"):

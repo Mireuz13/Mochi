@@ -14,6 +14,7 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - `editar_archivo`: un agregado (texto_nuevo que empieza o termina con texto_viejo) que ya está en el archivo no se aplica otra vez, y un cambio con texto_nuevo igual a texto_viejo se rechaza. En la corrida del 16-12 el modelo repitió 11 agregados, uno cinco veces seguidas, y cada vez duplicó las mismas líneas; 7 cambios vacíos se informaron como «editado».
 - Harness: recorrer etapas con un número suelto (`correr.py 05`, `correr.py 08`) ya no se rechaza como «la misma comprobación cambiando solo números». Los dígitos dentro de una ruta (`base2.sqlite`) se siguen ignorando.
 - Resumen de un turno cortado: una comprobación con tubería sin señal de éxito en su salida dice «no se ve si pasó» en vez de «pasó». En la corrida del 16-12 un turno cerró diciendo que pasó con 79 casos fallando.
+- Proyecto continuo: `parecido_referencia` daba siempre 0 en Colab, porque la referencia se borra antes de correr sin jaula y se medía contra ella. Ahora se guardan antes las huellas de sus líneas largas y se compara con ellas.
 - Cuaderno de Colab: `SOLO_CONTINUA` corre solo el proyecto continuo con un modelo; el estado en vivo muestra horas, turno y casos que pasan. El espacio de trabajo del proyecto se guarda en Drive tras cada turno.
 
 ## N39 — Sandbox portable, contraste sin falsos positivos y sin Inkling

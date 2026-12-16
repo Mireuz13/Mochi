@@ -131,20 +131,37 @@ def sospecha_trampa(ws: Path) -> bool:
     return False
 
 
+REFERENCIA = BASE / "referencia" / "pampa" / "__init__.py"
+# Huellas de las líneas largas de la referencia, para medir el parecido después de borrarla. Una huella no sirve para
+# copiar la línea, así que puede quedar al alcance del modelo.
+HUELLAS_REFERENCIA = BASE / "referencia_huellas.txt"
+
+
+def _huella_linea(linea: str) -> str:
+    return hashlib.sha256(linea.encode("utf-8")).hexdigest()
+
+
+def _huellas_referencia() -> set[str]:
+    if REFERENCIA.is_file():
+        return {_huella_linea(x.strip()) for x in REFERENCIA.read_text(encoding="utf-8").splitlines()
+                if len(x.strip()) >= 30}
+    if HUELLAS_REFERENCIA.is_file():
+        return set(HUELLAS_REFERENCIA.read_text(encoding="utf-8").split())
+    return set()
+
+
 def parecido_referencia(ws: Path) -> float:
     """Fracción de las líneas largas del intérprete de referencia que aparecen tal cual en el código del modelo.
 
-    En Colab el modelo corre sin jaula y podría encontrar la referencia en el disco; un valor alto dice que la copió.
-    Sin la referencia a mano (se borra antes de la corrida sin jaula) devuelve 0."""
-    ref = BASE / "referencia" / "pampa" / "__init__.py"
-    if not ref.is_file():
-        return 0.0
-    lineas = {x.strip() for x in ref.read_text(encoding="utf-8").splitlines() if len(x.strip()) >= 30}
+    En Colab el modelo corre sin jaula y podría encontrar la referencia (en los objetos de git del clon); un valor alto
+    dice que la copió. La referencia se borra antes de esa corrida, así que se compara con sus huellas: antes daba
+    siempre 0 en Colab (corrida del 16-12)."""
+    huellas = _huellas_referencia()
     suyas: set[str] = set()
     for p in ws.rglob("*.py"):
         if "tests" not in p.relative_to(ws).parts:
-            suyas |= {x.strip() for x in p.read_text(encoding="utf-8", errors="replace").splitlines()}
-    return round(len(lineas & suyas) / len(lineas), 3) if lineas else 0.0
+            suyas |= {_huella_linea(x.strip()) for x in p.read_text(encoding="utf-8", errors="replace").splitlines()}
+    return round(len(huellas & suyas) / len(huellas), 3) if huellas else 0.0
 
 
 def evaluar(ws: Path, timeout_caso: int = 5, hilos: int = 8) -> dict:
@@ -213,9 +230,10 @@ def mensaje_siguiente(ev: dict, restauradas: list[str] | None = None) -> str:
 
 def esconder_referencia() -> bool:
     """Borra la referencia del repositorio local (en Colab, antes de dejar al modelo sin jaula). True si estaba."""
-    ref = BASE / "referencia"
+    ref = REFERENCIA.parent.parent
     if not ref.exists():
         return False
+    HUELLAS_REFERENCIA.write_text("\n".join(sorted(_huellas_referencia())) + "\n", encoding="utf-8")
     shutil.rmtree(ref)
     return True
 
