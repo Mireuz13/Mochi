@@ -233,6 +233,14 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "compuerta MDL de experiencias: solo entra un recuerdo si n·log2(p̂/p0) − 0,25·log2(1+tokens) > 0 (p̂ Beta-Binomial, α0=2), máximo 2 y uno corto en exploración",
     ),
     (
+        "mundo_jepa",
+        "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946)",
+    ),
+    (
+        "conductas_vivas",
+        "al cerrar cada tarea rehace la caja de conductas con las últimas 25 tareas (0,13 s medido sobre la base de la corrida de 10 h); sin esto la caja solo se arma con el comando `conductas`, así que en Colab las conductas nunca intervenían",
+    ),
+    (
         "laboratorio_efimero",
         "habilita `ensayar_en_laboratorio`: sub-contexto efímero (`lab.sqlite`) + clon aislado en `bwrap` para explorar y depurar sin manchar el contexto principal ni el proyecto real, con promoción atómica verificada",
     ),
@@ -269,6 +277,8 @@ pub const EXPERIMENTALES: &[&str] = &[
     "memoria_bf",
     "laya_aduana",
     "jepa_adaptador_v2",
+    "conductas_vivas",
+    "mundo_jepa",
 ];
 
 fn lista(variable: &str) -> Vec<String> {

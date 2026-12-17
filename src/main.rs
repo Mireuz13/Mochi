@@ -76,6 +76,20 @@ enum Comando {
         #[arg(long)]
         excluir: Vec<String>,
     },
+    /// Estima los priors de la memoria del mundo (`mundo_jepa`): por tipo de falla, con qué tasa un bloque de ediciones
+    /// arregla al menos un caso. Lee trazas SQLite (bloque a bloque) y `progreso.json` (turno a turno). Solo lectura.
+    MundoPriors {
+        #[arg(long)]
+        traza: Vec<PathBuf>,
+        #[arg(long)]
+        progreso: Vec<PathBuf>,
+        /// Cuántas observaciones vale el prior.
+        #[arg(long, default_value_t = 4.0)]
+        kappa: f64,
+        /// Escribe los intentos de las trazas (uno por línea, JSON) para medir otras cabezas fuera del binario.
+        #[arg(long)]
+        exportar: Option<PathBuf>,
+    },
     /// `guardia_final` a mano sobre una tarea terminada (necesita el interruptor `guardia_final`).
     GuardiaFinal { tarea: String },
     /// Crea un harness hijo con memoria, herramientas y skills heredadas.
@@ -788,6 +802,34 @@ async fn principal() -> Result<()> {
         }
         return mostrar(harness_vivo::oop::jepa_trazas::repasar(&trazas));
     }
+    if let Comando::MundoPriors {
+        traza,
+        progreso,
+        kappa,
+        exportar,
+    } = &c.comando
+    {
+        use harness_vivo::oop::mundo::{CuentasPriors, Priors};
+        let mut cuentas = CuentasPriors::default();
+        let mut fuente = Vec::new();
+        for r in traza {
+            cuentas.de_traza(r)?;
+            fuente.push(format!("traza {}", r.display()));
+        }
+        for r in progreso {
+            cuentas.de_progreso(r)?;
+            fuente.push(format!("progreso {}", r.display()));
+        }
+        if let Some(ruta) = exportar {
+            let lineas: Vec<String> = cuentas
+                .intentos
+                .iter()
+                .map(|(tarea, i)| serde_json::json!({"tarea": tarea, "intento": i}).to_string())
+                .collect();
+            std::fs::write(ruta, lineas.join("\n") + "\n")?;
+        }
+        return mostrar(Priors::de_cuentas(&cuentas.por_firma, *kappa, fuente));
+    }
     if let Comando::ProbarContrato {
         proyecto,
         base,
@@ -1406,6 +1448,7 @@ async fn principal() -> Result<()> {
         Comando::ProbarContrato { .. }
         | Comando::JepaExportar { .. }
         | Comando::JepaRepasar { .. }
+        | Comando::MundoPriors { .. }
         | Comando::Servir { .. }
         | Comando::Evolucionar { .. } => {
             unreachable!("se atiende antes de abrir el estado")

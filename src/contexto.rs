@@ -1644,6 +1644,13 @@ pub(crate) fn preparar_con_progreso(
                 perfil_latente = lat;
             }
         }
+        // Memoria del mundo: qué casos pasan, cuáles se rompieron y con qué seguir. Solo tras una corrida nueva, y
+        // sin predicciones en el texto (PreVision, arXiv 2612.04946): el modelo recibe hechos y una acción.
+        if !cerrar
+            && let Some(estado) = crate::oop::mundo::aviso_del_paso(db, tarea, &actual.proyecto)?
+        {
+            avisos_nativos.push(estado);
+        }
         let bloqueos = if cerrar {
             0
         } else {
@@ -2283,15 +2290,8 @@ pub(crate) struct Comprobacion {
     pub cambios_despues: usize,
 }
 
-fn comando_recorta_salida(comando: &str) -> bool {
-    comando.split('|').skip(1).any(|etapa| {
-        let cmd = etapa.split_whitespace().next().unwrap_or_default();
-        matches!(cmd, "tail" | "head")
-    })
-}
-
 fn salida_parece_recortada(comando: &str, texto: &str) -> bool {
-    if comando_recorta_salida(comando) {
+    if crate::tuberia::canaliza_a(comando, crate::tuberia::RECORTAN) {
         return true;
     }
     if texto.contains("[salida recortada") {
@@ -2429,17 +2429,17 @@ pub(crate) fn leer_comprobacion_con_comando(comando: &str, texto: &str) -> Compr
             c.pasan += n.saturating_sub(malas);
             c.fallan += malas;
         }
-        if let Some((pasan, fallan)) = cuenta_de_node(l.trim_end()) {
+        if let Some((pasan, fallan)) = crate::lector_pruebas::cuenta_de_node(l.trim_end()) {
             c.corrio_pruebas = true;
             c.pasan += pasan;
             c.fallan += fallan;
         }
-        if let Some((pasan, total)) = cuenta_de_casos(l) {
+        if let Some((pasan, total)) = crate::lector_pruebas::cuenta_escrita(l) {
             c.corrio_pruebas = true;
             c.pasan += pasan;
             c.fallan += total - pasan;
         }
-        if let Some(nombre) = prueba_fallida(l.trim_end())
+        if let Some(nombre) = crate::lector_pruebas::prueba_fallida(l.trim_end())
             && !vistas.contains(&nombre)
         {
             vistas.push(nombre);
@@ -4043,72 +4043,18 @@ fn salida_fallo_comprobacion(salida: &str) -> bool {
         l == "FAIL"
             || FALLA_EMPIEZA.iter().any(|p| l.starts_with(p))
             || FALLA_CONTIENE.iter().any(|p| l.contains(p))
-            || prueba_fallida(l).is_some()
-            || cuenta_de_node(l).is_some_and(|(_, fallan)| fallan > 0)
-            || cuenta_de_casos(l).is_some_and(|(pasan, total)| pasan < total)
+            || crate::lector_pruebas::prueba_fallida(l).is_some()
+            || crate::lector_pruebas::cuenta_de_node(l).is_some_and(|(_, fallan)| fallan > 0)
+            || crate::lector_pruebas::cuenta_escrita(l).is_some_and(|(pasan, total)| pasan < total)
             || error_de_go(l)
             || (se_cayo && l.starts_with("thread '") && l.contains(" panicked at "))
     })
 }
 
-/// El nombre de la prueba que falló, si la línea es de una: `test a::b ... FAILED` o `---- a::b stdout ----` de cargo, y
-/// `FAIL: test_b (a.B.test_b)` o `ERROR: setUpClass (a.B)` de unittest.
-fn prueba_fallida(l: &str) -> Option<&str> {
-    let cargo = l
-        .strip_prefix("test ")
-        .and_then(|r| r.strip_suffix(" ... FAILED"))
-        .or_else(|| l.strip_prefix("---- ")?.strip_suffix(" stdout ----"));
-    let propio = || {
-        let (nombre, _) = l.strip_prefix("FALLA ")?.split_once(':')?;
-        (!nombre.is_empty() && !nombre.contains(' ')).then_some(nombre)
-    };
-    cargo.or_else(propio).or_else(|| {
-        let r = l
-            .strip_prefix("FAIL: ")
-            .or_else(|| l.strip_prefix("ERROR: "))?;
-        let (nombre, _) = r.strip_suffix(')')?.split_once(" (")?;
-        ["test", "setUp", "tearDown"]
-            .iter()
-            .any(|p| nombre.starts_with(p))
-            .then_some(nombre)
-    })
-}
-
-/// Lo que cuenta `node --test`, en (pasan, fallan): `ℹ pass 3` y `ℹ fail 1`, con `#` en su otro formato.
-fn cuenta_de_node(l: &str) -> Option<(u32, u32)> {
-    let r = l.strip_prefix("ℹ ").or_else(|| l.strip_prefix("# "))?;
-    let n = |clave: &str| r.strip_prefix(clave)?.parse::<u32>().ok();
-    n("pass ")
-        .map(|n| (n, 0))
-        .or_else(|| n("fail ").map(|n| (0, n)))
-}
-
-/// Una cuenta escrita a mano por el ejecutor de pruebas de un proyecto, en (pasan, total): «86 de 203 casos pasan»,
-/// «pasan 14 de 14», «12 of 15 tests passed». El proyecto continuo de 10 horas (2026-12-16) solo dice eso y «FALLA …»:
-/// 226 de 247 rechazos por «ya pasó» cayeron sobre corridas que fallaban, y el aviso lo mandaba a cerrar el turno.
-fn cuenta_de_casos(l: &str) -> Option<(u32, u32)> {
-    let baja = l.to_lowercase();
-    if !["pasan", "pasaron", "passed", "pass "]
-        .iter()
-        .any(|p| baja.contains(p))
-    {
-        return None;
-    }
-    let t: Vec<&str> = baja
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')'))
-        .filter(|x| !x.is_empty())
-        .collect();
-    t.windows(3).find_map(|w| {
-        let a = w[0].parse::<u32>().ok()?;
-        let b = w[2].parse::<u32>().ok()?;
-        (matches!(w[1], "de" | "of") && a <= b && b > 0).then_some((a, b))
-    })
-}
-
 /// ¿Se perdió el código de salida? Con una tubería (`| tail`, `| grep`) el comando termina bien aunque las pruebas fallen.
 fn salida_enmascarada(comando: &str) -> bool {
-    let c = lineas_fuera_heredoc(comando).replace("||", "");
-    c.contains('|') && !c.contains("pipefail")
+    let c = lineas_fuera_heredoc(comando);
+    crate::tuberia::tiene_pipe(&c) && !c.contains("pipefail")
 }
 
 /// ¿Esta comprobación pasó de verdad? Si la tubería esconde el código de salida, hace falta además una señal de que
@@ -4713,7 +4659,7 @@ pub(crate) fn vincular_decision_con(
     }
 }
 
-fn evento_a_paso_nativo(evento: &Evento) -> Option<PasoHerramienta> {
+pub(crate) fn evento_a_paso_nativo(evento: &Evento) -> Option<PasoHerramienta> {
     let v: serde_json::Value = serde_json::from_str(&evento.contenido).ok()?;
     let nombre = v.get("nombre")?.as_str()?.to_owned();
     let argumentos = v
