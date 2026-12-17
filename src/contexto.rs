@@ -2283,15 +2283,8 @@ pub(crate) struct Comprobacion {
     pub cambios_despues: usize,
 }
 
-fn comando_recorta_salida(comando: &str) -> bool {
-    comando.split('|').skip(1).any(|etapa| {
-        let cmd = etapa.split_whitespace().next().unwrap_or_default();
-        matches!(cmd, "tail" | "head")
-    })
-}
-
 fn salida_parece_recortada(comando: &str, texto: &str) -> bool {
-    if comando_recorta_salida(comando) {
+    if crate::tuberia::canaliza_a(comando, crate::tuberia::RECORTAN) {
         return true;
     }
     if texto.contains("[salida recortada") {
@@ -4713,7 +4706,7 @@ pub(crate) fn vincular_decision_con(
     }
 }
 
-fn evento_a_paso_nativo(evento: &Evento) -> Option<PasoHerramienta> {
+pub(crate) fn evento_a_paso_nativo(evento: &Evento) -> Option<PasoHerramienta> {
     let v: serde_json::Value = serde_json::from_str(&evento.contenido).ok()?;
     let nombre = v.get("nombre")?.as_str()?.to_owned();
     let argumentos = v

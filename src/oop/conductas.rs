@@ -1099,9 +1099,6 @@ pub fn detectar_sobrediagnostico_en_texto(texto: &str) -> Option<&'static str> {
 /// Detecta comandos `bash` que canalizan pruebas/compilación por `| tail` / `| head` / `| grep` sin `pipefail`.
 pub fn comando_tiene_pipe_enmascarador(cmd: &str) -> bool {
     let low = cmd.to_lowercase();
-    if low.contains("pipefail") {
-        return false;
-    }
     let es_prueba_o_build = low.contains("unittest")
         || low.contains("pytest")
         || low.contains("cargo test")
@@ -1110,13 +1107,7 @@ pub fn comando_tiene_pipe_enmascarador(cmd: &str) -> bool {
         || low.contains("go test")
         || low.contains("npm test")
         || low.contains("node --test");
-    if !es_prueba_o_build {
-        return false;
-    }
-    cmd.split('|').skip(1).any(|seg| {
-        let primera = seg.split_whitespace().next().unwrap_or("");
-        matches!(primera, "tail" | "head" | "grep" | "rg" | "sed" | "awk")
-    })
+    es_prueba_o_build && crate::tuberia::puede_enmascarar_salida(cmd)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2416,6 +2407,62 @@ fn cargar_caja_cacheada(ruta: &Path) -> Option<Arc<CajaConductas>> {
     Some(caja)
 }
 
+/// Pasos de la conversación como los ve el diseccionador. Las llamadas de un mismo turno (`lote_id`) comparten el
+/// razonamiento, así que solo la primera lo lleva: si no, la segunda llamada de cada turno salía como «razonamiento
+/// repetido sin avance» (en la corrida de 10 h, 755 de 3.181 pasos marcados como bucle).
+fn secuencia_razonamiento(pasos: &[PasoHerramienta]) -> Vec<PasoTrazaRazonamiento> {
+    pasos
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let exito = !p.resultado.starts_with("ERROR:");
+            let mismo_turno = i > 0 && p.lote_id.is_some() && pasos[i - 1].lote_id == p.lote_id;
+            PasoTrazaRazonamiento {
+                paso: i + 1,
+                razonamiento: if mismo_turno {
+                    String::new()
+                } else {
+                    p.razonamiento.clone().unwrap_or_default()
+                },
+                herramienta: p.nombre.clone(),
+                exito,
+                escribio: exito
+                    && matches!(p.nombre.as_str(), "escribir_archivo" | "editar_archivo"),
+                anomalia_silenciosa: contiene_marca_anomalia_silenciosa(&p.resultado),
+            }
+        })
+        .collect()
+}
+
+/// Pasos mínimos entre dos avisos de conducta. Sin tope, rehaciendo la caja al cerrar cada tarea, la corrida de
+/// 10 h habría recibido un aviso en 899 de 3.181 pasos (28 %), casi todos el mismo.
+pub const ENFRIAMIENTO_CONDUCTA: usize = 6;
+
+/// Conductas que pueden atender un hallazgo en vivo, la más específica primero. Sale de las mismas claves con que
+/// `extraer_evidencias_por_modelo` junta la evidencia: el bucle y el plan sin acción cuentan como
+/// `paralisis_relectura`, y el error repetido o la edición sin leer son lo que mide `edicion_ciega`. Antes cada
+/// hallazgo apuntaba solo a su conducta `conducta_*`, así que las tres `erradicar_*` (las de más evidencia en las
+/// trazas: 1.262 y 678 apariciones en las últimas 25 tareas de la corrida de 10 h) nunca podían intervenir en vivo.
+fn conductas_candidatas(h: &HallazgoRazonamiento) -> Vec<&str> {
+    let especifica = match h.modo {
+        ModoRazonamiento::BucleCognitivo | ModoRazonamiento::PlanLargoSinAccion => {
+            Some("erradicar_paralisis_relectura")
+        }
+        ModoRazonamiento::IgnoraErrorPrevio | ModoRazonamiento::EdicionSinEvidencia => {
+            Some("erradicar_edicion_ciega")
+        }
+        _ => None,
+    };
+    let mut v: Vec<&str> = especifica
+        .into_iter()
+        .chain(std::iter::once(h.conducta_objetivo.as_str()))
+        .collect();
+    if h.conducta_objetivo == "erradicar_pipe_enmascarador" {
+        v.push("conducta_verificacion_honesta");
+    }
+    v
+}
+
 fn contiene_marca_anomalia_silenciosa(resultado: &str) -> bool {
     let low = resultado.to_ascii_lowercase();
     low.contains("bug silencioso")
@@ -2434,37 +2481,54 @@ pub fn evaluar_intervencion_en_vivo(
     if pasos.is_empty() {
         return None;
     }
+    // Como mucho un aviso de conducta cada `ENFRIAMIENTO_CONDUCTA` pasos (el mismo ritmo que la atención de JEPA).
+    // El aviso de un turno queda guardado como `aviso_previo` del paso siguiente, así que no hace falta otro estado.
+    let desde = pasos.len().saturating_sub(ENFRIAMIENTO_CONDUCTA - 1);
+    if pasos[desde..].iter().any(|p| {
+        p.aviso_previo
+            .as_deref()
+            .is_some_and(|a| a.contains("[conducta:"))
+    }) {
+        return None;
+    }
     let ruta = ruta_caja_conductas(db);
     if !ruta.is_file() {
         return None;
     }
     let caja = cargar_caja_cacheada(&ruta)?;
-    let secuencia: Vec<PasoTrazaRazonamiento> = pasos
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let exito = !p.resultado.starts_with("ERROR:");
-            let escribio =
-                exito && matches!(p.nombre.as_str(), "escribir_archivo" | "editar_archivo");
-            PasoTrazaRazonamiento {
-                paso: i + 1,
-                razonamiento: p.razonamiento.clone().unwrap_or_default(),
-                herramienta: p.nombre.clone(),
-                exito,
-                escribio,
-                anomalia_silenciosa: contiene_marca_anomalia_silenciosa(&p.resultado),
-            }
-        })
-        .collect();
+    let secuencia = secuencia_razonamiento(pasos);
     let ultimo_paso = secuencia.len();
-    let hallazgos: Vec<HallazgoRazonamiento> = DiseccionadorEstandar
+    let mut del_ultimo: Vec<HallazgoRazonamiento> = DiseccionadorEstandar
         .diseccionar(&secuencia)
         .into_iter()
         .filter(|h| h.paso == ultimo_paso)
-        .filter(|h| {
-            caja.obtener(&h.conducta_objetivo).is_some_and(|c| {
-                c.editada_por_usuario || c.requiere_intervencion(MIN_TAREAS_PATRON_ESTABLE)
-            })
+        .collect();
+    // El pipe sobre pruebas se aprende del comando (`extraer_evidencias_por_modelo`); el diseccionador no ve
+    // comandos, así que aquí se mira el del último paso con la misma función.
+    if let Some(p) = pasos.last()
+        && p.nombre == "bash"
+        && comando_tiene_pipe_enmascarador(p.argumentos["comando"].as_str().unwrap_or_default())
+    {
+        del_ultimo.push(HallazgoRazonamiento {
+            paso: ultimo_paso,
+            modo: ModoRazonamiento::FalsoVerdeOptimista,
+            confianza: 0.9,
+            evidencia: format!("paso {ultimo_paso}: pruebas canalizadas a un filtro sin pipefail"),
+            conducta_objetivo: "erradicar_pipe_enmascarador".into(),
+        });
+    }
+    let activa = |id: &str| {
+        caja.obtener(id).is_some_and(|c| {
+            c.editada_por_usuario || c.requiere_intervencion(MIN_TAREAS_PATRON_ESTABLE)
+        })
+    };
+    // Cada hallazgo va a la primera conducta activa de las que aprenden de su patrón.
+    let hallazgos: Vec<HallazgoRazonamiento> = del_ultimo
+        .into_iter()
+        .filter_map(|mut h| {
+            let id = conductas_candidatas(&h).into_iter().find(|id| activa(id))?;
+            h.conducta_objetivo = id.to_owned();
+            Some(h)
         })
         .collect();
     if hallazgos.is_empty() {
@@ -3127,5 +3191,201 @@ mod pruebas {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, 12);
+    }
+
+    use serde_json::json;
+
+    fn caja_toda_activa(db: &Almacen) {
+        let caja = FabricaConductas::estandar()
+            .sintetizar_desde_experiencias("prueba", &[], 10, None)
+            .unwrap();
+        let ruta = ruta_caja_conductas(db);
+        caja.guardar_json(&ruta).unwrap();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&ruta).unwrap()).unwrap();
+        for c in v["conductas"].as_array_mut().unwrap() {
+            c["editada_por_usuario"] = Value::Bool(true);
+        }
+        std::fs::write(&ruta, v.to_string()).unwrap();
+    }
+
+    fn paso_vivo(
+        id: i64,
+        nombre: &str,
+        args: Value,
+        resultado: &str,
+        lote: i64,
+        razon: &str,
+    ) -> PasoHerramienta {
+        PasoHerramienta {
+            id,
+            nombre: nombre.into(),
+            argumentos: args,
+            orden_argumentos: Vec::new(),
+            resultado: resultado.into(),
+            lote_id: Some(lote),
+            razonamiento: (!razon.is_empty()).then(|| razon.to_owned()),
+            texto_asistente: None,
+            aviso_previo: None,
+        }
+    }
+
+    #[test]
+    fn en_vivo_las_conductas_erradicar_pueden_intervenir_y_respetan_el_enfriamiento() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Almacen::abrir(&dir.path().join("estado.sqlite")).unwrap();
+        caja_toda_activa(&db);
+        let cap = CapacidadesMotor::default();
+        let aviso = |pasos: &[PasoHerramienta]| {
+            evaluar_intervencion_en_vivo(&db, pasos, &cap).map(|(a, _)| a)
+        };
+
+        let pipe = [paso_vivo(
+            1,
+            "bash",
+            json!({"comando": "cargo test 2>&1 | tail -5"}),
+            "ok",
+            1,
+            "",
+        )];
+        assert!(
+            aviso(&pipe).is_some_and(|a| a.starts_with("[conducta:erradicar_pipe_enmascarador]"))
+        );
+
+        let falla = |id| {
+            paso_vivo(
+                id,
+                "editar_archivo",
+                json!({}),
+                "ERROR: no encontré el texto",
+                id,
+                "",
+            )
+        };
+        let repetida = [falla(1), falla(2)];
+        assert!(
+            aviso(&repetida).is_some_and(|a| a.starts_with("[conducta:erradicar_edicion_ciega]"))
+        );
+
+        // Enfriamiento: un aviso de conducta hace menos de 6 pasos calla el siguiente.
+        let mut enfriado = vec![paso_vivo(0, "listar", json!({}), "a b", 0, "")];
+        enfriado[0].aviso_previo = Some("[conducta:erradicar_edicion_ciega] lee antes".into());
+        enfriado.extend(pipe.iter().cloned().map(|mut p| {
+            p.id = 9;
+            p
+        }));
+        assert_eq!(aviso(&enfriado), None);
+
+        // Dos llamadas del mismo turno comparten razonamiento: la segunda no es un razonamiento repetido.
+        let razon = "voy a revisar el archivo principal y despues correr las pruebas para ver cual caso sigue fallando hoy";
+        let lote = [
+            paso_vivo(1, "leer_archivo", json!({}), "x", 7, razon),
+            paso_vivo(2, "leer_archivo", json!({}), "y", 7, razon),
+        ];
+        assert_eq!(aviso(&lote), None);
+        let turnos = [
+            paso_vivo(1, "leer_archivo", json!({}), "x", 7, razon),
+            paso_vivo(2, "leer_archivo", json!({}), "y", 8, razon),
+        ];
+        assert!(
+            aviso(&turnos)
+                .is_some_and(|a| a.starts_with("[conducta:erradicar_paralisis_relectura]"))
+        );
+    }
+
+    /// Cuántas veces habría intervenido cada conducta en una corrida real si la caja se rehiciera al cerrar cada
+    /// tarea (`conductas_vivas`). Cada tarea se evalúa con la caja armada solo con las tareas anteriores a ella.
+    /// `HARNESS_VIVO_REPLAY_ESTADO=ruta/estado.sqlite cargo test --lib medir_intervenciones -- --ignored --nocapture`
+    #[test]
+    #[ignore = "mide sobre una base real indicada en HARNESS_VIVO_REPLAY_ESTADO"]
+    fn medir_intervenciones_en_traza_real() {
+        let origen =
+            std::env::var("HARNESS_VIVO_REPLAY_ESTADO").expect("falta HARNESS_VIVO_REPLAY_ESTADO");
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("estado.sqlite");
+        std::fs::copy(&origen, &ruta).unwrap();
+        let db = Almacen::abrir(&ruta).unwrap();
+        let tareas: Vec<(i64, String)> = {
+            let mut q = db
+                .db
+                .prepare("SELECT rowid, id FROM tareas ORDER BY rowid")
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let mut por_conducta: BTreeMap<String, usize> = BTreeMap::new();
+        let mut por_modo: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut pasos_total, mut con_aviso, mut tareas_con_caja) = (0usize, 0usize, 0usize);
+        for (rowid, tid) in tareas.iter().rev() {
+            let decisiones = db.decisiones_del_tramo(tid, 0).unwrap();
+            let pasos: Vec<PasoHerramienta> = db
+                .pasos_tramo(tid, 0)
+                .unwrap()
+                .iter()
+                .filter_map(|e| {
+                    let mut p = crate::contexto::evento_a_paso_nativo(e)?;
+                    crate::contexto::vincular_decision_con(&decisiones, &mut p);
+                    Some(p)
+                })
+                .collect();
+            db.db
+                .execute_batch(&format!(
+                    "PRAGMA foreign_keys=OFF; DELETE FROM tareas WHERE rowid >= {rowid};"
+                ))
+                .unwrap();
+            let _ = std::fs::remove_file(ruta_caja_conductas(&db));
+            let previas: i64 = db
+                .db
+                .query_row("SELECT COUNT(*) FROM tareas", [], |r| r.get(0))
+                .unwrap();
+            if previas == 0 {
+                continue;
+            }
+            analizar_almacen_y_actualizar_caja(&db, VENTANA_TAREAS_DEFECTO).unwrap();
+            tareas_con_caja += 1;
+            // El aviso real de la corrida no tenía conductas; se simula el que habría salido en su lugar.
+            let mut pasos = pasos;
+            for p in &mut pasos {
+                p.aviso_previo = None;
+            }
+            let secuencia = secuencia_razonamiento(&pasos);
+            for h in DiseccionadorEstandar.diseccionar(&secuencia) {
+                *por_modo.entry(format!("{:?}", h.modo)).or_default() += 1;
+            }
+            for k in 1..=pasos.len() {
+                pasos_total += 1;
+                // Como en `contexto`: antes de evaluar, el filtro del historial ya quitó el razonamiento cortado o
+                // copiado (sin el resumen que pide el freno de JEPA, así que esto cuenta de más, no de menos).
+                let mut vista = pasos[..k].to_vec();
+                if crate::mejoras::activa("razonamiento_cortado_fuera") {
+                    use crate::oop::razonamiento_historial as historial;
+                    historial::filtrar(&mut vista, &historial::cadena(), false);
+                }
+                if let Some((aviso, _)) =
+                    evaluar_intervencion_en_vivo(&db, &vista, &CapacidadesMotor::default())
+                {
+                    if let Some(sig) = pasos.get_mut(k) {
+                        sig.aviso_previo = Some(aviso.clone());
+                    }
+                    con_aviso += 1;
+                    let id = aviso
+                        .strip_prefix("[conducta:")
+                        .and_then(|r| r.split(']').next())
+                        .unwrap_or("?")
+                        .to_owned();
+                    *por_conducta.entry(id).or_default() += 1;
+                }
+            }
+        }
+        println!(
+            "tareas con caja previa: {tareas_con_caja}; pasos: {pasos_total}; pasos con aviso de conducta: {con_aviso}"
+        );
+        for (modo, n) in &por_modo {
+            println!("  hallazgos en la traza sin filtrar, {modo}: {n}");
+        }
+        for (id, n) in &por_conducta {
+            println!("  {id}: {n}");
+        }
     }
 }

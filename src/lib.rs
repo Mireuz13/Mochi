@@ -32,3 +32,4 @@ pub mod servidor;
 pub mod temporal;
 pub mod tipos;
 pub mod trabajador;
+pub mod tuberia;

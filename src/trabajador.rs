@@ -505,6 +505,18 @@ impl Trabajador {
                     cortar(&e.to_string(), 300)
                 );
             }
+            // La caja de conductas aprende de las últimas tareas; sin esto solo se arma a mano con `conductas`.
+            if crate::mejoras::activa("conductas_vivas")
+                && let Err(e) = crate::oop::conductas::analizar_almacen_y_actualizar_caja(
+                    db,
+                    crate::oop::conductas::VENTANA_TAREAS_DEFECTO,
+                )
+            {
+                eprintln!(
+                    "harness-vivo: no pude rehacer la caja de conductas: {}",
+                    cortar(&e.to_string(), 300)
+                );
+            }
             // Capa media del núcleo: anota las decisiones y reentrena cada 30 fallos o 5 tareas.
             match crate::nucleo::cerrar_tarea(db, &t.id) {
                 Ok(Some(informe))
@@ -1635,7 +1647,7 @@ impl Trabajador {
                     match res {
                         Ok(s) if extension.is_none() && nombre == "bash" => {
                             let cmd = argumentos["comando"].as_str().unwrap_or_default();
-                            if tiene_pipe_simple(cmd)
+                            if crate::tuberia::tiene_pipe(cmd)
                                 && crate::contexto::es_comprobacion_pub(cmd)
                                 && crate::contexto::salida_fallo_comprobacion_pub(&s)
                             {
@@ -2955,13 +2967,6 @@ fn con_salidas(fin: &dyn std::fmt::Display, stdout: &str, stderr: &str) -> Strin
         corta(stdout),
         corta(stderr)
     )
-}
-
-fn tiene_pipe_simple(cmd: &str) -> bool {
-    let b = cmd.as_bytes();
-    (0..b.len()).any(|i| {
-        b[i] == b'|' && (i == 0 || b[i - 1] != b'|') && (i + 1 == b.len() || b[i + 1] != b'|')
-    })
 }
 
 const MAX_SALIDA_HERRAMIENTA: usize = 8192;
