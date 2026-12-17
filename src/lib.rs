@@ -14,6 +14,7 @@ pub mod guardias;
 pub mod herramientas;
 pub mod instrucciones;
 pub mod interactivo;
+pub mod lector_pruebas;
 pub mod mcp;
 pub mod mejoras;
 pub mod memoria;
