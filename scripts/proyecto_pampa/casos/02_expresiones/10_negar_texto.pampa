@@ -1,0 +1,6 @@
+imprimir 1;
+imprimir
+  -"x";
+// imprime: 1
+// error: [línea 3] Error: el operando debe ser un número
+// código: 70

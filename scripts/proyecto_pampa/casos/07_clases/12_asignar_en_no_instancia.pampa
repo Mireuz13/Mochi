@@ -1,0 +1,4 @@
+var t = verdadero;
+t.x = 1;
+// error: [línea 2] Error: solo las instancias tienen propiedades
+// código: 70

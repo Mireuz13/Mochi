@@ -1,0 +1,3 @@
+clase A {}
+clase B < A {}
+imprimir B(); // imprime: <instancia de B>

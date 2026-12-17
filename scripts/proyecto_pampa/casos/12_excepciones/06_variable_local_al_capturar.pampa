@@ -1,0 +1,3 @@
+var e = "global";
+intentar { lanzar "x"; } capturar (e) { imprimir e; } // imprime: x
+imprimir e; // imprime: global

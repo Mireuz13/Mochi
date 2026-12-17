@@ -1,0 +1,6 @@
+{
+  var a = 1;
+  var a = 2;
+}
+// error: [línea 3] Error: ya existe una variable 'a' en este alcance
+// código: 65

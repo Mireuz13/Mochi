@@ -1,0 +1,3 @@
+imprimir "abc".reemplazar("a");
+// error: [línea 1] Error: se esperaban 2 argumentos y llegaron 1
+// código: 70

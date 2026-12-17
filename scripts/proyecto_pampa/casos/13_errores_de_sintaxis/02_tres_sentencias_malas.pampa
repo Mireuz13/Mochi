@@ -1,0 +1,8 @@
+var a = ;
+imprimir (1;
+var = 3;
+imprimir "bien";
+// error-línea: 1
+// error-línea: 2
+// error-línea: 3
+// código: 65

@@ -1,0 +1,8 @@
+func dividir(a, b) {
+  si (b == 0) lanzar "no se divide por cero";
+  retornar a / b;
+}
+func calcular(a, b) { retornar dividir(a, b) * 2; }
+intentar { imprimir calcular(6, 3); imprimir calcular(1, 0); } capturar (e) { imprimir e; }
+// imprime: 4
+// imprime: no se divide por cero

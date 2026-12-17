@@ -1,0 +1,6 @@
+func prueba(t) {
+  imprimir numero(t);
+}
+prueba("1e3");
+// error: [línea 2] Error: no es un número: '1e3'
+// código: 70

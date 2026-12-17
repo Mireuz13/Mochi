@@ -1,0 +1,5 @@
+imprimir 1 +
+  2 *
+  falso;
+// error: [línea 2] Error: los operandos deben ser números
+// código: 70

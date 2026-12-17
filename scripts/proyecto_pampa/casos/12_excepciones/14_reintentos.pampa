@@ -1,0 +1,14 @@
+var intentos = 0;
+func inestable() {
+  intentos = intentos + 1;
+  si (intentos < 3) lanzar "fallo " + texto(intentos);
+  retornar "listo";
+}
+var r = nulo;
+mientras (r == nulo) {
+  intentar { r = inestable(); } capturar (e) { imprimir e; }
+}
+imprimir r;
+// imprime: fallo 1
+// imprime: fallo 2
+// imprime: listo

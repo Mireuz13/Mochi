@@ -1,0 +1,4 @@
+{
+  imprimir 1;
+// error-línea: 5
+// código: 65

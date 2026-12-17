@@ -1,0 +1,4 @@
+var d = {1: "número", "1": "texto"};
+imprimir d[1]; // imprime: número
+imprimir d["1"]; // imprime: texto
+imprimir largo(d); // imprime: 2

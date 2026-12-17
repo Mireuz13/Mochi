@@ -1,0 +1,32 @@
+func particionar(l, lo, hi) {
+  var piv = l[hi];
+  var i = lo - 1;
+  para (var j = lo; j < hi; j = j + 1) {
+    si (l[j] <= piv) { i = i + 1; var t = l[i]; l[i] = l[j]; l[j] = t; }
+  }
+  var t = l[i + 1]; l[i + 1] = l[hi]; l[hi] = t;
+  retornar i + 1;
+}
+func quicksort(l, lo, hi) {
+  si (lo < hi) {
+    var p = particionar(l, lo, hi);
+    quicksort(l, lo, p - 1);
+    quicksort(l, p + 1, hi);
+  }
+}
+var semilla = 7;
+func azar() { semilla = (semilla * 75 + 74) % 65537; retornar semilla % 1000; }
+var datos = [];
+para (var i = 0; i < 300; i = i + 1) datos.agregar(azar());
+quicksort(datos, 0, largo(datos) - 1);
+var ok = verdadero;
+para (var i = 1; i < largo(datos); i = i + 1) si (datos[i - 1] > datos[i]) ok = falso;
+imprimir ok;
+imprimir datos[0];
+imprimir datos[149];
+imprimir datos[299];
+
+// imprime: verdadero
+// imprime: 1
+// imprime: 447
+// imprime: 999

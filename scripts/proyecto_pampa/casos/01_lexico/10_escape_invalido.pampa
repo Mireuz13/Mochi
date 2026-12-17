@@ -1,0 +1,3 @@
+imprimir "a\qb";
+// error: [línea 1] Error: escape inválido: '\q'
+// código: 65

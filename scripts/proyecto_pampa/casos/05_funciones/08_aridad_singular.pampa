@@ -1,0 +1,4 @@
+func f(a) {}
+f(1, 2);
+// error: [línea 2] Error: se esperaba 1 argumento y llegaron 2
+// código: 70

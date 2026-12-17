@@ -1,0 +1,10 @@
+func limpiar(t) { retornar t.minusculas().reemplazar(" ", ""); }
+func es_palindromo(t) {
+  var s = limpiar(t);
+  var i = 0;
+  var j = largo(s) - 1;
+  mientras (i < j) { si (s[i] != s[j]) retornar falso; i = i + 1; j = j - 1; }
+  retornar verdadero;
+}
+imprimir es_palindromo("Anita lava la tina"); // imprime: verdadero
+imprimir es_palindromo("pampa"); // imprime: falso

@@ -1,0 +1,4 @@
+var l = [];
+l.agregar();
+// error: [línea 2] Error: se esperaba 1 argumento y llegaron 0
+// código: 70

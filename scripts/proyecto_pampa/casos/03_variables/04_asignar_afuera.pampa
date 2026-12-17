@@ -1,0 +1,7 @@
+var a = 1;
+{
+  a = 2;
+  var b = 3;
+  { b = b + a; imprimir b; } // imprime: 5
+}
+imprimir a; // imprime: 2

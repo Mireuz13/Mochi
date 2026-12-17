@@ -1,0 +1,3 @@
+imprimir nulo > nulo;
+// error: [línea 1] Error: no se pueden comparar estos valores
+// código: 70

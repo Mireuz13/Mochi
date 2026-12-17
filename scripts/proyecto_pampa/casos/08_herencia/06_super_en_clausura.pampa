@@ -1,0 +1,5 @@
+clase A { saludo() { retornar "hola"; } }
+clase B < A {
+  saludo() { var f = func () { retornar super.saludo() + "!"; }; retornar f(); }
+}
+imprimir B().saludo(); // imprime: hola!

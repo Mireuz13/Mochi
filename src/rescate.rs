@@ -136,7 +136,14 @@ impl HechoDeCierre for UltimaComprobacion {
         let mut s = format!(
             "Última comprobación (`{}`): {}",
             cortar(p.comando.trim(), 160),
-            if mal { "falló" } else { "pasó" }
+            if mal {
+                "falló"
+            } else if crate::contexto::comprobacion_paso(&p.comando, &p.texto) {
+                "pasó"
+            } else {
+                // Con `| tail` el código de salida es el de tail: sin una señal de éxito en la salida no se sabe.
+                "no se ve si pasó (la tubería esconde el código de salida)"
+            }
         );
         if c.pasan + c.fallan > 0 {
             s.push_str(&format!(
@@ -400,6 +407,25 @@ mod pruebas {
             "{s}"
         );
         assert!(s.contains("falló (5 pruebas pasan, 2 fallan)"), "{s}");
+    }
+
+    #[test]
+    fn una_comprobacion_con_tuberia_sin_senal_no_se_da_por_pasada() {
+        // La corrida del 16-12 cerró un turno con «Última comprobación (`… | tail -15`): pasó» y 79 casos fallando.
+        let e = [ev(
+            "herramienta",
+            json!({"nombre":"bash","argumentos":{"comando":"python3 tests/correr.py 2>&1 | tail -15"},
+                "salida":"FALLA 14_programas/01_arbol_binario.pampa: salida [], se esperaba ['4']\n124 de 203 casos pasan"}),
+        )];
+        let s = armar(&tarea("plazo agotado", 3), &e).unwrap();
+        assert!(s.contains("): falló"), "{s}");
+        let e = [ev(
+            "herramienta",
+            json!({"nombre":"bash","argumentos":{"comando":"python3 tests/correr.py 2>&1 | tail -2"},
+                "salida":"listo"}),
+        )];
+        let s = armar(&tarea("plazo agotado", 3), &e).unwrap();
+        assert!(s.contains("no se ve si pasó"), "{s}");
     }
 
     #[test]

@@ -1,0 +1,5 @@
+imprimir numero("12");
+imprimir numero("12abc");
+// imprime: 12
+// error: [línea 2] Error: no es un número: '12abc'
+// código: 70

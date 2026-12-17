@@ -1,0 +1,4 @@
+var t = "abc";
+t[0] = "x";
+// error: [línea 2] Error: los textos no se pueden modificar
+// código: 70

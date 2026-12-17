@@ -1,0 +1,13 @@
+func memoizar(f) {
+  var cache = {};
+  retornar func (n) {
+    si (cache.tiene(n)) retornar cache[n];
+    var v = f(n);
+    cache[n] = v;
+    retornar v;
+  };
+}
+var llamadas = 0;
+var cuadrado = memoizar(func (n) { llamadas = llamadas + 1; retornar n * n; });
+cuadrado(4); cuadrado(4); cuadrado(5);
+imprimir llamadas; // imprime: 2

@@ -1,0 +1,4 @@
+clase P {}
+P(1);
+// error: [línea 2] Error: se esperaban 0 argumentos y llegaron 1
+// código: 70

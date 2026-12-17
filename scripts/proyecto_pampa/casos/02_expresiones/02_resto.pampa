@@ -1,0 +1,5 @@
+imprimir 7 % 3; // imprime: 1
+imprimir -7 % 3; // imprime: -1
+imprimir 7 % -3; // imprime: 1
+imprimir 5.5 % 2; // imprime: 1.5
+imprimir 1 + 10 % 4 * 2; // imprime: 5

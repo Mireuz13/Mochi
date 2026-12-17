@@ -1,0 +1,2 @@
+imprimir "pam" + "pa"; // imprime: pampa
+imprimir "a" + "" + "b"; // imprime: ab

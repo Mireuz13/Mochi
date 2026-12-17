@@ -1,0 +1,4 @@
+var t = "abc";
+var r = "";
+para (var i = largo(t) - 1; i >= 0; i = i - 1) r = r + t[i];
+imprimir r; // imprime: cba

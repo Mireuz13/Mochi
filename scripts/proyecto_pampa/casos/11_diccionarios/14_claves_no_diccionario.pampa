@@ -1,0 +1,3 @@
+imprimir claves([1]);
+// error: [línea 1] Error: claves no acepta este valor
+// código: 70

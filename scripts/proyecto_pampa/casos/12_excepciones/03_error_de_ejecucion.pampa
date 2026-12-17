@@ -1,0 +1,3 @@
+intentar { var x = 1 / 0; } capturar (e) { imprimir e; } // imprime: división por cero
+intentar { nada(); } capturar (e) { imprimir e; } // imprime: variable 'nada' no definida
+intentar { [1][5]; } capturar (e) { imprimir e; } // imprime: índice fuera de rango

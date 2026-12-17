@@ -1,0 +1,4 @@
+var d = {"a": 1};
+imprimir d["b"];
+// error: [línea 2] Error: clave no encontrada: "b"
+// código: 70

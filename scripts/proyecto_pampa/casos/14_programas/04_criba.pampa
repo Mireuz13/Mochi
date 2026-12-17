@@ -1,0 +1,22 @@
+func criba(n) {
+  var es = [];
+  para (var i = 0; i <= n; i = i + 1) es.agregar(verdadero);
+  es[0] = falso; es[1] = falso;
+  para (var i = 2; i * i <= n; i = i + 1)
+    si (es[i]) para (var j = i * i; j <= n; j = j + i) es[j] = falso;
+  var primos = [];
+  para (var i = 0; i <= n; i = i + 1) si (es[i]) primos.agregar(i);
+  retornar primos;
+}
+var p = criba(1000);
+imprimir largo(p);
+imprimir p[-1];
+var s = 0;
+para (var i = 0; i < largo(p); i = i + 1) s = s + p[i];
+imprimir s;
+imprimir criba(30);
+
+// imprime: 168
+// imprime: 997
+// imprime: 76127
+// imprime: [2, 3, 5, 7, 11, 13, 17, 19, 23, 29]

@@ -1,0 +1,6 @@
+intentar { lanzar 1; } capturar (e) {
+  imprimir e + 1; // imprime: 2
+  imprimir e + "x";
+}
+// error: [línea 3] Error: los operandos de + deben ser dos números o dos textos
+// código: 70

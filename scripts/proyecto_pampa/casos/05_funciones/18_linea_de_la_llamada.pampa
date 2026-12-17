@@ -1,0 +1,8 @@
+func f(a, b) { retornar a; }
+var r = f(
+  1,
+  2,
+  3
+);
+// error-línea: 2
+// código: 70

@@ -1,0 +1,7 @@
+clase A {
+  iniciar() { este.v = 1; retornar; }
+}
+var a = A();
+var b = a.iniciar();
+imprimir a == b; // imprime: verdadero
+imprimir A() == A(); // imprime: falso

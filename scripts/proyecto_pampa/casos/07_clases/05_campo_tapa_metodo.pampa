@@ -1,0 +1,5 @@
+clase A { m() { retornar "metodo"; } }
+var a = A();
+imprimir a.m(); // imprime: metodo
+a.m = func () { retornar "campo"; };
+imprimir a.m(); // imprime: campo

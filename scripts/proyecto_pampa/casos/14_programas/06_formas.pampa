@@ -1,0 +1,37 @@
+clase Forma {
+  iniciar(nombre) { este.nombre = nombre; }
+  area() { lanzar "area no implementada en " + este.nombre; }
+  describir() { retornar este.nombre + ": " + texto(este.area()); }
+}
+clase Rectangulo < Forma {
+  iniciar(a, b) { super.iniciar("rectángulo"); este.a = a; este.b = b; }
+  area() { retornar este.a * este.b; }
+}
+clase Cuadrado < Rectangulo {
+  iniciar(l) { super.iniciar(l, l); este.nombre = "cuadrado"; }
+}
+clase Triangulo < Forma {
+  iniciar(b, h) { super.iniciar("triángulo"); este.b = b; este.h = h; }
+  area() { retornar este.b * este.h / 2; }
+}
+var formas = [Rectangulo(2, 3), Cuadrado(4), Triangulo(3, 5), Forma("rara")];
+var total = 0;
+para (var i = 0; i < largo(formas); i = i + 1) {
+  intentar { imprimir formas[i].describir(); total = total + formas[i].area(); }
+  capturar (e) { imprimir "error: " + e; }
+}
+imprimir total;
+var por_tipo = {};
+para (var i = 0; i < largo(formas); i = i + 1) {
+  var n = formas[i].nombre;
+  si (!por_tipo.tiene(n)) por_tipo[n] = 0;
+  por_tipo[n] = por_tipo[n] + 1;
+}
+imprimir por_tipo;
+
+// imprime: rectángulo: 6
+// imprime: cuadrado: 16
+// imprime: triángulo: 7.5
+// imprime: error: area no implementada en rara
+// imprime: 29.5
+// imprime: {"rectángulo": 1, "cuadrado": 1, "triángulo": 1, "rara": 1}

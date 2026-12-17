@@ -1,0 +1,5 @@
+imprimir "antes";
+imprimir 2 ~;
+imprimir "después";
+// error: [línea 2] Error: carácter inesperado: '~'
+// código: 65

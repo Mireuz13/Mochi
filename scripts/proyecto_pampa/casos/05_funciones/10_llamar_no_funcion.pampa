@@ -1,0 +1,4 @@
+var x = 3;
+x();
+// error: [línea 2] Error: solo se pueden llamar funciones y clases
+// código: 70

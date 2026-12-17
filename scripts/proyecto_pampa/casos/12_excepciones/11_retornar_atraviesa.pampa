@@ -1,0 +1,5 @@
+func f() {
+  intentar { retornar "desde intentar"; } capturar (e) { retornar "capturado"; }
+  retornar "despues";
+}
+imprimir f(); // imprime: desde intentar

@@ -1,0 +1,3 @@
+imprimir "abc"[3];
+// error: [línea 1] Error: índice fuera de rango
+// código: 70

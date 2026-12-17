@@ -1,0 +1,7 @@
+clase { m() {} }
+clase B < { }
+clase C { m( {} }
+// error-línea: 1
+// error-línea: 2
+// error-línea: 3
+// código: 65

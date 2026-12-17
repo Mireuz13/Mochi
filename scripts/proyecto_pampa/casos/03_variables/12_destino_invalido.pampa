@@ -1,0 +1,4 @@
+var a = 1;
+a + 1 = 3;
+// error-línea: 2
+// código: 65

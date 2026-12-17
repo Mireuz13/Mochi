@@ -1,0 +1,4 @@
+imprimir [1, "a", nulo, verdadero, 2.5]; // imprime: [1, "a", nulo, verdadero, 2.5]
+imprimir []; // imprime: []
+imprimir [[1, 2], [3]]; // imprime: [[1, 2], [3]]
+imprimir tipo([]); // imprime: lista

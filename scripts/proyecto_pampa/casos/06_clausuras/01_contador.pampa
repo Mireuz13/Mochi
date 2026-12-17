@@ -1,0 +1,10 @@
+func crear() {
+  var n = 0;
+  func sube() { n = n + 1; retornar n; }
+  retornar sube;
+}
+var c = crear();
+c(); c();
+imprimir c(); // imprime: 3
+var d = crear();
+imprimir d(); // imprime: 1

@@ -1,0 +1,43 @@
+var mapa = [
+  "S.#.....",
+  ".##.###.",
+  "....#...",
+  "#.#...#.",
+  "..#.#.#E"
+];
+func buscar(c) {
+  para (var i = 0; i < largo(mapa); i = i + 1)
+    para (var j = 0; j < largo(mapa[i]); j = j + 1)
+      si (mapa[i][j] == c) retornar [i, j];
+  lanzar "no hay " + c;
+}
+func clave(i, j) { retornar texto(i) + "," + texto(j); }
+func bfs() {
+  var ini = buscar("S");
+  var fin = buscar("E");
+  var dist = {};
+  dist[clave(ini[0], ini[1])] = 0;
+  var cola = [ini];
+  var cab = 0;
+  var dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  mientras (cab < largo(cola)) {
+    var p = cola[cab]; cab = cab + 1;
+    si (p[0] == fin[0] y p[1] == fin[1]) retornar dist[clave(p[0], p[1])];
+    para (var d = 0; d < 4; d = d + 1) {
+      var i = p[0] + dirs[d][0];
+      var j = p[1] + dirs[d][1];
+      si (i < 0 o j < 0 o i >= largo(mapa) o j >= largo(mapa[0])) continuar;
+      si (mapa[i][j] == "#" o dist.tiene(clave(i, j))) continuar;
+      dist[clave(i, j)] = dist[clave(p[0], p[1])] + 1;
+      cola.agregar([i, j]);
+    }
+  }
+  retornar -1;
+}
+imprimir bfs();
+imprimir buscar("E");
+intentar { buscar("X"); } capturar (e) { imprimir e; }
+
+// imprime: 13
+// imprime: [4, 7]
+// imprime: no hay X

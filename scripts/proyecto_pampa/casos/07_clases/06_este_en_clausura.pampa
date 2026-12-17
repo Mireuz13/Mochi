@@ -1,0 +1,8 @@
+clase Contador {
+  iniciar() { este.n = 0; }
+  incrementador() { retornar func () { este.n = este.n + 1; retornar este.n; }; }
+}
+var c = Contador();
+var inc = c.incrementador();
+inc(); inc();
+imprimir c.n; // imprime: 2

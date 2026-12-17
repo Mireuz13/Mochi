@@ -1,0 +1,70 @@
+// Calculadora de expresiones con precedencia (shunting-yard) escrita en Pampa.
+func es_digito(c) { retornar "0123456789".contiene(c) y c != ""; }
+func fichas(t) {
+  var r = [];
+  var i = 0;
+  mientras (i < largo(t)) {
+    var c = t[i];
+    si (c == " ") { i = i + 1; continuar; }
+    si (es_digito(c)) {
+      var num = "";
+      mientras (i < largo(t) y es_digito(t[i])) { num = num + t[i]; i = i + 1; }
+      r.agregar(numero(num));
+      continuar;
+    }
+    si ("+-*/()".contiene(c)) { r.agregar(c); i = i + 1; continuar; }
+    lanzar "símbolo raro: " + c;
+  }
+  retornar r;
+}
+var prec = {"+": 1, "-": 1, "*": 2, "/": 2};
+func a_postfija(fs) {
+  var salida = [];
+  var ops = [];
+  para (var i = 0; i < largo(fs); i = i + 1) {
+    var f = fs[i];
+    si (tipo(f) == "número") salida.agregar(f);
+    sino si (f == "(") ops.agregar(f);
+    sino si (f == ")") {
+      mientras (ops[-1] != "(") salida.agregar(ops.sacar());
+      ops.sacar();
+    } sino {
+      mientras (largo(ops) > 0 y ops[-1] != "(" y prec[ops[-1]] >= prec[f]) salida.agregar(ops.sacar());
+      ops.agregar(f);
+    }
+  }
+  mientras (largo(ops) > 0) salida.agregar(ops.sacar());
+  retornar salida;
+}
+func evaluar(post) {
+  var p = [];
+  para (var i = 0; i < largo(post); i = i + 1) {
+    var f = post[i];
+    si (tipo(f) == "número") { p.agregar(f); continuar; }
+    var b = p.sacar();
+    var a = p.sacar();
+    si (f == "+") p.agregar(a + b);
+    si (f == "-") p.agregar(a - b);
+    si (f == "*") p.agregar(a * b);
+    si (f == "/") p.agregar(a / b);
+  }
+  retornar p[0];
+}
+func calcular(t) {
+  intentar { retornar evaluar(a_postfija(fichas(t))); } capturar (e) { retornar "error: " + e; }
+}
+imprimir calcular("1 + 2 * 3");
+imprimir calcular("(1 + 2) * 3");
+imprimir calcular("100 / (4 - 2) / 5");
+imprimir calcular("2 * (3 + 4) * (5 - 1) - 6");
+imprimir calcular("7 / (3 - 3)");
+imprimir calcular("2 $ 3");
+imprimir a_postfija(fichas("1 + 2 * 3 - 4"));
+
+// imprime: 7
+// imprime: 9
+// imprime: 10
+// imprime: 50
+// imprime: error: división por cero
+// imprime: error: símbolo raro: $
+// imprime: [1, 2, 3, "*", "+", 4, "-"]

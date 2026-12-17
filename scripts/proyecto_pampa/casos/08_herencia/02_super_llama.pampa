@@ -1,0 +1,4 @@
+clase A { m() { retornar "A"; } }
+clase B < A { m() { retornar "B" + super.m(); } }
+clase C < B { m() { retornar "C" + super.m(); } }
+imprimir C().m(); // imprime: CBA

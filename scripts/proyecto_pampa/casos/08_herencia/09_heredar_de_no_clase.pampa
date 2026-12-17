@@ -1,0 +1,5 @@
+var NoClase = "texto";
+imprimir 1; // imprime: 1
+clase A < NoClase {}
+// error: [línea 3] Error: solo se puede heredar de una clase
+// código: 70

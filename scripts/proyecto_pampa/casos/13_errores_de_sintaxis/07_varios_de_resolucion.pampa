@@ -1,0 +1,7 @@
+retornar 1;
+romper;
+func f() { var x = x; }
+// error: [línea 1] Error: 'retornar' fuera de una función
+// error: [línea 2] Error: 'romper' fuera de un ciclo
+// error: [línea 3] Error: no se puede leer 'x' en su propio inicializador
+// código: 65

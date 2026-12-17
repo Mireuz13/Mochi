@@ -1,0 +1,6 @@
+// un comentario solo
+imprimir 1; // imprime: 1
+// imprimir 2;
+imprimir 3; // imprime: 3
+imprimir 4; // otro comentario que no es expectativa
+// imprime: 4
