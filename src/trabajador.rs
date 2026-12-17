@@ -517,6 +517,18 @@ impl Trabajador {
                     cortar(&e.to_string(), 300)
                 );
             }
+            // Memoria del mundo: la foto del proyecto (qué pasa, qué se rompió) queda para la tarea siguiente.
+            if crate::mejoras::activa("mundo_jepa")
+                && let Err(e) = db
+                    .sesion(&t.sesion)
+                    .and_then(|s| db.perfil(&s.perfil))
+                    .and_then(|p| crate::oop::mundo::guardar_al_cerrar(db, &t, &p.proyecto))
+            {
+                eprintln!(
+                    "harness-vivo: no pude guardar la memoria del mundo: {}",
+                    cortar(&e.to_string(), 300)
+                );
+            }
             // Capa media del núcleo: anota las decisiones y reentrena cada 30 fallos o 5 tareas.
             match crate::nucleo::cerrar_tarea(db, &t.id) {
                 Ok(Some(informe))

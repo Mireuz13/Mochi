@@ -642,7 +642,7 @@ pub(crate) const MDL_EXPLORA_MAX_TOK: usize = 98;
 /// `memoria_bf` (2026-12-06, verificada en scripts/verificacion_formulas.py §A): factor de Bayes Beta-Binomial
 /// unilateral en bits, H1: p ~ U(p0, 1) frente a H0: p = p0, sobre conteos descontados (k, n reales):
 ///   BF = log2( [1/(1-p0)] ∫_{p0}^{1} p^k (1-p)^(n-k) dp / (p0^k (1-p0)^(n-k)) ),  Simpson de 16 puntos.
-pub(crate) const BF_GAMMA: f64 = 0.95;
+pub(crate) const BF_GAMMA: f64 = crate::oop::credito::GAMMA;
 
 pub(crate) fn bf_bits(k: f64, n: f64, p0: f64) -> f64 {
     const PUNTOS: usize = 16;

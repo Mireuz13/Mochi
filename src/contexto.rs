@@ -1644,6 +1644,11 @@ pub(crate) fn preparar_con_progreso(
                 perfil_latente = lat;
             }
         }
+        // Memoria del mundo: qué casos pasan, cuáles se rompieron y con qué seguir. Solo tras una corrida nueva, y
+        // sin predicciones en el texto (PreVision, arXiv 2612.04946): el modelo recibe hechos y una acción.
+        if !cerrar && let Some(estado) = crate::oop::mundo::aviso_del_paso(db, tarea, &actual.proyecto)? {
+            avisos_nativos.push(estado);
+        }
         let bloqueos = if cerrar {
             0
         } else {

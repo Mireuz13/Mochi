@@ -1,0 +1,41 @@
+{
+  "kappa": 4.0,
+  "tasa_defecto": 0.15099009900990099,
+  "firmas": {
+    "falta_error": {
+      "tasa": 0.11382113821138211,
+      "n": 121
+    },
+    "salida_distinta": {
+      "tasa": 0.23711340206185566,
+      "n": 95
+    },
+    "error_inesperado": {
+      "tasa": 0.20754716981132076,
+      "n": 51
+    },
+    "se_cae": {
+      "tasa": 0.14666666666666667,
+      "n": 73
+    },
+    "tiempo": {
+      "tasa": 0.2222222222222222,
+      "n": 7
+    },
+    "sintaxis": {
+      "tasa": 0.08108108108108109,
+      "n": 35
+    },
+    "codigo_salida": {
+      "tasa": 0.6666666666666666,
+      "n": 1
+    },
+    "otra": {
+      "tasa": 0.09523809523809523,
+      "n": 19
+    }
+  },
+  "fuente": [
+    "traza estado.sqlite de la corrida continua L4 de 10 h (brazo rama), 38 tareas; solo bloques con corrida filtrada"
+  ]
+}
