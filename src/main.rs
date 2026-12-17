@@ -86,6 +86,9 @@ enum Comando {
         /// Cuántas observaciones vale el prior.
         #[arg(long, default_value_t = 4.0)]
         kappa: f64,
+        /// Escribe los intentos de las trazas (uno por línea, JSON) para medir otras cabezas fuera del binario.
+        #[arg(long)]
+        exportar: Option<PathBuf>,
     },
     /// `guardia_final` a mano sobre una tarea terminada (necesita el interruptor `guardia_final`).
     GuardiaFinal { tarea: String },
@@ -803,6 +806,7 @@ async fn principal() -> Result<()> {
         traza,
         progreso,
         kappa,
+        exportar,
     } = &c.comando
     {
         use harness_vivo::oop::mundo::{CuentasPriors, Priors};
@@ -815,6 +819,14 @@ async fn principal() -> Result<()> {
         for r in progreso {
             cuentas.de_progreso(r)?;
             fuente.push(format!("progreso {}", r.display()));
+        }
+        if let Some(ruta) = exportar {
+            let lineas: Vec<String> = cuentas
+                .intentos
+                .iter()
+                .map(|(tarea, i)| serde_json::json!({"tarea": tarea, "intento": i}).to_string())
+                .collect();
+            std::fs::write(ruta, lineas.join("\n") + "\n")?;
         }
         return mostrar(Priors::de_cuentas(&cuentas.por_firma, *kappa, fuente));
     }

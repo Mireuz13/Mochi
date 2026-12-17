@@ -63,7 +63,11 @@ impl Beta {
     pub fn muestra(self, r: &mut Azar) -> f64 {
         let x = r.gamma(self.a);
         let y = r.gamma(self.b);
-        if x + y <= 0.0 { self.media() } else { x / (x + y) }
+        if x + y <= 0.0 {
+            self.media()
+        } else {
+            x / (x + y)
+        }
     }
 }
 

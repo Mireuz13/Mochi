@@ -117,23 +117,40 @@ pub struct TasaFirma {
 }
 
 impl Priors {
-    pub fn de_cuentas(cuentas: &BTreeMap<Firma, (u64, u64)>, kappa: f64, fuente: Vec<String>) -> Self {
+    pub fn de_cuentas(
+        cuentas: &BTreeMap<Firma, (u64, u64)>,
+        kappa: f64,
+        fuente: Vec<String>,
+    ) -> Self {
         // Laplace: (éxitos + 1) / (n + 2), para que una firma rara no quede en 0 ni en 1.
         let tasa = |g: u64, n: u64| (g as f64 + 1.0) / (n as f64 + 2.0);
-        let (g, n) = cuentas.values().fold((0, 0), |(a, b), (g, n)| (a + g, b + n));
+        let (g, n) = cuentas
+            .values()
+            .fold((0, 0), |(a, b), (g, n)| (a + g, b + n));
         Self {
             kappa,
             tasa_defecto: tasa(g, n),
             firmas: cuentas
                 .iter()
-                .map(|(f, &(g, n))| (*f, TasaFirma { tasa: tasa(g, n), n }))
+                .map(|(f, &(g, n))| {
+                    (
+                        *f,
+                        TasaFirma {
+                            tasa: tasa(g, n),
+                            n,
+                        },
+                    )
+                })
                 .collect(),
             fuente,
         }
     }
 
     fn beta(&self, firma: Firma) -> Beta {
-        let t = self.firmas.get(&firma).map_or(self.tasa_defecto, |t| t.tasa);
+        let t = self
+            .firmas
+            .get(&firma)
+            .map_or(self.tasa_defecto, |t| t.tasa);
         Beta::con_media(t, self.kappa)
     }
 
@@ -184,6 +201,11 @@ pub struct Intento {
     pub gano: bool,
     /// El modelo apuntó a este grupo: la corrida lo filtraba. En una corrida de todas no se sabe a qué apuntaba.
     pub dirigido: bool,
+    /// Contexto del intento, para medir si una cabeza aprendida supera a los priors por firma.
+    pub casos: usize,
+    pub sin_ganar: u32,
+    pub ediciones: u32,
+    pub bloque: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -226,8 +248,27 @@ struct Corrida {
 fn es_lanzador(t: &str) -> bool {
     matches!(
         t,
-        "python" | "python3" | "-m" | "pytest" | "unittest" | "cargo" | "test" | "npm" | "node" | "run" | "go"
-            | "./..." | "env" | "timeout" | "time" | "sh" | "bash" | "uv" | "poetry" | "yarn" | "pnpm"
+        "python"
+            | "python3"
+            | "-m"
+            | "pytest"
+            | "unittest"
+            | "cargo"
+            | "test"
+            | "npm"
+            | "node"
+            | "run"
+            | "go"
+            | "./..."
+            | "env"
+            | "timeout"
+            | "time"
+            | "sh"
+            | "bash"
+            | "uv"
+            | "poetry"
+            | "yarn"
+            | "pnpm"
     ) || t.starts_with('-')
         || t.ends_with(".py")
         || t.ends_with(".js")
@@ -238,7 +279,10 @@ fn es_lanzador(t: &str) -> bool {
 
 /// Filtros de un tramo de comando que corre pruebas (solo la primera etapa de la tubería).
 fn filtros_de(tramo: &str) -> Vec<String> {
-    let primera = crate::tuberia::etapas(tramo).into_iter().next().unwrap_or_default();
+    let primera = crate::tuberia::etapas(tramo)
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     let mut out = Vec::new();
     let mut toks = primera.split_whitespace();
     while let Some(t) = toks.next() {
@@ -269,7 +313,9 @@ fn leer_corrida(comando: &str, salida: &str) -> Corrida {
     let mut c = Corrida {
         reconocida: comp.corrio_pruebas,
         completa: !comp.salida_recortada
-            && !tramos.iter().any(|t| crate::tuberia::canaliza_a(t, crate::tuberia::FILTRAN)),
+            && !tramos
+                .iter()
+                .any(|t| crate::tuberia::canaliza_a(t, crate::tuberia::FILTRAN)),
         ..Default::default()
     };
     let mut todas = tramos.is_empty();
@@ -338,7 +384,10 @@ fn en_alcance(id: &str, filtros: &[String]) -> bool {
             if !id.contains('/') {
                 return id.contains(f);
             }
-            id.starts_with(f) || f.ends_with(id) || f.rsplit_once('/').is_some_and(|(_, ult)| !ult.is_empty() && id.starts_with(ult))
+            id.starts_with(f)
+                || f.ends_with(id)
+                || f.rsplit_once('/')
+                    .is_some_and(|(_, ult)| !ult.is_empty() && id.starts_with(ult))
         })
 }
 
@@ -395,7 +444,10 @@ impl MemoriaMundo {
             .filter(|(id, _)| en_alcance(id, &c.filtros))
             .map(|(id, k)| (id.clone(), (k.firma, k.falla)))
             .collect();
-        let total_igual = c.cuenta.zip(self.pasan).is_some_and(|((_, t), (_, t0))| t == t0);
+        let total_igual = c
+            .cuenta
+            .zip(self.pasan)
+            .is_some_and(|((_, t), (_, t0))| t == t0);
         let mut ultimo = ResumenBloque::default();
         let fallan: BTreeSet<&str> = c.fallan.iter().map(|(id, _)| id.as_str()).collect();
         ultimo.vistos = c.fallan.iter().map(|(id, _)| id.clone()).collect();
@@ -459,13 +511,22 @@ impl MemoriaMundo {
         let mut intentos = Vec::new();
         if self.ediciones_bloque > 0 {
             let mut por_grupo: BTreeMap<String, (Firma, bool)> = BTreeMap::new();
+            let mut tamano: BTreeMap<String, usize> = BTreeMap::new();
             for (id, (firma, fallaba)) in &antes {
                 if *fallaba {
-                    let e = por_grupo.entry(grupo_de(id, *firma)).or_insert((*firma, false));
+                    let g = grupo_de(id, *firma);
+                    *tamano.entry(g.clone()).or_default() += 1;
+                    let e = por_grupo.entry(g).or_insert((*firma, false));
                     e.1 |= ultimo.ganados.contains(id);
                 }
             }
             for (g, (firma, gano)) in por_grupo {
+                let contexto = (
+                    tamano[&g],
+                    self.sin_ganar.get(&g).copied().unwrap_or(0),
+                    self.ediciones_bloque,
+                    self.bloques,
+                );
                 // En una corrida de todas, el intento es el foco o un grupo que ganó; los demás no se tocaron.
                 if !c.filtros.is_empty() || gano || self.foco.as_deref() == Some(g.as_str()) {
                     self.grupos.entry(g.clone()).or_default().observar(gano);
@@ -474,7 +535,16 @@ impl MemoriaMundo {
                     } else {
                         *self.sin_ganar.entry(g.clone()).or_default() += 1;
                     }
-                    intentos.push(Intento { grupo: g, firma, gano, dirigido: !c.filtros.is_empty() });
+                    intentos.push(Intento {
+                        grupo: g,
+                        firma,
+                        gano,
+                        dirigido: !c.filtros.is_empty(),
+                        casos: contexto.0,
+                        sin_ganar: contexto.1,
+                        ediciones: contexto.2,
+                        bloque: contexto.3,
+                    });
                 }
             }
             self.bloques += 1;
@@ -500,7 +570,10 @@ impl MemoriaMundo {
         let mut g: BTreeMap<String, (Firma, Vec<&str>)> = BTreeMap::new();
         for (id, k) in &self.casos {
             if k.falla && !k.paso_alguna_vez {
-                g.entry(grupo_de(id, k.firma)).or_insert((k.firma, Vec::new())).1.push(id.as_str());
+                g.entry(grupo_de(id, k.firma))
+                    .or_insert((k.firma, Vec::new()))
+                    .1
+                    .push(id.as_str());
             }
         }
         g
@@ -508,11 +581,17 @@ impl MemoriaMundo {
 
     /// Thompson: el grupo con mayor θ̃·mín(n, 3). Determinista para el mismo número de bloques.
     fn elegir_foco(&self, priors: &Priors) -> Option<String> {
-        let mut azar = Azar::nuevo(0x9e37_79b9_7f4a_7c15 ^ u64::from(self.bloques).wrapping_mul(0x1000_0001));
+        let mut azar =
+            Azar::nuevo(0x9e37_79b9_7f4a_7c15 ^ u64::from(self.bloques).wrapping_mul(0x1000_0001));
         self.grupos_que_fallan()
             .into_iter()
             .map(|(g, (firma, casos))| {
-                let creencia = self.grupos.get(&g).copied().unwrap_or_default().posterior(priors.beta(firma));
+                let creencia = self
+                    .grupos
+                    .get(&g)
+                    .copied()
+                    .unwrap_or_default()
+                    .posterior(priors.beta(firma));
                 let valor = creencia.muestra(&mut azar) * (casos.len() as f64).min(GANANCIA_MAXIMA);
                 (g, valor)
             })
@@ -530,12 +609,17 @@ impl MemoriaMundo {
         if self.casos.is_empty() && self.pasan.is_none() {
             return None;
         }
-        let mut l = vec!["Estado de las pruebas (lo lleva el harness con tus corridas):".to_owned()];
-        let cuando = if self.ultimo.cuenta_fresca { "Pasan" } else { "En tu última corrida de todas pasaban" };
+        let mut l =
+            vec!["Estado de las pruebas (lo lleva el harness con tus corridas):".to_owned()];
+        let cuando = if self.ultimo.cuenta_fresca {
+            "Pasan"
+        } else {
+            "En tu última corrida de todas pasaban"
+        };
         match (self.pasan, self.mejor) {
-            (Some((p, t)), Some((m, _))) if m > p => {
-                l.push(format!("- {cuando} {p} de {t} casos; el mejor resultado fue {m}."))
-            }
+            (Some((p, t)), Some((m, _))) if m > p => l.push(format!(
+                "- {cuando} {p} de {t} casos; el mejor resultado fue {m}."
+            )),
             (Some((p, t)), _) => l.push(format!("- {cuando} {p} de {t} casos.")),
             _ => {}
         }
@@ -543,26 +627,50 @@ impl MemoriaMundo {
             l.push(format!(
                 "- Tu último cambio arregló {}: {}.",
                 self.ultimo.ganados.len(),
-                lista(&self.ultimo.ganados.iter().map(String::as_str).collect::<Vec<_>>(), 3)
+                lista(
+                    &self
+                        .ultimo
+                        .ganados
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>(),
+                    3
+                )
             ));
         }
-        let (rotos, rotos_antes): (Vec<&str>, Vec<&str>) =
-            self.rotos().into_iter().partition(|id| self.ultimo.vistos.contains(*id));
+        let (rotos, rotos_antes): (Vec<&str>, Vec<&str>) = self
+            .rotos()
+            .into_iter()
+            .partition(|id| self.ultimo.vistos.contains(*id));
         let fallan = self.grupos_que_fallan();
         if !rotos.is_empty() {
-            let detalle: Vec<String> =
-                rotos.iter().take(3).map(|id| format!("{id} ({})", corto(&self.casos[*id].motivo, 80))).collect();
+            let detalle: Vec<String> = rotos
+                .iter()
+                .take(3)
+                .map(|id| format!("{id} ({})", corto(&self.casos[*id].motivo, 80)))
+                .collect();
             let mut s = format!(
                 "- Rompiste {} que ya pasaba{}: {}{}.",
                 rotos.len(),
                 if rotos.len() == 1 { "" } else { "n" },
                 detalle.join("; "),
-                if rotos.len() > 3 { format!(" y {} más", rotos.len() - 3) } else { String::new() }
+                if rotos.len() > 3 {
+                    format!(" y {} más", rotos.len() - 3)
+                } else {
+                    String::new()
+                }
             );
             if !self.tocados_desde_mejor.is_empty() {
                 s.push_str(&format!(
                     " Desde el mejor resultado tocaste: {}.",
-                    lista(&self.tocados_desde_mejor.iter().map(String::as_str).collect::<Vec<_>>(), 5)
+                    lista(
+                        &self
+                            .tocados_desde_mejor
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>(),
+                        5
+                    )
                 ));
             }
             s.push_str(" Arréglalos primero, o deja esos archivos como estaban.");
@@ -570,8 +678,11 @@ impl MemoriaMundo {
         } else if let Some(f) = &self.foco
             && let Some((_, casos)) = fallan.get(f)
         {
-            let ej: Vec<String> =
-                casos.iter().take(3).map(|id| format!("{id} ({})", corto(&self.casos[*id].motivo, 80))).collect();
+            let ej: Vec<String> = casos
+                .iter()
+                .take(3)
+                .map(|id| format!("{id} ({})", corto(&self.casos[*id].motivo, 80)))
+                .collect();
             l.push(format!(
                 "- Sigue con {f}, {} caso{}: {}.",
                 casos.len(),
@@ -601,14 +712,24 @@ impl MemoriaMundo {
             .map(|(g, (_, c))| format!("{g} ({})", c.len()))
             .collect();
         if !resto.is_empty() {
-            l.push(format!("- También fallan: {}.", lista(&resto.iter().map(String::as_str).collect::<Vec<_>>(), 6)));
+            l.push(format!(
+                "- También fallan: {}.",
+                lista(&resto.iter().map(String::as_str).collect::<Vec<_>>(), 6)
+            ));
         }
         if self.ultima_recortada {
-            l.push("- Tu última corrida vino recortada; esto es lo que falla según las anteriores.".to_owned());
+            l.push(
+                "- Tu última corrida vino recortada; esto es lo que falla según las anteriores."
+                    .to_owned(),
+            );
         }
         let mut s = l.join("\n");
         if s.len() > AVISO_MAXIMO {
-            let corte = s.char_indices().take_while(|(i, _)| *i < AVISO_MAXIMO).last().map_or(0, |(i, _)| i);
+            let corte = s
+                .char_indices()
+                .take_while(|(i, _)| *i < AVISO_MAXIMO)
+                .last()
+                .map_or(0, |(i, _)| i);
             s.truncate(corte);
             s.push('…');
         }
@@ -654,7 +775,8 @@ fn al_dia(db: &Almacen, tarea: &Tarea, proyecto: &Path) -> Result<MemoriaMundo> 
     let (mut desde, mut m) = match guarda.take() {
         Some((t, cursor, m)) if t == tarea.id => (cursor, m),
         _ => {
-            let mut m = ultima_foto(db, &crate::experiencia::clave_proyecto(proyecto))?.unwrap_or_default();
+            let mut m =
+                ultima_foto(db, &crate::experiencia::clave_proyecto(proyecto))?.unwrap_or_default();
             // Tarea nueva sobre un proyecto conocido: se cuenta dónde quedó.
             m.novedad = !m.casos.is_empty() || m.pasan.is_some();
             (0, m)
@@ -698,6 +820,8 @@ pub fn guardar_al_cerrar(db: &Almacen, tarea: &Tarea, proyecto: &Path) -> Result
 #[derive(Debug, Default)]
 pub struct CuentasPriors {
     pub por_firma: BTreeMap<Firma, (u64, u64)>,
+    /// Los intentos dirigidos de las trazas, en orden (sesión, evento), con su tarea.
+    pub intentos: Vec<(String, Intento)>,
 }
 
 impl CuentasPriors {
@@ -740,6 +864,7 @@ impl CuentasPriors {
             // contar ese foco como intento fallido bajaría la tasa con bloques que no apuntaban ahí.
             for i in m.observar(ev, &plano).into_iter().filter(|i| i.dirigido) {
                 self.sumar(i.firma, i.gano);
+                self.intentos.push((ev.tarea.clone(), i));
             }
         }
         Ok(())
@@ -757,7 +882,12 @@ impl CuentasPriors {
             (lista.len() as u64 == faltan).then(|| {
                 lista
                     .iter()
-                    .filter_map(|x| Some((x[0].as_str()?.to_owned(), x[1].as_str().unwrap_or("").to_owned())))
+                    .filter_map(|x| {
+                        Some((
+                            x[0].as_str()?.to_owned(),
+                            x[1].as_str().unwrap_or("").to_owned(),
+                        ))
+                    })
                     .collect()
             })
         };
@@ -816,25 +946,52 @@ mod pruebas {
 
     #[test]
     fn firma_manda_la_mas_grave() {
-        assert_eq!(Firma::de("salida [], se esperaba ['1']; errores inesperados: ['x']"), Firma::ErrorInesperado);
-        assert_eq!(Firma::de("falta en errores: 'x'; 19 líneas de error: ['Traceback (most…"), Firma::SeCae);
+        assert_eq!(
+            Firma::de("salida [], se esperaba ['1']; errores inesperados: ['x']"),
+            Firma::ErrorInesperado
+        );
+        assert_eq!(
+            Firma::de("falta en errores: 'x'; 19 líneas de error: ['Traceback (most…"),
+            Firma::SeCae
+        );
         assert_eq!(Firma::de("tardó más de 5 s"), Firma::Tiempo);
-        assert_eq!(Firma::de("falta un error en la línea 2; falta un error en la línea 3"), Firma::Sintaxis);
-        assert_eq!(Firma::de("salida ['B.m'], se esperaba ['A.m']"), Firma::SalidaDistinta);
+        assert_eq!(
+            Firma::de("falta un error en la línea 2; falta un error en la línea 3"),
+            Firma::Sintaxis
+        );
+        assert_eq!(
+            Firma::de("salida ['B.m'], se esperaba ['A.m']"),
+            Firma::SalidaDistinta
+        );
         assert_eq!(Firma::de("código 70, se esperaba 65"), Firma::CodigoSalida);
     }
 
     #[test]
     fn lee_alcance_y_recortes() {
-        let c = leer_corrida("python3 tests/correr.py 06 2>&1", "FALLA 06_a/x.pampa: salida []\n11 de 12 casos pasan");
+        let c = leer_corrida(
+            "python3 tests/correr.py 06 2>&1",
+            "FALLA 06_a/x.pampa: salida []\n11 de 12 casos pasan",
+        );
         assert_eq!(c.filtros, vec!["06".to_owned()]);
-        assert!(c.completa && c.cuenta.is_none(), "una etapa no es la cuenta total");
+        assert!(
+            c.completa && c.cuenta.is_none(),
+            "una etapa no es la cuenta total"
+        );
         let c = leer_corrida("python3 tests/correr.py 2>&1 | tail -5", TODAS);
-        assert!(c.filtros.is_empty() && c.completa, "tres FALLA y faltan tres: cuadra");
-        let c = leer_corrida("python3 tests/correr.py 2>&1 | tail -3", TODAS.split_once('\n').unwrap().1);
+        assert!(
+            c.filtros.is_empty() && c.completa,
+            "tres FALLA y faltan tres: cuadra"
+        );
+        let c = leer_corrida(
+            "python3 tests/correr.py 2>&1 | tail -3",
+            TODAS.split_once('\n').unwrap().1,
+        );
         assert!(!c.completa, "se ven dos de las tres");
         assert_eq!(c.cuenta, Some((200, 203)));
-        let c = leer_corrida("cargo test parser", "test parser::a ... ok\ntest parser::b ... FAILED\ntest result: FAILED. 1 passed; 1 failed");
+        let c = leer_corrida(
+            "cargo test parser",
+            "test parser::a ... ok\ntest parser::b ... FAILED\ntest result: FAILED. 1 passed; 1 failed",
+        );
         assert_eq!(c.filtros, vec!["parser".to_owned()]);
         assert_eq!(c.pasan_ids, vec!["parser::a".to_owned()]);
         assert_eq!(c.fallan[0].0, "parser::b");
@@ -858,11 +1015,19 @@ mod pruebas {
             ),
             &p,
         );
-        assert!(intentos.iter().any(|i| i.gano && i.firma == Firma::FaltaError), "{intentos:?}");
+        assert!(
+            intentos
+                .iter()
+                .any(|i| i.gano && i.firma == Firma::FaltaError),
+            "{intentos:?}"
+        );
         assert_eq!(m.rotos(), vec!["05_fun/02_ret.pampa"]);
         assert_eq!(m.mejor, Some((201, 203)));
         let aviso = m.aviso().unwrap();
-        assert!(aviso.contains("Rompiste 1 que ya pasaba: 05_fun/02_ret.pampa"), "{aviso}");
+        assert!(
+            aviso.contains("Rompiste 1 que ya pasaba: 05_fun/02_ret.pampa"),
+            "{aviso}"
+        );
         assert!(aviso.contains("arregló 2"), "{aviso}");
     }
 
@@ -872,12 +1037,21 @@ mod pruebas {
         let mut m = MemoriaMundo::default();
         m.observar(&pruebas("python3 tests/correr.py", TODAS), &p);
         m.observar(&editar("a.py"), &p);
-        m.observar(&pruebas("python3 tests/correr.py | tail -1", "200 de 203 casos pasan"), &p);
+        m.observar(
+            &pruebas(
+                "python3 tests/correr.py | tail -1",
+                "200 de 203 casos pasan",
+            ),
+            &p,
+        );
         assert_eq!(m.casos.values().filter(|k| k.falla).count(), 3);
         assert!(m.aviso().unwrap().contains("vino recortada"));
         // Una etapa sola no toca lo de las otras.
         m.observar(&editar("a.py"), &p);
-        m.observar(&pruebas("python3 tests/correr.py 06", "12 de 12 casos pasan"), &p);
+        m.observar(
+            &pruebas("python3 tests/correr.py 06", "12 de 12 casos pasan"),
+            &p,
+        );
         assert!(!m.casos["06_clausuras/06_orden.pampa"].falla);
         assert!(m.casos["11_dic/09_clave.pampa"].falla);
     }
@@ -898,7 +1072,11 @@ mod pruebas {
             m.observar(&editar("x.py"), &p);
             m.observar(&pruebas("python3 tests/correr.py", salida), &p);
         }
-        assert_eq!(focos.len(), 2, "sin ganar nada, prueba también el otro grupo: {focos:?}");
+        assert_eq!(
+            focos.len(),
+            2,
+            "sin ganar nada, prueba también el otro grupo: {focos:?}"
+        );
         assert!(m.aviso().unwrap().contains("Déjalos para después"));
     }
 
@@ -928,15 +1106,22 @@ mod pruebas {
         let m1 = al_dia(&db, &t1, &proyecto)?;
         assert_eq!(m1.pasan, Some((200, 203)));
         assert!(m1.aviso().is_some(), "la corrida es novedad");
-        assert!(al_dia(&db, &t1, &proyecto)?.aviso().is_none(), "y se cuenta una vez");
+        assert!(
+            al_dia(&db, &t1, &proyecto)?.aviso().is_none(),
+            "y se cuenta una vez"
+        );
         // La foto se guarda a mano aquí (el interruptor está apagado en pruebas).
-        let foto = json!({"proyecto": crate::experiencia::clave_proyecto(&proyecto), "memoria": m1});
+        let foto =
+            json!({"proyecto": crate::experiencia::clave_proyecto(&proyecto), "memoria": m1});
         db.registrar_evento_tarea(&sesion, &t1.id, TIPO_EVENTO, &foto.to_string())?;
         *cache().lock().unwrap() = None;
         let t2 = db.encolar(&sesion, "y", 60, 0, ahora(), ahora() + 600)?;
         let m2 = al_dia(&db, &t2, &proyecto)?;
         assert_eq!(m2.casos, m1.casos);
-        assert!(m2.aviso().unwrap().contains("Pasan 200 de 203"), "la tarea nueva empieza sabiendo dónde quedó");
+        assert!(
+            m2.aviso().unwrap().contains("Pasan 200 de 203"),
+            "la tarea nueva empieza sabiendo dónde quedó"
+        );
         Ok(())
     }
 
@@ -945,10 +1130,19 @@ mod pruebas {
         let salida = "FALLA a/1.pampa: falta en errores: 'x'\nFALLA b/2.pampa: salida [], se esperaba ['1']\n201 de 203 casos pasan";
         let c = leer_corrida("python3 tests/correr.py 2>&1 | tail -5", salida);
         assert!(c.completa, "dos FALLA y la cuenta dice que faltan dos");
-        let c = leer_corrida("python3 tests/correr.py 2>&1 | tail -3", &salida.replacen("200", "199", 1).replace("201 de", "199 de"));
+        let c = leer_corrida(
+            "python3 tests/correr.py 2>&1 | tail -3",
+            &salida.replacen("200", "199", 1).replace("201 de", "199 de"),
+        );
         assert!(!c.completa, "faltan cuatro y se ven dos");
-        let c = leer_corrida("python3 tests/correr.py 06 2>&1 | tail -5", "FALLA 06_x/1.pampa: falta en errores: 'x'\n14 de 15 casos pasan");
-        assert!(c.completa && c.cuenta.is_none(), "la cuenta de un filtro vale para su alcance, no para el proyecto");
+        let c = leer_corrida(
+            "python3 tests/correr.py 06 2>&1 | tail -5",
+            "FALLA 06_x/1.pampa: falta en errores: 'x'\n14 de 15 casos pasan",
+        );
+        assert!(
+            c.completa && c.cuenta.is_none(),
+            "la cuenta de un filtro vale para su alcance, no para el proyecto"
+        );
     }
 
     /// Cuántas corridas de pruebas ve completas la memoria en una traza real y cuántos casos ve arreglarse.
@@ -964,7 +1158,9 @@ mod pruebas {
         let mut st = db.prepare(
             "SELECT contenido FROM eventos WHERE tipo='herramienta' ORDER BY sesion, id",
         )?;
-        let filas = st.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let filas = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         let (mut corridas, mut completas, mut con_cuenta, mut ganados) = (0, 0, 0, 0);
         let (mut avisos, mut largo, mut rompiste, mut frescos) = (0, 0, 0, 0);
         let mut m = MemoriaMundo::default();
@@ -973,7 +1169,9 @@ mod pruebas {
             let v: Value = serde_json::from_str(c)?;
             let comando = v["argumentos"]["comando"].as_str().unwrap_or_default();
             if v["nombre"] == "bash" && crate::contexto::es_comprobacion_pub(comando) {
-                let salida = crate::experiencia::texto_de_comprobacion(v["salida"].as_str().unwrap_or_default());
+                let salida = crate::experiencia::texto_de_comprobacion(
+                    v["salida"].as_str().unwrap_or_default(),
+                );
                 let k = leer_corrida(comando, &salida);
                 if k.reconocida {
                     corridas += 1;
@@ -985,19 +1183,31 @@ mod pruebas {
                         avisos += 1;
                         largo += a.len();
                         if a.contains("Rompiste") && rompiste < 4 && std::env::var("VER").is_ok() {
-                            eprintln!("--- {comando}\n{}\n>>> {a}", salida.lines().take(6).collect::<Vec<_>>().join("\n"));
+                            eprintln!(
+                                "--- {comando}\n{}\n>>> {a}",
+                                salida.lines().take(6).collect::<Vec<_>>().join("\n")
+                            );
                         }
                         rompiste += usize::from(a.contains("Rompiste"));
                         if a.contains("Rompiste") {
-                            let vistos = m.rotos().iter().filter(|id| k.fallan.iter().any(|(x, _)| x == *id)).count();
+                            let vistos = m
+                                .rotos()
+                                .iter()
+                                .filter(|id| k.fallan.iter().any(|(x, _)| x == *id))
+                                .count();
                             frescos += usize::from(vistos == m.rotos().len());
                         }
                     }
                 }
             }
         }
-        eprintln!("corridas {corridas}, completas {completas}, con cuenta del proyecto {con_cuenta}, casos ganados vistos {ganados}");
-        eprintln!("avisos {avisos}, largo medio {} caracteres, con «Rompiste» {rompiste} (todos vistos en esa misma corrida: {frescos})", largo / avisos.max(1));
+        eprintln!(
+            "corridas {corridas}, completas {completas}, con cuenta del proyecto {con_cuenta}, casos ganados vistos {ganados}"
+        );
+        eprintln!(
+            "avisos {avisos}, largo medio {} caracteres, con «Rompiste» {rompiste} (todos vistos en esa misma corrida: {frescos})",
+            largo / avisos.max(1)
+        );
         Ok(())
     }
 
@@ -1005,9 +1215,18 @@ mod pruebas {
     fn el_filtro_de_una_etapa_no_alcanza_casos_de_otra_con_el_mismo_numero() {
         let f = vec!["03".to_owned()];
         assert!(en_alcance("03_variables/05.pampa", &f));
-        assert!(!en_alcance("14_programas/03_bfs.pampa", &f), "esto daba «Rompiste» falsos");
-        assert!(en_alcance("03_variables/05.pampa", &["tests/casos/03_variables".to_owned()]));
-        assert!(en_alcance("03_variables/05.pampa", &["tests/casos/03_variables/05.pampa".to_owned()]));
+        assert!(
+            !en_alcance("14_programas/03_bfs.pampa", &f),
+            "esto daba «Rompiste» falsos"
+        );
+        assert!(en_alcance(
+            "03_variables/05.pampa",
+            &["tests/casos/03_variables".to_owned()]
+        ));
+        assert!(en_alcance(
+            "03_variables/05.pampa",
+            &["tests/casos/03_variables/05.pampa".to_owned()]
+        ));
         assert!(en_alcance("parser::a", &["parser".to_owned()]));
     }
 }

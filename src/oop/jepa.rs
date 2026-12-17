@@ -9,6 +9,11 @@
 //!
 //! Los pesos salen de `scripts/jepa_nucleo_entrenar.py`, entrenado con las señales que exporta este mismo código
 //! ([`super::jepa_trazas`]). Historia de lo que se probó y se quitó (avisos al modelo, ONNX, cabeza por modelo): `docs/mvp.md`.
+//!
+//! Fuentes: LeCun 2022, «A Path Towards Autonomous Machine Intelligence» (predecir en el espacio latente, no en el
+//! de las observaciones); Balestriero & LeCun 2025, «LeJEPA», arXiv 2511.08544 (SIGReg contra el colapso);
+//! Assran et al. 2025, «V-JEPA 2», arXiv 2506.09985. Lo que el harness sabe del proyecto (qué pasa, qué se rompió)
+//! no vive aquí sino en [`super::mundo`].
 
 use super::adaptador_regimen::{EstadoAdaptador, VentanaObservada, softmax};
 use super::adaptador_regimen_v2::AdaptadorV2;

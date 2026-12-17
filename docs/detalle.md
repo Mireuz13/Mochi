@@ -310,9 +310,23 @@ Al reiniciar con el mismo plan, el coordinador continúa la corrida pendiente an
 
 En una corrida en CPU con 57 objetivos sintéticos de entrenamiento y 12 de reserva, el coordinador entrenó una candidata SmolLM2-135M en una época. La candidata acertó 24 de 24 casos directos y 6 de 6 casos del worker, frente a 11 y 0 del modelo base. La siguiente revisión devolvió `sin_novedades`. En un ensayo de interrupción independiente, el coordinador cayó con seis mediciones directas guardadas. Su servidor temporal cerró y la reanudación recuperó las seis mediciones de la corrida original.
 
+## Memoria: de trabajo, episódica y del mundo
+
+Las tres salen del mismo registro (`eventos` en SQLite), cada una con un trabajo distinto ([CoALA](https://arxiv.org/abs/2309.02427)):
+
+| Memoria | Qué guarda | Dónde |
+|---|---|---|
+| De trabajo | El paso en curso: ventana, avisos, rasgos del núcleo y la ventana de 6 pasos de JEPA | `contexto.rs`, `nucleo.rs`, `oop/jepa.rs` |
+| Episódica | Lecciones y experiencias por tarea cerrada, recuperadas por parecido | `experiencia.rs`, `lecciones.rs` |
+| Del mundo | Por proyecto: qué casos pasan, cuáles se rompieron, el mejor resultado y con qué grupo seguir | `oop/mundo.rs` (interruptor `mundo_jepa`) |
+
+La del mundo se deriva del registro como el *memory stream* de [Generative Agents](https://arxiv.org/abs/2304.03442) y se guarda como foto al cerrar cada tarea, para que la siguiente empiece sabiendo dónde quedó. Al modelo le llegan hechos y una acción, nunca una predicción: en [PreVision](https://arxiv.org/abs/2612.04946) pegar al prompt lo que predice un modelo del mundo empeoró al agente. Para elegir el grupo con que seguir usa Thompson con olvido ([Raj & Kalyani 2017](https://arxiv.org/abs/1707.09727)) sobre priors por tipo de falla (`harness-vivo mundo-priors --traza estado.sqlite`, guardados en `assets/mundo-base/priors.json`). Decisiones propias, sin paper: los tipos de falla, el peso `mín(casos, 3)` y avisar primero lo que se rompió.
+
+Medido en la traza L4 de 10 h: el aviso sale en 289 de 446 corridas de pruebas. Contra una regresión logística con el contexto del intento, la creencia que ya usa (prior + grupo) predice mejor en tareas que no vio (log-loss 0,470 contra 0,502; `scripts/medir_cabeza_mundo.py`), así que no hay cabeza aprendida hasta tener más trazas.
+
 ## Diseño y referencias
 
-La evolución de políticas es un eje distinto del ajuste de pesos. OO-Harness agrupa tareas por fallos observados, extiende comportamientos mediante herencia y conserva un catálogo congelado para evaluar la selección con respuestas y calificaciones reservadas. La mejora más transferible a Harness Vivo es enrutar a un especialista ante una señal específica de la ejecución y conservar el perfil base cuando sigue avanzando. Una primera comparación debe fijar Inkling, separar descubrimiento de reserva y medir el coste total de herramientas y decisiones. Las opciones `--exacta` y `--contiene` del worker son criterios visibles de trabajo. Para medir generalización, un evaluador externo debe comparar el resultado terminal con el criterio reservado. [Object-Oriented Harness, §§3.4–3.5 y 5.1](https://arxiv.org/abs/2610.28380v1)
+La evolución de políticas es un eje distinto del ajuste de pesos. OO-Harness agrupa tareas por fallos observados, extiende comportamientos mediante herencia y conserva un catálogo congelado para evaluar la selección con respuestas y calificaciones reservadas. La mejora más transferible a Harness Vivo es enrutar a un especialista ante una señal específica de la ejecución y conservar el perfil base cuando sigue avanzando. Una primera comparación debe fijar el modelo, separar descubrimiento de reserva y medir el coste total de herramientas y decisiones. Las opciones `--exacta` y `--contiene` del worker son criterios visibles de trabajo. Para medir generalización, un evaluador externo debe comparar el resultado terminal con el criterio reservado. [Object-Oriented Harness, §§3.4–3.5 y 5.1](https://arxiv.org/abs/2610.28380v1)
 
 - Los contratos `Motor`, `FabricaMotores`, `Memoria` y `SelectorSistema1` permiten sustituir implementaciones. La composición mantiene un linaje de perfiles persistente y una ventana de trabajo por turno. El diseño toma la distinción entre archivo y memoria de trabajo de [MemGPT](https://arxiv.org/abs/2310.08560) y los hitos de trabajo prolongado de [Anthropic](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents).
 - La carga diferida usa el formato `SKILL.md` de [Agent Skills](https://agentskills.io/specification). La cola usa transacciones y modo WAL de [SQLite](https://www.sqlite.org/wal.html). La fusión usa la API de [PEFT LoRA](https://huggingface.co/docs/peft/en/package_reference/lora).

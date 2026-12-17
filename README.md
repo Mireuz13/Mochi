@@ -53,6 +53,7 @@ Expone `/health` y la API AG-UI (`/api/sesiones/{id}/mensajes`, `/api/tareas`, `
 | `harness-vivo diagnostico [--ultimas N] [--json]` | Salud de RAM/SQLite, anomalías silenciosas («verdes» que fallan), JEPA y memoria. También `GET /api/diagnostico`. |
 | `harness-vivo conductas [--ultimas N] [--json]` | Meta-Caja de Conductas: conductas a **construir** y a **erradicar**, política RL, ventajas GRPO y pares DPO. |
 | `harness-vivo conductas --contrastar <DB>` / `--contrastar-modelos` | Contrasta las conductas a erradicar entre dos LoRAs/modelos (estados: erradicada, en descenso, persistente, empeoró, ausente). |
+| `harness-vivo mundo-priors --traza estado.sqlite` | Priors de la memoria del mundo (`mundo_jepa`) por tipo de falla; `--exportar` deja los intentos para `scripts/medir_cabeza_mundo.py`. |
 | `harness-vivo jepa-repasar --lista bases.txt` | Repasa tareas ya corridas y compara cuánto predice JEPA sola, con el adaptador v1 y con el v2 (`jepa_adaptador_v2`). No corre modelos. |
 | `harness-vivo ciclo-diario` | Mantenimiento SQLite/WAL, compactación int8, informe diario y reentrenamiento JEPA condicionado (timer systemd en `deploy/`). |
 | `scripts/cosechar_lora.py` | Cosecha diaria de correcciones del juez, trayectorias y pares RL/DPO para reentrenar LoRA (filtra datos privados y secretos). |

@@ -2443,14 +2443,15 @@ pub const ENFRIAMIENTO_CONDUCTA: usize = 6;
 /// `paralisis_relectura`, y el error repetido o la edición sin leer son lo que mide `edicion_ciega`. Antes cada
 /// hallazgo apuntaba solo a su conducta `conducta_*`, así que las tres `erradicar_*` (las de más evidencia en las
 /// trazas: 1.262 y 678 apariciones en las últimas 25 tareas de la corrida de 10 h) nunca podían intervenir en vivo.
-fn conductas_candidatas(h: &HallazgoRazonamiento) -> Vec<&str> {
+/// `edita`: el último paso cambia código. Un error repetido al leer o buscar no es una edición a ciegas, así que ahí
+/// manda la conducta general del patrón.
+fn conductas_candidatas(h: &HallazgoRazonamiento, edita: bool) -> Vec<&str> {
     let especifica = match h.modo {
         ModoRazonamiento::BucleCognitivo | ModoRazonamiento::PlanLargoSinAccion => {
             Some("erradicar_paralisis_relectura")
         }
-        ModoRazonamiento::IgnoraErrorPrevio | ModoRazonamiento::EdicionSinEvidencia => {
-            Some("erradicar_edicion_ciega")
-        }
+        ModoRazonamiento::EdicionSinEvidencia => Some("erradicar_edicion_ciega"),
+        ModoRazonamiento::IgnoraErrorPrevio if edita => Some("erradicar_edicion_ciega"),
         _ => None,
     };
     let mut v: Vec<&str> = especifica
@@ -2522,11 +2523,16 @@ pub fn evaluar_intervencion_en_vivo(
             c.editada_por_usuario || c.requiere_intervencion(MIN_TAREAS_PATRON_ESTABLE)
         })
     };
+    let edita = pasos
+        .last()
+        .is_some_and(|p| crate::contexto::cambia_codigo(&p.nombre, &p.argumentos));
     // Cada hallazgo va a la primera conducta activa de las que aprenden de su patrón.
     let hallazgos: Vec<HallazgoRazonamiento> = del_ultimo
         .into_iter()
         .filter_map(|mut h| {
-            let id = conductas_candidatas(&h).into_iter().find(|id| activa(id))?;
+            let id = conductas_candidatas(&h, edita)
+                .into_iter()
+                .find(|id| activa(id))?;
             h.conducta_objetivo = id.to_owned();
             Some(h)
         })
@@ -3255,7 +3261,7 @@ mod pruebas {
             paso_vivo(
                 id,
                 "editar_archivo",
-                json!({}),
+                json!({"ruta": "a.rs", "texto_viejo": "x", "texto_nuevo": "y"}),
                 "ERROR: no encontré el texto",
                 id,
                 "",
@@ -3264,6 +3270,21 @@ mod pruebas {
         let repetida = [falla(1), falla(2)];
         assert!(
             aviso(&repetida).is_some_and(|a| a.starts_with("[conducta:erradicar_edicion_ciega]"))
+        );
+        // El mismo error repetido al leer no es una edición a ciegas.
+        let lee = |id| {
+            paso_vivo(
+                id,
+                "leer_archivo",
+                json!({"ruta": "no.rs"}),
+                "ERROR: no existe",
+                id,
+                "",
+            )
+        };
+        assert!(
+            !aviso(&[lee(1), lee(2)])
+                .is_some_and(|a| a.starts_with("[conducta:erradicar_edicion_ciega]"))
         );
 
         // Enfriamiento: un aviso de conducta hace menos de 6 pasos calla el siguiente.
