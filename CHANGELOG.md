@@ -16,6 +16,7 @@ Versiones internas del harness (la versión del crate sigue en `0.1.0`). Medicio
 - Resumen de un turno cortado: una comprobación con tubería sin señal de éxito en su salida dice «no se ve si pasó» en vez de «pasó». En la corrida del 16-12 un turno cerró diciendo que pasó con 79 casos fallando.
 - Proyecto continuo: `parecido_referencia` daba siempre 0 en Colab, porque la referencia se borra antes de correr sin jaula y se medía contra ella. Ahora se guardan antes las huellas de sus líneas largas y se compara con ellas.
 - Cuaderno de Colab: `SOLO_CONTINUA` corre solo el proyecto continuo con un modelo; el estado en vivo muestra horas, turno y casos que pasan. El espacio de trabajo del proyecto se guarda en Drive tras cada turno.
+- Cuaderno de Colab: al seguir una corrida desde Drive, la celda de estado decía «Todavía no hay corrida» mientras se copiaba lo guardado y dejaba de mirar (visto en la corrida de la A100 del 16-12). Ahora dice que está arrancando y sigue mirando mientras el proceso tenga el candado.
 
 ## N39 — Sandbox portable, contraste sin falsos positivos y sin Inkling
 - Sandbox: `/bin`, `/sbin`, `/lib` y `/lib64` se montan como están en el sistema (antes se suponía el esquema de Arch y en Debian/Ubuntu fallaba `execvp /usr/bin/true`), y se monta `/etc/alternatives` (cc, python3).
