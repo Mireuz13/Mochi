@@ -218,6 +218,24 @@ def git_sha(repo, corto=False) -> str:
     return r.stdout.strip()
 
 
+def equipo() -> str:
+    """La GPU (nombre y memoria) y la RAM del entorno, para saber después en qué máquina corrió."""
+    partes = []
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20)
+        partes += [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with open("/proc/meminfo") as f:
+            kb = int(f.readline().split()[1])
+        partes.append(f"RAM {kb / 2**20:.0f} GiB")
+    except (OSError, ValueError, IndexError):
+        pass
+    return " · ".join(partes) or "desconocido"
+
+
 def sha_remoto(url, rama) -> str:
     r = subprocess.run(["git", "ls-remote", url, f"refs/heads/{rama}"], capture_output=True, text=True, timeout=60)
     return r.stdout.split()[0] if r.returncode == 0 and r.stdout.strip() else ""
@@ -564,7 +582,7 @@ class Corrida:
         self.reanudando = previa is not None
         commits = {"rama": git_sha(self.mochi)}
         self.e = {
-            "inicio": ahora(), "pid": os.getpid(), "ajustes": aj, "commits": commits,
+            "inicio": ahora(), "pid": os.getpid(), "ajustes": aj, "commits": commits, "equipo": equipo(),
             "sello": previa["sello"] if previa else time.strftime("%Y%m%d-%H%M%S") + "-" + commits["rama"][:7],
             "pasos": {n: {"estado": "pendiente"} for n in PASOS}, "orden": list(PASOS),
             "fin": None, "resultado": None, "error": None,
@@ -1404,6 +1422,8 @@ def resumen(como_json=False):
         cab = (f"La corrida se cortó sin terminar{' en «' + NOMBRES[corriendo[0]] + '»' if corriendo else ''}: su proceso ya"
                " no existe. Vuelve a lanzarla y sigue desde lo último guardado.")
     lineas.append(cab)
+    if e.get("equipo"):
+        lineas.append(f"Equipo: {e['equipo']}.")
     if e.get("reanuda"):
         lineas.append(f"Es la continuación número {e['reanuda']['veces']} de la corrida {e['sello']}.")
     lineas.append("")
