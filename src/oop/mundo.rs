@@ -351,7 +351,11 @@ fn leer_corrida(comando: &str, salida: &str) -> Corrida {
     if c.filtros.is_empty() && tramos.len() <= 1 {
         c.cuenta = match cuentas.as_slice() {
             [(p, t)] => Some((*p, *t)),
-            [] if comp.pasan + comp.fallan > 0 => Some((comp.pasan, comp.pasan + comp.fallan)),
+            // Sin línea de cuenta, contar FALLA/ok solo vale si se vio la salida entera: un `| grep FALLA | head -40`
+            // deja 14 FALLA y ningún ok, y eso no es «pasan 0 de 14» (corrida del brazo «mundo», 2026-12-17).
+            [] if c.completa && comp.pasan + comp.fallan > 0 => {
+                Some((comp.pasan, comp.pasan + comp.fallan))
+            }
             _ => None,
         };
     }
@@ -1054,6 +1058,24 @@ mod pruebas {
         );
         assert!(!m.casos["06_clausuras/06_orden.pampa"].falla);
         assert!(m.casos["11_dic/09_clave.pampa"].falla);
+    }
+
+    #[test]
+    fn una_corrida_filtrada_sin_cuenta_no_pisa_el_total() {
+        let p = priors();
+        let mut m = MemoriaMundo::default();
+        m.observar(&pruebas("python3 tests/correr.py", TODAS), &p);
+        let antes = m.pasan;
+        m.observar(&editar("a.py"), &p);
+        m.observar(
+            &pruebas(
+                "python3 tests/correr.py 2>&1 | grep -E \"FALLA|pasan\" | head -40",
+                "FALLA 06_clausuras/06_orden.pampa: salida []\nFALLA 11_dic/09_clave.pampa: salida []",
+            ),
+            &p,
+        );
+        assert_eq!(m.pasan, antes);
+        assert!(!m.aviso().unwrap_or_default().contains("Pasan 0 de 2"));
     }
 
     #[test]
