@@ -286,8 +286,23 @@ fn filtros_de(tramo: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut toks = primera.split_whitespace();
     while let Some(t) = toks.next() {
-        if t == "timeout" {
+        // `timeout 60` y las opciones de `unittest discover` que llevan un valor: carpetas y patrón de archivos, no
+        // filtros de casos. Sin esto, `discover -s tests -t .` dejaba «tests» y «.» como filtros y una corrida
+        // completa que pasaba no borraba las fallas viejas (brazo «mundo», tareas largas, 2026-12-18).
+        if matches!(
+            t,
+            "timeout"
+                | "-s"
+                | "-t"
+                | "-p"
+                | "--start-directory"
+                | "--top-level-directory"
+                | "--pattern"
+        ) {
             toks.next();
+            continue;
+        }
+        if matches!(t, "discover" | "." | "./") {
             continue;
         }
         if t.contains('>') || t.contains('<') || t == "&" {
@@ -1058,6 +1073,36 @@ mod pruebas {
         );
         assert!(!m.casos["06_clausuras/06_orden.pampa"].falla);
         assert!(m.casos["11_dic/09_clave.pampa"].falla);
+    }
+
+    #[test]
+    fn unittest_discover_completo_borra_las_fallas_viejas() {
+        let p = priors();
+        let mut m = MemoriaMundo::default();
+        let falla = "FAIL: test_respeta_el_plazo (tests.test_api.Api.test_respeta_el_plazo)\n\
+                     ----------------------------------------------------------------------\n\
+                     Ran 2 tests in 0.001s\n\nFAILED (failures=1)";
+        m.observar(
+            &pruebas(
+                "python3 -m unittest discover -s tests -t . 2>&1 | tail -20",
+                falla,
+            ),
+            &p,
+        );
+        assert!(m.casos["test_respeta_el_plazo"].falla);
+        m.observar(&editar("servicio/reloj.py"), &p);
+        let ok = "..\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK";
+        m.observar(
+            &pruebas("python3 -m unittest discover -s tests -t .", ok),
+            &p,
+        );
+        assert!(!m.casos["test_respeta_el_plazo"].falla);
+        let aviso = m.aviso().unwrap_or_default();
+        assert!(!aviso.contains("Sigue con"), "{aviso}");
+        assert_eq!(
+            filtros_de("python3 -m unittest discover -s tests -t . -p 'test_*.py'"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
