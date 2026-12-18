@@ -78,6 +78,7 @@ AJUSTES = {
     "rondas_largas": 2,      # 2: la segunda ronda llega con lo que JEPA aprendió en la primera
     "pasos_largas": 30,
     "plazo_largas_s": 600,
+    "horas_largas": 0,       # >0: en el A/B de JEPA los brazos se turnan ronda a ronda hasta estas horas (rondas_largas es el tope)
     "brazos_jepa": {},
     # Proyecto continuo: una sola sesión escribe un intérprete durante horas (scripts/eval_continua.py).
     "correr_continua": False,
@@ -102,7 +103,7 @@ AJUSTES = {
 # Lo que tiene que coincidir para seguir una corrida anterior en vez de empezar otra.
 CLAVES_REANUDAR = ("rama_mochi", "rama_base", "comparar_con_main", "suites_main", "modelo_a", "modelo_b",
                    "correr_ab_pareado", "correr_estres_duro", "correr_ab_jepa", "modelo_jepa", "suites_jepa",
-                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s", "correr_continua",
+                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s", "horas_largas", "correr_continua",
                    "horas_continua", "pasos_continua", "plazo_continua_s", "sin_avance_horas_continua", "brazos_continua")
 
 SUITES = ("ab_pareado", "estres_duro", "jepa_largas", "jepa_estres", "jepa_pareado", "main_estres", "rama_estres",
@@ -916,6 +917,8 @@ class Corrida:
         if nombre.endswith("_largas"):
             args += ["--rondas", str(aj["rondas_largas"]), "--pasos", str(aj["pasos_largas"]),
                      "--plazo", str(aj["plazo_largas_s"])]
+            if nombre == "jepa_largas" and float(aj.get("horas_largas") or 0) > 0:
+                args += ["--horas", str(aj["horas_largas"])]
         if self.sin and drive_montado():
             desmontar_drive()   # Abortar si no se puede: con el modelo sin jaula Drive no puede estar montado
         if self.reanudando:
