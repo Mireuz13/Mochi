@@ -1235,12 +1235,77 @@ def correr(ajustes_ruta, fd_candado=None) -> int:
     return 0 if c.e["resultado"] == "ok" else 1
 
 
+# ---------------------------------------------------------------- plan
+
+# Lo que decide qué corre y cuánto. Se compara con el cuaderno del repositorio: en Colab, los Ajustes salen del cuaderno
+# que está abierto, que puede ser una copia vieja aunque `colab_corrida.py` venga recién bajado de la rama (19-12: el
+# cuaderno armado para Pampa estaba en GitHub y corrieron casi 3 h de tareas largas con los ajustes de antes).
+CLAVES_PLAN = ("correr_continua", "horas_continua", "brazos_continua", "correr_ab_jepa", "suites_jepa", "brazos_jepa",
+               "rondas_largas", "horas_largas", "correr_ab_pareado", "correr_estres_duro", "comparar_con_main")
+VARIABLES_PLAN = ("SOLO_CONTINUA", "SOLO_LARGAS", "HORAS_CONTINUA", "HORAS_LARGAS", "RONDAS_LARGAS")
+CUADERNO = os.path.join("notebooks", "colab_l4_eval_ab.ipynb")
+
+
+def ajustes_del_cuaderno(mochi: str) -> tuple[dict, dict]:
+    """Los ajustes que da el cuaderno de la rama tal como está en el repositorio: corre su celda de Ajustes y la parte
+    de la celda de lanzar que arma AJUSTES_CORRIDA, sin Colab. Devuelve esos ajustes y las variables de la celda."""
+    with open(os.path.join(mochi, CUADERNO), encoding="utf-8") as f:
+        nb = json.load(f)
+    celdas = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    ajustes = next(c for c in celdas if "SOLO_CONTINUA =" in c)
+    lanzar_celda = next(c for c in celdas if "AJUSTES_CORRIDA = {" in c)
+    ns: dict = {"MOCHI": mochi}
+    exec(ajustes, ns)   # noqa: S102 — es el cuaderno de la propia rama
+    exec(lanzar_celda[:lanzar_celda.index('os.makedirs("/content/corrida"')], ns)   # noqa: S102
+    return ns["AJUSTES_CORRIDA"], {k: ns.get(k) for k in VARIABLES_PLAN}
+
+
+def plan_distinto(aj: dict) -> list[str]:
+    """Las claves del plan en que los ajustes recibidos no son los del cuaderno de la rama."""
+    repo, _ = ajustes_del_cuaderno(aj["mochi"])
+    return [k for k in CLAVES_PLAN if json.dumps(aj.get(k), sort_keys=True) != json.dumps(repo.get(k), sort_keys=True)]
+
+
+def describir_plan(aj: dict) -> str:
+    """El plan en una línea, para verlo antes de que pase una hora."""
+    partes = []
+    if aj.get("correr_continua"):
+        partes.append(f"proyecto Pampa, {aj['horas_continua']:g} h por brazo ({', '.join(aj['brazos_continua'])})")
+    if aj.get("correr_ab_jepa"):
+        partes.append(f"A/B de JEPA ({', '.join(aj['suites_jepa'])}; {', '.join(aj['brazos_jepa'])}), hasta "
+                      f"{aj['rondas_largas']} rondas o {aj['horas_largas']:g} h de tareas largas")
+    if aj.get("correr_ab_pareado") or aj.get("correr_estres_duro"):
+        partes.append("A/B entre modelos")
+    if aj.get("comparar_con_main"):
+        partes.append(f"rama contra {aj['rama_base']}")
+    return "Plan: " + ("; ".join(partes) if partes else "nada (todo apagado en Ajustes)") + "."
+
+
 def lanzar(ajustes_ruta) -> int:
     candado = tomar_candado()
     if candado is None:
         print("Ya hay una corrida activa: no lanzo otra.\n")
         print(resumen())
         return 0
+    aj = leer_json(ajustes_ruta) or {}
+    if os.environ.get("MOCHI_PLAN_PROPIO") != "1":
+        try:
+            distinto = plan_distinto(aj)
+            _, variables = ajustes_del_cuaderno(aj["mochi"])
+        except Exception as ex:   # noqa: BLE001 — sin el cuaderno de la rama no hay con qué comparar
+            distinto = []
+            print(f"(No pude comparar con el cuaderno de la rama: {type(ex).__name__}: {ex})")
+        if distinto:
+            candado.close()
+            print("No lancé nada: el cuaderno abierto tiene otro plan que el de la rama "
+                  f"«{aj.get('rama_mochi')}» (difieren: {', '.join(distinto)}).\n"
+                  f"Abierto:  {describir_plan(aj)}\n"
+                  "Ábrelo de nuevo desde GitHub, o deja en Ajustes:\n"
+                  + "\n".join(f"  {k} = {v!r}" for k, v in variables.items()) + "\n"
+                  "y vuelve a correr las celdas. Para correr igual el plan del cuaderno abierto, agrega antes una celda "
+                  "con: %env MOCHI_PLAN_PROPIO=1")
+            return 1
+    print(describir_plan(aj))
     if os.path.isfile(LOG):
         os.replace(LOG, os.path.join(DIR, "corrida-anterior.log"))
     with open(LOG, "w") as log:
