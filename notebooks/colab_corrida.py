@@ -645,7 +645,8 @@ class Corrida:
     def sistema(self):
         log = self.log("sistema")
         if self.aj["apt"]:
-            sh("apt-get -qq update && apt-get -qq install -y bubblewrap sqlite3 cmake ninja-build git-lfs", log)
+            # libsqlite3-dev: rusqlite enlaza la SQLite del sistema (-lsqlite3); sin ella el enlazado falla.
+            sh("apt-get -qq update && apt-get -qq install -y bubblewrap sqlite3 libsqlite3-dev cmake ninja-build git-lfs", log)
         r = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all",
                             "--die-with-parent", "true"], capture_output=True, text=True)
         self.sin = r.returncode != 0
