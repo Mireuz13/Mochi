@@ -200,10 +200,114 @@ fn pudo_cambiar_archivos(nombre: &str, argumentos: &Value) -> bool {
     }
 }
 
+/// Tope de la copia de lecturas retiradas (~10.000 tokens): con la ventana de 32.768 de Qwen deja lugar a la
+/// especificación, las instrucciones y los pasos recientes. Decisión del harness, sin fuente.
+pub(crate) const COPIA_LECTURAS_MAX_BYTES: usize = 36_000;
+
+/// Copia de lo que mostraron las lecturas que la ventana ya retiró, con cada línea una sola vez, desde la última
+/// escritura entre esos pasos. En Pampa (2026-12-17) el modelo leía los casos en combinaciones que se repetían y le
+/// llegaban cortadas al medio, así que nunca los tenía todos a la vista aunque cabían (unos 13.000 tokens): la
+/// repetición de ese turno daba un 31 % de los casos en el pedido. Es la memoria de trabajo de CoALA (Sumers et al.
+/// 2023) armada con el registro, como la interfaz de SWE-agent (Yang et al. 2024) que le muestra al modelo lo justo.
+///
+/// Devuelve el texto (vacío si no hay nada), las líneas que incluye (para que la memoria de relecturas las cuente
+/// como vistas) y cuántas lecturas aportaron. Donde se saltó algo ya incluido queda una línea «…».
+pub(crate) fn copia_de_lecturas(
+    pasos: &[crate::tipos::Evento],
+) -> (String, std::collections::HashSet<String>, usize) {
+    let mut desde = 0;
+    for (i, e) in pasos.iter().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(&e.contenido) else {
+            continue;
+        };
+        if !crate::contexto::es_bloqueo_previo_sin_ejecutar(&v)
+            && pudo_cambiar_archivos(v["nombre"].as_str().unwrap_or_default(), &v["argumentos"])
+        {
+            desde = i + 1;
+        }
+    }
+    // Se compara por tríos de líneas seguidas y no línea a línea: `imprimir x;` o `}` se repiten en casos distintos y
+    // quitarlos desarmaría cada caso. Una línea se omite solo si ya se vio junto con sus vecinas.
+    let mut trios = std::collections::HashSet::<[String; 3]>::new();
+    let mut lineas: Vec<String> = Vec::new();
+    let mut lecturas = 0;
+    for e in &pasos[desde..] {
+        let Ok(v) = serde_json::from_str::<Value>(&e.contenido) else {
+            continue;
+        };
+        if crate::contexto::es_bloqueo_previo_sin_ejecutar(&v)
+            || !es_lectura_de_contenido(v["nombre"].as_str().unwrap_or_default(), &v["argumentos"])
+        {
+            continue;
+        }
+        let texto = v["salida"].as_str().unwrap_or_default();
+        if texto.starts_with(MARCA_RELECTURA) {
+            continue;
+        }
+        let propias: Vec<&str> = texto
+            .lines()
+            .map(|l| {
+                l.split_once('\t')
+                    .filter(|(n, _)| {
+                        let n = n.trim();
+                        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .map_or(l, |(_, resto)| resto)
+                    .trim_end()
+            })
+            .filter(|l| !l.trim_start().starts_with("[… "))
+            .collect();
+        let trio =
+            |k: usize| -> [String; 3] { [0, 1, 2].map(|d| propias[k + d].trim().to_owned()) };
+        let n = propias.len();
+        let vista = |i: usize| -> bool {
+            (i.saturating_sub(2)..=i)
+                .filter(|&k| k + 2 < n)
+                .any(|k| trios.contains(&trio(k)))
+        };
+        let nuevas: Vec<usize> = (0..n).filter(|&i| !vista(i)).collect();
+        for k in 0..n.saturating_sub(2) {
+            trios.insert(trio(k));
+        }
+        if nuevas.is_empty() {
+            continue;
+        }
+        lecturas += 1;
+        let mut anterior: Option<usize> = None;
+        for i in nuevas {
+            if anterior.map_or(i > 0, |a| i > a + 1) {
+                lineas.push("…".to_owned());
+            }
+            lineas.push(propias[i].to_owned());
+            anterior = Some(i);
+        }
+    }
+    // Si no cabe todo, quedan las más nuevas: son las que el modelo pidió último.
+    let mut total = 0;
+    let mut corte = lineas.len();
+    for (i, l) in lineas.iter().enumerate().rev() {
+        total += l.len() + 1;
+        if total > COPIA_LECTURAS_MAX_BYTES {
+            break;
+        }
+        corte = i;
+    }
+    let incluidas = &lineas[corte..];
+    let vistas = incluidas
+        .iter()
+        .filter_map(|l| linea_de_contenido(l))
+        .map(str::to_owned)
+        .collect();
+    (incluidas.join("\n"), vistas, lecturas)
+}
+
 /// Pasos que el modelo todavía tiene en su contexto: los del tramo actual (desde el último hito) que la ventana no
 /// retiró, más los que quedaron fijados al retirar. Sale de la última `decision` del tramo, que guarda dónde empezaba
 /// la ventana; es la misma cuenta que hace `contexto::preparar`, así que una lectura retirada deja de contar como vista.
-fn pasos_a_la_vista(db: &Almacen, tarea: &str) -> Result<std::collections::HashSet<i64>> {
+fn pasos_a_la_vista(
+    db: &Almacen,
+    tarea: &str,
+) -> Result<(std::collections::HashSet<i64>, Vec<crate::tipos::Evento>)> {
     let hito = db
         .recientes_tarea(tarea, "hito", 1)?
         .first()
@@ -217,19 +321,17 @@ fn pasos_a_la_vista(db: &Almacen, tarea: &str) -> Result<std::collections::HashS
         .as_ref()
         .and_then(|v| v["ventana_inicio"].as_u64())
         .unwrap_or(0) as usize;
-    let mut ids: std::collections::HashSet<i64> = db
-        .pasos_tramo(tarea, hito)?
-        .iter()
-        .skip(inicio)
-        .map(|e| e.id)
-        .collect();
+    let mut tramo = db.pasos_tramo(tarea, hito)?;
+    let visibles = tramo.split_off(inicio.min(tramo.len()));
+    let mut ids: std::collections::HashSet<i64> = visibles.iter().map(|e| e.id).collect();
     if let Some(fijados) = decision
         .as_ref()
         .and_then(|v| v["fijados_retiro"].as_array())
     {
         ids.extend(fijados.iter().filter_map(Value::as_i64));
     }
-    Ok(ids)
+    tramo.retain(|e| !ids.contains(&e.id));
+    Ok((ids, tramo))
 }
 
 /// El aviso que reemplaza a `salida` si casi todo su contenido ya se vio en esta tarea desde la última escritura.
@@ -251,7 +353,10 @@ pub(crate) fn nota_relectura(
     }
     // Lo visto desde la última escritura, en orden cronológico (`ultimos_pasos` viene del más nuevo al más viejo).
     let pasos = db.ultimos_pasos(tarea, 256)?;
-    let a_la_vista = pasos_a_la_vista(db, tarea)?;
+    let (a_la_vista, retirados) = pasos_a_la_vista(db, tarea)?;
+    // Lo retirado que va en la copia de lecturas sigue a la vista (ver `copia_de_lecturas`).
+    let (_, en_copia, lecturas_copia) = copia_de_lecturas(&retirados);
+    let mut copia_vigente = true;
     let mut vistas = std::collections::HashSet::<String>::new();
     let mut lecturas = 0usize;
     for e in pasos.iter().rev() {
@@ -265,6 +370,8 @@ pub(crate) fn nota_relectura(
         if pudo_cambiar_archivos(n, a) {
             vistas.clear();
             lecturas = 0;
+            // Una escritura a la vista es posterior a todo lo retirado: la copia ya no dice cómo están los archivos.
+            copia_vigente &= !a_la_vista.contains(&e.id);
             continue;
         }
         if !es_lectura_de_contenido(n, a) {
@@ -285,6 +392,10 @@ pub(crate) fn nota_relectura(
                 .filter_map(linea_de_contenido)
                 .map(str::to_owned),
         );
+    }
+    if copia_vigente && !en_copia.is_empty() {
+        vistas.extend(en_copia);
+        lecturas += lecturas_copia;
     }
     let vista: usize = lineas
         .iter()
@@ -1414,9 +1525,9 @@ mod pruebas {
     }
 
     #[test]
-    fn lo_que_la_ventana_retiro_se_puede_volver_a_leer() -> Result<()> {
-        // Repetición del turno de Pampa (scripts/repeticion): al retirar la ventana los pasos con los volcados, la
-        // memoria seguía diciendo «ya lo leíste» y el modelo se quedaba con un 18 % de los casos a la vista.
+    fn lo_retirado_vuelve_una_vez_en_la_copia_y_cuenta_como_visto() -> Result<()> {
+        // Repetición del turno de Pampa (scripts/repeticion): sin copia, al retirar la ventana los volcados la memoria
+        // seguía diciendo «ya lo leíste» y el modelo quedaba con un 11 % de los casos a la vista.
         let dir = tempdir()?;
         let proyecto = dir.path().join("p");
         std::fs::create_dir_all(&proyecto)?;
@@ -1424,13 +1535,15 @@ mod pruebas {
         let perfil = db.crear_raiz("p", &proyecto, MotorConfig::Demo, 24_000, true, false)?;
         let sesion = db.crear_sesion(&perfil.id, None)?;
         let tarea = db.encolar(&sesion.id, "intérprete", 10, 0, ahora(), ahora() + 3600)?;
-        let casos = (1..=60)
-            .map(|i| format!("imprimir clases_{i} + 1; // imprime: {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let cat = json!({"comando": "cat casos/07/*.pampa"});
-        let leer = |salida: &str| -> Result<()> {
-            let r = json!({"nombre": "bash", "argumentos": cat, "salida": salida});
+        let casos = |etapa: &str| {
+            (1..=40)
+                .map(|i| format!("si {etapa}_{i} > 1 {{\n    imprimir {i}; // imprime: {i}\n}}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (clases, listas) = (casos("clases"), casos("listas"));
+        let paso = |nombre: &str, args: Value, salida: &str| -> Result<()> {
+            let r = json!({"nombre": nombre, "argumentos": args, "salida": salida});
             db.registrar_evento_tarea(&sesion.id, &tarea.id, "herramienta", &r.to_string())?;
             Ok(())
         };
@@ -1439,19 +1552,88 @@ mod pruebas {
             db.registrar_evento_tarea(&sesion.id, &tarea.id, "decision", &d.to_string())?;
             Ok(())
         };
-        leer(&casos)?;
-        leer("ok")?;
-        ventana(0)?;
-        assert!(
-            nota_relectura(&db, &tarea.id, "bash", &cat, &casos)?.is_some(),
-            "sigue a la vista"
+        let cat = |c: &str| json!({"comando": c});
+        paso("bash", cat("cat casos/07/*"), &clases)?;
+        paso(
+            "bash",
+            cat("cat casos/07/* casos/09/*"),
+            &format!("{clases}\n{listas}"),
+        )?;
+        paso("bash", cat("ls"), "SPEC.md")?;
+        ventana(2)?;
+        let (_, retirados) = pasos_a_la_vista(&db, &tarea.id)?;
+        let (copia, vistas, lecturas) = copia_de_lecturas(&retirados);
+        assert_eq!(lecturas, 2, "las dos lecturas aportan");
+        assert_eq!(
+            copia.matches("imprimir 7;").count(),
+            2,
+            "un caso de clases y uno de listas: {copia}"
         );
-        ventana(1)?;
-        assert!(
-            nota_relectura(&db, &tarea.id, "bash", &cat, &casos)?.is_none(),
-            "la ventana retiró la lectura: hay que mostrarla de nuevo"
+        assert_eq!(
+            copia.lines().filter(|l| *l == "}").count(),
+            80,
+            "cada caso conserva su cierre"
         );
+        assert_eq!(
+            copia.matches("si clases_3 > 1").count(),
+            1,
+            "lo releído no se repite"
+        );
+        assert!(vistas.contains("si clases_3 > 1 {"));
+        // Lo que está en la copia sigue a la vista: releerlo se corta.
+        let nota = nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?;
+        assert!(nota.is_some_and(|n| n.starts_with(MARCA_RELECTURA)));
+        // Una escritura a la vista deja vieja la copia: releer pasa entero.
+        paso(
+            "escribir_archivo",
+            json!({"ruta": "pampa/interprete.py", "contenido": "x"}),
+            "ok",
+        )?;
+        assert!(nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn la_copia_de_lecturas_respeta_su_tope_y_se_queda_con_lo_nuevo() {
+        let evento = |id: i64, salida: String| crate::tipos::Evento {
+            id,
+            sesion: "s".into(),
+            tarea: "t".into(),
+            tipo: "herramienta".into(),
+            contenido:
+                json!({"nombre": "bash", "argumentos": {"comando": "cat x"}, "salida": salida})
+                    .to_string(),
+            fecha: 0,
+        };
+        let viejo = (0..2000)
+            .map(|i| format!("línea vieja número {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let nuevo = (0..200)
+            .map(|i| format!("línea nueva número {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (copia, _, _) = copia_de_lecturas(&[evento(1, viejo), evento(2, nuevo)]);
+        assert!(copia.len() <= COPIA_LECTURAS_MAX_BYTES);
+        assert!(copia.ends_with("línea nueva número 199"));
+        assert!(!copia.contains("línea vieja número 0\n"));
+        // Una escritura entre lo retirado deja fuera lo leído antes de ella.
+        let mut escribir = evento(2, "ok".into());
+        escribir.contenido =
+            json!({"nombre": "escribir_archivo", "argumentos": {"ruta": "a.py", "contenido": "x"}, "salida": "ok"})
+                .to_string();
+        let antes = (0..50)
+            .map(|i| format!("antes de escribir {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let despues = (0..50)
+            .map(|i| format!("después de escribir {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (copia, _, lecturas) =
+            copia_de_lecturas(&[evento(1, antes), escribir, evento(3, despues)]);
+        assert_eq!(lecturas, 1);
+        assert!(copia.starts_with("después de escribir 0") && !copia.contains("antes de escribir"));
     }
 
     #[test]

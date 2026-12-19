@@ -1750,6 +1750,19 @@ pub(crate) fn preparar_con_progreso(
         prompt.len() <= limite,
         "objetivo e instrucciones obligatorias exceden el contexto"
     );
+    // «mundo»: lo que mostraron las lecturas retiradas vuelve una sola vez, con su propio tope y fuera del
+    // presupuesto de secciones. Depende solo de los pasos retirados, así que cambia únicamente al retirar un bloque.
+    if modo_nativo && crate::mejoras::activa("mundo_jepa") && !pasos_retirados.is_empty() {
+        let (copia, _, lecturas) = crate::guardias::copia_de_lecturas(&pasos_retirados);
+        if !copia.is_empty() {
+            let etiqueta = format!(
+                "Lo que mostraron {lecturas} lecturas de los pasos retirados, cada línea una vez (desde la última \
+                 escritura; si escribiste ese archivo después, vuelve a leerlo)"
+            );
+            let tope = prompt.len() + etiqueta.len() + copia.len() + 8;
+            prompt.agregar(tope, &etiqueta, &copia);
+        }
+    }
     let bytes = prompt.len();
     Ok(Contexto {
         prompt: prompt.texto,
