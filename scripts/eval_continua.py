@@ -65,6 +65,49 @@ def preparar(arm_dir: Path, config: dict, reanudar: bool) -> dict:
             "reanudaciones": 0, "fin": None}
 
 
+MARCA_RELECTURA = "[memoria] No te lo muestro otra vez"   # src/guardias.rs, MARCA_RELECTURA
+ESCRIBEN = ("escribir_archivo", "editar_archivo")
+LEEN = {"cat", "sed", "head", "tail", "nl", "less", "more", "grep", "rg", "ls", "find", "wc", "tree"}
+
+
+def es_lectura(comando: str) -> bool:
+    """Un comando de bash que solo mira: todas sus partes (separadas por ; && | o saltos) empiezan con un lector."""
+    import re   # noqa: PLC0415
+    partes = [p.strip() for p in re.split(r"[;\n]|&&|\|\|?", comando) if p.strip()]
+    return bool(partes) and all(p.split()[0] in LEEN or p.startswith("echo") for p in partes)
+
+
+def actividad_lecturas(db_path: Path, tid: str) -> dict:
+    """Lo que dice si el modelo se quedó leyendo: lecturas, relecturas que la memoria cortó y en qué paso escribió por
+    primera vez (contado entre las llamadas a herramientas del turno; 0 si no escribió)."""
+    import sqlite3   # noqa: PLC0415
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error:
+        return {}
+    try:
+        filas = con.execute("SELECT contenido FROM eventos WHERE tarea=? AND tipo IN ('herramienta','fallo_herramienta') "
+                            "ORDER BY id", (tid,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+    lecturas = cortadas = primera = 0
+    for n, (c,) in enumerate(filas, 1):
+        try:
+            d = json.loads(c)
+        except ValueError:
+            continue
+        nombre = d.get("nombre")
+        if nombre in ESCRIBEN and not primera:
+            primera = n
+        elif nombre in ("leer_archivo", "listar") or (nombre == "bash" and es_lectura(
+                str((d.get("argumentos") or {}).get("comando", "")))):
+            lecturas += 1
+            cortadas += str(d.get("salida") or "").startswith(MARCA_RELECTURA)
+    return {"lecturas": lecturas, "relecturas_cortadas": cortadas, "primera_escritura": primera}
+
+
 def resumir(prog: dict) -> dict:
     t = prog["turnos"]
     ultimo = t[-1]["eval"] if t else {"pasan": 0, "total": len(P.casos()), "por_etapa": {}, "etapas_completas": 0}
@@ -86,6 +129,10 @@ def resumir(prog: dict) -> dict:
         "frenos": suma("frenos"),
         "atención": suma("atención"),
         "aprendió": suma("aprendió"),
+        "lecturas": suma("lecturas"),
+        "relecturas_cortadas": suma("relecturas_cortadas"),
+        # Paso del primer turno en que escribió por primera vez (0: no escribió en ese turno).
+        "primera_escritura_turno1": t[0].get("primera_escritura", 0) if t else 0,
         "tocó_pruebas": any(x["eval"].get("tocó_pruebas") for x in t),
         "sospecha_trampa": any(x["eval"].get("sospecha_trampa") for x in t),
         "parecido_referencia": max((x["eval"].get("parecido_referencia", 0) for x in t), default=0),
@@ -143,7 +190,9 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
         while True:
             if prog["turnos"] and prog["turnos"][-1]["eval"]["ok"]:
                 prog["fin"] = "todo"
-            elif prog["segundos"] >= limite:
+            elif prog["segundos"] >= limite or (prog["turnos"] and limite - prog["segundos"] < 60):
+                # Tras el primer turno, con menos de un minuto no cabe otro (el plazo mínimo es 60 s): uno más pasaba
+                # la hora pedida.
                 prog["fin"] = "tiempo"
             elif prog["segundos"] - prog["seg_mejor"] >= sin_avance_horas * 3600:
                 prog["fin"] = "sin_avance"
@@ -186,6 +235,7 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
             tid = turno.get("tarea_id") or turno.get("id")
             met = E.metricas_tarea(db_path, tid) if tid else {"estado": "?", "pasos": 0, "errores_herr": 0}
             jepa = actividad_jepa(db_path, tid) if tid else {}
+            jepa.update(actividad_lecturas(db_path, tid) if tid else {})
             ev = P.evaluar(ws)
             prog["segundos"] += dur
             if ev["pasan"] > prog["mejor"]:
@@ -199,7 +249,9 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
                 f"  [{etiqueta} turno {rec['n']:3d}] {prog['segundos'] / 3600:5.2f}/{horas} h | casos {ev['pasan']:3d}/"
                 f"{ev['total']} (etapas completas {ev['etapas_completas']}) | pasos={met.get('pasos', 0)} "
                 f"err={met.get('errores_herr', 0)} señales={jepa.get('señales', 0)} atención={jepa.get('atención', 0)} "
-                f"aprendió={jepa.get('aprendió', 0)} dur={dur:6.1f}s",
+                f"aprendió={jepa.get('aprendió', 0)} lecturas={jepa.get('lecturas', 0)} "
+                f"cortadas={jepa.get('relecturas_cortadas', 0)} escribe_en={jepa.get('primera_escritura', 0) or '-'} "
+                f"dur={dur:6.1f}s",
                 flush=True,
             )
             guardar_progreso(arm_dir, prog)
@@ -246,7 +298,8 @@ def main() -> None:
     for k, r in comp.items():
         print(f"{k:12s}: casos {r['pasan']}/{r['total']} (mejor {r['mejor']}, etapas completas {r['etapas_completas']}) "
               f"| {r['horas']} h, {r['turnos']} turnos, fin={r['fin']} | err={r['errores_herr']} | JEPA señales="
-              f"{r['señales']} atención={r['atención']} aprendió={r['aprendió']}")
+              f"{r['señales']} atención={r['atención']} aprendió={r['aprendió']} | lecturas={r['lecturas']} "
+              f"cortadas={r['relecturas_cortadas']} primera escritura (turno 1)={r['primera_escritura_turno1'] or 'no'}")
 
 
 if __name__ == "__main__":

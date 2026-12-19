@@ -1,7 +1,7 @@
 """Motor falso que repite, en orden, las llamadas que hizo Qwen en el turno 1 del brazo «mundo» del proyecto Pampa
 (2026-12-17): un modelo terco que no lee lo que el harness le contesta. Sirve para ver qué hace cada harness con el
 mismo bucle de lecturas, sin GPU."""
-import json, os, sys, threading
+import json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LLAMADAS = json.load(open(sys.argv[2]))
@@ -41,12 +41,19 @@ class H(BaseHTTPRequestHandler):
                                             "message": {"role": "assistant", "content": "Resumen."}}],
                                "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105}})
         with LOCK:
+            # Opcional: cada tarea nueva (un pedido sin resultados de herramientas) vuelve a empezar el guion, para
+            # correr varios brazos o turnos contra el mismo motor.
+            if os.environ.get("MOTOR_REINICIAR") == "1" and not any(
+                    m.get("role") == "tool" for m in cuerpo.get("messages", [])):
+                N[0] = 0
             i = N[0]
             N[0] += 1
             # Opcional: guarda lo que el harness le habría puesto delante al modelo en cada paso.
             if os.environ.get("MOTOR_REGISTRO"):
                 with open(os.environ["MOTOR_REGISTRO"], "a") as f:
                     f.write(json.dumps({"paso": i, "mensajes": cuerpo.get("messages", [])}, ensure_ascii=False) + "\n")
+        # Opcional: espera antes de cada llamada, para ensayar una corrida con tiempos parecidos a los de Qwen.
+        time.sleep(float(os.environ.get("MOTOR_PAUSA_S", "0")))
         if i < len(LLAMADAS):
             nombre, args = LLAMADAS[i]["nombre"], LLAMADAS[i]["argumentos"]
         else:

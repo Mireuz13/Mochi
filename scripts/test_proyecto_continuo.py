@@ -253,6 +253,13 @@ class Bucle(unittest.TestCase):
         self.assertGreater(r["turnos"], 9)
         self.assertAlmostEqual(r["curva"][-1][0] - r["curva"][8][0], 3.0, delta=0.5)
 
+    def test_la_corrida_corta_no_suma_un_turno_de_un_minuto_al_final(self):
+        # Ensayo del 19-12 con el motor falso: 1634 s + 165 s dejaban 0,7 s y se corría otro turno de 60 s.
+        self.casos = [0]
+        self.duraciones = [1634, 165.3, 60]
+        r = self.correr(horas=0.5)
+        self.assertEqual((r["fin"], r["turnos"]), ("tiempo", 2))
+
     def test_se_acaban_las_horas(self):
         self.casos = list(range(1, 100))
         self.duraciones = [1800]

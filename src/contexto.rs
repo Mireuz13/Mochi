@@ -695,6 +695,8 @@ pub(crate) fn preparar_con_progreso(
     let mut pasos_nativos = Vec::new();
     let mut ids_pasos_nativos = HashSet::new();
     let mut pasos_retirados = Vec::new();
+    // Pasos del tramo que siguen en la ventana: la copia de lecturas deja fuera lo que se escribió en ellos.
+    let mut visibles_tramo: Vec<crate::tipos::Evento> = Vec::new();
     let mut ventana_inicio = 0;
     let mut fijados_retiro: Vec<i64> = Vec::new();
     let mut atencion_jepa: Option<(&'static str, &'static str)> = None;
@@ -808,6 +810,7 @@ pub(crate) fn preparar_con_progreso(
                 }
                 pasos_retirados.push(evento);
             } else if let Some(mut paso) = evento_a_paso_nativo(&evento) {
+                visibles_tramo.push(evento.clone());
                 vincular_decision(&mut paso);
                 ids_pasos_nativos.insert(id);
                 pasos_nativos.push(paso);
@@ -1753,14 +1756,16 @@ pub(crate) fn preparar_con_progreso(
     // «mundo»: lo que mostraron las lecturas retiradas vuelve una sola vez, con su propio tope y fuera del
     // presupuesto de secciones. Depende solo de los pasos retirados, así que cambia únicamente al retirar un bloque.
     if modo_nativo && crate::mejoras::activa("mundo_jepa") && !pasos_retirados.is_empty() {
-        let (copia, _, lecturas) = crate::guardias::copia_de_lecturas(&pasos_retirados);
+        let (copia, _, lecturas) =
+            crate::guardias::copia_de_lecturas(&pasos_retirados, &visibles_tramo);
         if !copia.is_empty() {
             let etiqueta = format!(
                 "Lo que mostraron {lecturas} lecturas de los pasos retirados, cada línea una vez (desde la última \
                  escritura; si escribiste ese archivo después, vuelve a leerlo)"
             );
             let tope = prompt.len() + etiqueta.len() + copia.len() + 8;
-            prompt.agregar(tope, &etiqueta, &copia);
+            // Opcional: si con la ventana del modelo no cabe, `ajustar` la retira antes de fallar el turno.
+            prompt.agregar_opcional(Prioridad::Lectura, tope, &etiqueta, &copia);
         }
     }
     let bytes = prompt.len();

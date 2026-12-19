@@ -1039,7 +1039,11 @@ def escribir_tabla_brazos(e) -> int:
                     fila.update({"ok": f"{r['pasan']}/{r['total']}", "errores_herr": r["errores_herr"],
                                  "horas": r["horas"], "turnos": r["turnos"], "etapas_completas": r["etapas_completas"],
                                  "fin": r["fin"], "tocó_pruebas": r["tocó_pruebas"],
-                                 "parecido_referencia": r.get("parecido_referencia", 0)})
+                                 "parecido_referencia": r.get("parecido_referencia", 0),
+                                 # Lo que dice si se quedó leyendo (scripts/eval_continua.py, actividad_lecturas).
+                                 "lecturas": r.get("lecturas", ""),
+                                 "relecturas_cortadas": r.get("relecturas_cortadas", ""),
+                                 "primera_escritura_turno1": r.get("primera_escritura_turno1", "")})
                 elif sub == "ab_largas":
                     fila.update({"ok": f"{r['ok']}/{r['n']}", "errores_herr": r["errores_herr"],
                                  "raz_tok": r["raz_tok_medio"], "dur_s": r["duracion_media_s"],

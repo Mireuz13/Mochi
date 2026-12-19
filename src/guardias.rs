@@ -204,8 +204,8 @@ fn pudo_cambiar_archivos(nombre: &str, argumentos: &Value) -> bool {
 /// especificación, las instrucciones y los pasos recientes. Decisión del harness, sin fuente.
 pub(crate) const COPIA_LECTURAS_MAX_BYTES: usize = 36_000;
 
-/// Copia de lo que mostraron las lecturas que la ventana ya retiró, con cada línea una sola vez, desde la última
-/// escritura entre esos pasos. En Pampa (2026-12-17) el modelo leía los casos en combinaciones que se repetían y le
+/// Copia de lo que mostraron las lecturas que la ventana ya retiró, con cada línea una sola vez, salvo las de
+/// archivos (o carpetas) que se escribieron después, entre esos pasos o en `posteriores` (los que siguen a la vista). En Pampa (2026-12-17) el modelo leía los casos en combinaciones que se repetían y le
 /// llegaban cortadas al medio, así que nunca los tenía todos a la vista aunque cabían (unos 13.000 tokens): la
 /// repetición de ese turno daba un 31 % de los casos en el pedido. Es la memoria de trabajo de CoALA (Sumers et al.
 /// 2023) armada con el registro, como la interfaz de SWE-agent (Yang et al. 2024) que le muestra al modelo lo justo.
@@ -214,32 +214,64 @@ pub(crate) const COPIA_LECTURAS_MAX_BYTES: usize = 36_000;
 /// como vistas) y cuántas lecturas aportaron. Donde se saltó algo ya incluido queda una línea «…».
 pub(crate) fn copia_de_lecturas(
     pasos: &[crate::tipos::Evento],
+    posteriores: &[crate::tipos::Evento],
 ) -> (String, std::collections::HashSet<String>, usize) {
-    let mut desde = 0;
-    for (i, e) in pasos.iter().enumerate() {
-        let Ok(v) = serde_json::from_str::<Value>(&e.contenido) else {
-            continue;
-        };
-        if !crate::contexto::es_bloqueo_previo_sin_ejecutar(&v)
-            && pudo_cambiar_archivos(v["nombre"].as_str().unwrap_or_default(), &v["argumentos"])
-        {
-            desde = i + 1;
+    let registro = |e: &crate::tipos::Evento| {
+        serde_json::from_str::<Value>(&e.contenido)
+            .ok()
+            .filter(|v| !crate::contexto::es_bloqueo_previo_sin_ejecutar(v))
+    };
+    // Lo escrito después de cada lectura: las rutas conocidas (escribir/editar) y si hubo un bash que pudo cambiar
+    // cualquier cosa. Una lectura queda fuera si después se escribió lo que leyó; los casos de prueba siguen aunque el
+    // modelo ya haya empezado a escribir su código.
+    let todos: Vec<Value> = pasos
+        .iter()
+        .chain(posteriores)
+        .filter_map(registro)
+        .collect();
+    let mut rutas_despues: Vec<std::collections::HashSet<String>> =
+        vec![Default::default(); todos.len() + 1];
+    let mut cualquiera_despues = vec![false; todos.len() + 1];
+    for (k, v) in todos.iter().enumerate().rev() {
+        rutas_despues[k] = rutas_despues[k + 1].clone();
+        cualquiera_despues[k] = cualquiera_despues[k + 1];
+        let (n, a) = (v["nombre"].as_str().unwrap_or_default(), &v["argumentos"]);
+        if pudo_cambiar_archivos(n, a) {
+            match a["ruta"].as_str() {
+                Some(r) if matches!(n, "escribir_archivo" | "editar_archivo") => {
+                    rutas_despues[k].insert(r.trim_start_matches("./").to_owned());
+                }
+                _ => cualquiera_despues[k] = true,
+            }
         }
     }
+    let leyo_lo_escrito = |a: &Value, escritas: &std::collections::HashSet<String>| {
+        let objeto = a["ruta"]
+            .as_str()
+            .or(a["comando"].as_str())
+            .unwrap_or_default();
+        escritas.iter().any(|r| {
+            let carpeta = r.rsplit_once('/').map(|(c, _)| format!("{c}/"));
+            objeto.contains(r.as_str()) || carpeta.is_some_and(|c| objeto.contains(&c))
+        })
+    };
+    let lecturas_validas: Vec<&Value> = todos[..pasos.iter().filter_map(registro).count()]
+        .iter()
+        .enumerate()
+        .filter(|(k, v)| {
+            es_lectura_de_contenido(v["nombre"].as_str().unwrap_or_default(), &v["argumentos"])
+                && !cualquiera_despues[k + 1]
+                && !leyo_lo_escrito(&v["argumentos"], &rutas_despues[k + 1])
+        })
+        .map(|(_, v)| v)
+        .collect();
     // Se compara por tríos de líneas seguidas y no línea a línea: `imprimir x;` o `}` se repiten en casos distintos y
     // quitarlos desarmaría cada caso. Una línea se omite solo si ya se vio junto con sus vecinas.
     let mut trios = std::collections::HashSet::<[String; 3]>::new();
     let mut lineas: Vec<String> = Vec::new();
     let mut lecturas = 0;
-    for e in &pasos[desde..] {
-        let Ok(v) = serde_json::from_str::<Value>(&e.contenido) else {
-            continue;
-        };
-        if crate::contexto::es_bloqueo_previo_sin_ejecutar(&v)
-            || !es_lectura_de_contenido(v["nombre"].as_str().unwrap_or_default(), &v["argumentos"])
-        {
-            continue;
-        }
+    let mut cortas = std::collections::HashSet::<String>::new();
+    for v in lecturas_validas {
         let texto = v["salida"].as_str().unwrap_or_default();
         if texto.starts_with(MARCA_RELECTURA) {
             continue;
@@ -260,6 +292,10 @@ pub(crate) fn copia_de_lecturas(
         let trio =
             |k: usize| -> [String; 3] { [0, 1, 2].map(|d| propias[k + d].trim().to_owned()) };
         let n = propias.len();
+        // Una salida de menos de tres líneas (un `ls`, un `wc`) se compara entera.
+        if n < 3 && !cortas.insert(propias.join("\n")) {
+            continue;
+        }
         let vista = |i: usize| -> bool {
             (i.saturating_sub(2)..=i)
                 .filter(|&k| k + 2 < n)
@@ -307,7 +343,11 @@ pub(crate) fn copia_de_lecturas(
 fn pasos_a_la_vista(
     db: &Almacen,
     tarea: &str,
-) -> Result<(std::collections::HashSet<i64>, Vec<crate::tipos::Evento>)> {
+) -> Result<(
+    std::collections::HashSet<i64>,
+    Vec<crate::tipos::Evento>,
+    Vec<crate::tipos::Evento>,
+)> {
     let hito = db
         .recientes_tarea(tarea, "hito", 1)?
         .first()
@@ -331,7 +371,7 @@ fn pasos_a_la_vista(
         ids.extend(fijados.iter().filter_map(Value::as_i64));
     }
     tramo.retain(|e| !ids.contains(&e.id));
-    Ok((ids, tramo))
+    Ok((ids, tramo, visibles))
 }
 
 /// El aviso que reemplaza a `salida` si casi todo su contenido ya se vio en esta tarea desde la última escritura.
@@ -353,10 +393,9 @@ pub(crate) fn nota_relectura(
     }
     // Lo visto desde la última escritura, en orden cronológico (`ultimos_pasos` viene del más nuevo al más viejo).
     let pasos = db.ultimos_pasos(tarea, 256)?;
-    let (a_la_vista, retirados) = pasos_a_la_vista(db, tarea)?;
+    let (a_la_vista, retirados, visibles) = pasos_a_la_vista(db, tarea)?;
     // Lo retirado que va en la copia de lecturas sigue a la vista (ver `copia_de_lecturas`).
-    let (_, en_copia, lecturas_copia) = copia_de_lecturas(&retirados);
-    let mut copia_vigente = true;
+    let (_, en_copia, lecturas_copia) = copia_de_lecturas(&retirados, &visibles);
     let mut vistas = std::collections::HashSet::<String>::new();
     let mut lecturas = 0usize;
     for e in pasos.iter().rev() {
@@ -370,8 +409,6 @@ pub(crate) fn nota_relectura(
         if pudo_cambiar_archivos(n, a) {
             vistas.clear();
             lecturas = 0;
-            // Una escritura a la vista es posterior a todo lo retirado: la copia ya no dice cómo están los archivos.
-            copia_vigente &= !a_la_vista.contains(&e.id);
             continue;
         }
         if !es_lectura_de_contenido(n, a) {
@@ -393,7 +430,8 @@ pub(crate) fn nota_relectura(
                 .map(str::to_owned),
         );
     }
-    if copia_vigente && !en_copia.is_empty() {
+    // La copia ya deja fuera lo que se escribió después, y va en el pedido: lo que trae está a la vista.
+    if !en_copia.is_empty() {
         vistas.extend(en_copia);
         lecturas += lecturas_copia;
     }
@@ -1561,8 +1599,8 @@ mod pruebas {
         )?;
         paso("bash", cat("ls"), "SPEC.md")?;
         ventana(2)?;
-        let (_, retirados) = pasos_a_la_vista(&db, &tarea.id)?;
-        let (copia, vistas, lecturas) = copia_de_lecturas(&retirados);
+        let (_, retirados, visibles) = pasos_a_la_vista(&db, &tarea.id)?;
+        let (copia, vistas, lecturas) = copia_de_lecturas(&retirados, &visibles);
         assert_eq!(lecturas, 2, "las dos lecturas aportan");
         assert_eq!(
             copia.matches("imprimir 7;").count(),
@@ -1583,10 +1621,17 @@ mod pruebas {
         // Lo que está en la copia sigue a la vista: releerlo se corta.
         let nota = nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?;
         assert!(nota.is_some_and(|n| n.starts_with(MARCA_RELECTURA)));
-        // Una escritura a la vista deja vieja la copia: releer pasa entero.
+        // Escribir su propio código no saca los casos de la copia: releerlos se sigue cortando.
         paso(
             "escribir_archivo",
             json!({"ruta": "pampa/interprete.py", "contenido": "x"}),
+            "ok",
+        )?;
+        assert!(nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?.is_some());
+        // Escribir en una carpeta que se leyó deja fuera esa lectura: releerla pasa entera.
+        paso(
+            "escribir_archivo",
+            json!({"ruta": "casos/09/nuevo.pampa", "contenido": "x"}),
             "ok",
         )?;
         assert!(nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?.is_none());
@@ -1613,27 +1658,42 @@ mod pruebas {
             .map(|i| format!("línea nueva número {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let (copia, _, _) = copia_de_lecturas(&[evento(1, viejo), evento(2, nuevo)]);
+        let (copia, _, _) = copia_de_lecturas(&[evento(1, viejo), evento(2, nuevo)], &[]);
         assert!(copia.len() <= COPIA_LECTURAS_MAX_BYTES);
         assert!(copia.ends_with("línea nueva número 199"));
         assert!(!copia.contains("línea vieja número 0\n"));
-        // Una escritura entre lo retirado deja fuera lo leído antes de ella.
-        let mut escribir = evento(2, "ok".into());
+        // Una escritura deja fuera las lecturas anteriores de ese archivo, y solo esas.
+        let leer = |id: i64, comando: &str, salida: String| {
+            let mut e = evento(id, String::new());
+            e.contenido =
+                json!({"nombre": "bash", "argumentos": {"comando": comando}, "salida": salida})
+                    .to_string();
+            e
+        };
+        let texto = |etiqueta: &str| {
+            (0..50)
+                .map(|i| format!("{etiqueta} {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut escribir = evento(3, "ok".into());
         escribir.contenido =
-            json!({"nombre": "escribir_archivo", "argumentos": {"ruta": "a.py", "contenido": "x"}, "salida": "ok"})
+            json!({"nombre": "escribir_archivo", "argumentos": {"ruta": "datos/a.txt", "contenido": "x"}, "salida": "ok"})
                 .to_string();
-        let antes = (0..50)
-            .map(|i| format!("antes de escribir {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let despues = (0..50)
-            .map(|i| format!("después de escribir {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (copia, _, lecturas) =
-            copia_de_lecturas(&[evento(1, antes), escribir, evento(3, despues)]);
+        let pasos = [
+            leer(1, "cat datos/a.txt", texto("viejo a")),
+            leer(2, "cat casos/b.pampa", texto("caso b")),
+            escribir,
+        ];
+        let (copia, _, lecturas) = copia_de_lecturas(&pasos, &[]);
         assert_eq!(lecturas, 1);
-        assert!(copia.starts_with("después de escribir 0") && !copia.contains("antes de escribir"));
+        assert!(copia.starts_with("caso b 0") && !copia.contains("viejo a"));
+        // Un bash que pudo cambiar cualquier cosa, aunque esté a la vista, deja fuera todo lo anterior.
+        let mut borrar = evento(4, "ok".into());
+        borrar.contenido =
+            json!({"nombre": "bash", "argumentos": {"comando": "rm -rf casos"}, "salida": ""})
+                .to_string();
+        assert!(copia_de_lecturas(&pasos, &[borrar]).0.is_empty());
     }
 
     #[test]
