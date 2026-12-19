@@ -200,6 +200,38 @@ fn pudo_cambiar_archivos(nombre: &str, argumentos: &Value) -> bool {
     }
 }
 
+/// Pasos que el modelo todavía tiene en su contexto: los del tramo actual (desde el último hito) que la ventana no
+/// retiró, más los que quedaron fijados al retirar. Sale de la última `decision` del tramo, que guarda dónde empezaba
+/// la ventana; es la misma cuenta que hace `contexto::preparar`, así que una lectura retirada deja de contar como vista.
+fn pasos_a_la_vista(db: &Almacen, tarea: &str) -> Result<std::collections::HashSet<i64>> {
+    let hito = db
+        .recientes_tarea(tarea, "hito", 1)?
+        .first()
+        .map_or(0, |e| e.id);
+    let decision = db
+        .recientes_tarea(tarea, "decision", 1)?
+        .into_iter()
+        .find(|e| e.id > hito)
+        .and_then(|e| serde_json::from_str::<Value>(&e.contenido).ok());
+    let inicio = decision
+        .as_ref()
+        .and_then(|v| v["ventana_inicio"].as_u64())
+        .unwrap_or(0) as usize;
+    let mut ids: std::collections::HashSet<i64> = db
+        .pasos_tramo(tarea, hito)?
+        .iter()
+        .skip(inicio)
+        .map(|e| e.id)
+        .collect();
+    if let Some(fijados) = decision
+        .as_ref()
+        .and_then(|v| v["fijados_retiro"].as_array())
+    {
+        ids.extend(fijados.iter().filter_map(Value::as_i64));
+    }
+    Ok(ids)
+}
+
 /// El aviso que reemplaza a `salida` si casi todo su contenido ya se vio en esta tarea desde la última escritura.
 pub(crate) fn nota_relectura(
     db: &Almacen,
@@ -219,6 +251,7 @@ pub(crate) fn nota_relectura(
     }
     // Lo visto desde la última escritura, en orden cronológico (`ultimos_pasos` viene del más nuevo al más viejo).
     let pasos = db.ultimos_pasos(tarea, 256)?;
+    let a_la_vista = pasos_a_la_vista(db, tarea)?;
     let mut vistas = std::collections::HashSet::<String>::new();
     let mut lecturas = 0usize;
     for e in pasos.iter().rev() {
@@ -241,7 +274,8 @@ pub(crate) fn nota_relectura(
             .as_str()
             .or(v["error"].as_str())
             .unwrap_or_default();
-        if texto.starts_with(MARCA_RELECTURA) {
+        // Lo que la ventana ya retiró no lo tiene delante: decirle «ya lo leíste» lo dejaría sin el contenido.
+        if texto.starts_with(MARCA_RELECTURA) || !a_la_vista.contains(&e.id) {
             continue;
         }
         lecturas += 1;
@@ -1375,6 +1409,47 @@ mod pruebas {
                 &numerada
             )?
             .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lo_que_la_ventana_retiro_se_puede_volver_a_leer() -> Result<()> {
+        // Repetición del turno de Pampa (scripts/repeticion): al retirar la ventana los pasos con los volcados, la
+        // memoria seguía diciendo «ya lo leíste» y el modelo se quedaba con un 18 % de los casos a la vista.
+        let dir = tempdir()?;
+        let proyecto = dir.path().join("p");
+        std::fs::create_dir_all(&proyecto)?;
+        let db = Almacen::abrir(&dir.path().join("estado.sqlite"))?;
+        let perfil = db.crear_raiz("p", &proyecto, MotorConfig::Demo, 24_000, true, false)?;
+        let sesion = db.crear_sesion(&perfil.id, None)?;
+        let tarea = db.encolar(&sesion.id, "intérprete", 10, 0, ahora(), ahora() + 3600)?;
+        let casos = (1..=60)
+            .map(|i| format!("imprimir clases_{i} + 1; // imprime: {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let cat = json!({"comando": "cat casos/07/*.pampa"});
+        let leer = |salida: &str| -> Result<()> {
+            let r = json!({"nombre": "bash", "argumentos": cat, "salida": salida});
+            db.registrar_evento_tarea(&sesion.id, &tarea.id, "herramienta", &r.to_string())?;
+            Ok(())
+        };
+        let ventana = |inicio: u64| -> Result<()> {
+            let d = json!({"ventana_inicio": inicio});
+            db.registrar_evento_tarea(&sesion.id, &tarea.id, "decision", &d.to_string())?;
+            Ok(())
+        };
+        leer(&casos)?;
+        leer("ok")?;
+        ventana(0)?;
+        assert!(
+            nota_relectura(&db, &tarea.id, "bash", &cat, &casos)?.is_some(),
+            "sigue a la vista"
+        );
+        ventana(1)?;
+        assert!(
+            nota_relectura(&db, &tarea.id, "bash", &cat, &casos)?.is_none(),
+            "la ventana retiró la lectura: hay que mostrarla de nuevo"
         );
         Ok(())
     }

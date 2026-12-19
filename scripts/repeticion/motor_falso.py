@@ -1,7 +1,7 @@
 """Motor falso que repite, en orden, las llamadas que hizo Qwen en el turno 1 del brazo «mundo» del proyecto Pampa
 (2026-12-17): un modelo terco que no lee lo que el harness le contesta. Sirve para ver qué hace cada harness con el
 mismo bucle de lecturas, sin GPU."""
-import json, sys, threading
+import json, os, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LLAMADAS = json.load(open(sys.argv[2]))
@@ -24,12 +24,17 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/health"):
             return self._json({"loaded": True, "model": "falso", "status": "ok"})
-        return self._json({"data": [{"id": "falso"}]})
+        # La misma ventana que tenía Qwen en la corrida grabada (32.768 tokens), para que el harness retire igual.
+        if self.path.startswith("/props"):
+            return self._json({"default_generation_settings": {"n_ctx": 32768}})
+        return self._json({"data": [{"id": "falso", "meta": {"n_ctx": 32768}}]})
 
     def do_POST(self):
         cuerpo = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         if self.path.startswith("/api/models/load"):
             return self._json({"ok": True})
+        if self.path.startswith("/v1/messages/count_tokens"):
+            return self._json({"input_tokens": len(json.dumps(cuerpo, ensure_ascii=False)) * 2 // 7})
         if not cuerpo.get("tools"):
             # Pedidos sin herramientas (resúmenes del harness): no avanzan el guion.
             return self._json({"choices": [{"index": 0, "finish_reason": "stop",
@@ -38,12 +43,19 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             i = N[0]
             N[0] += 1
+            # Opcional: guarda lo que el harness le habría puesto delante al modelo en cada paso.
+            if os.environ.get("MOTOR_REGISTRO"):
+                with open(os.environ["MOTOR_REGISTRO"], "a") as f:
+                    f.write(json.dumps({"paso": i, "mensajes": cuerpo.get("messages", [])}, ensure_ascii=False) + "\n")
         if i < len(LLAMADAS):
             nombre, args = LLAMADAS[i]["nombre"], LLAMADAS[i]["argumentos"]
         else:
             nombre, args = "finalizar", {"respuesta": "Fin del guion."}
         llamada = {"id": f"c{i}", "type": "function", "function": {"name": nombre, "arguments": json.dumps(args)}}
-        uso = {"prompt_tokens": 1000, "completion_tokens": 40, "total_tokens": 1040}
+        # Tokens de entrada estimados del largo real del pedido (~3,5 caracteres por token), para que la ventana del
+        # harness retire pasos como lo haría con el modelo de verdad.
+        entrada = len(json.dumps(cuerpo.get("messages", []), ensure_ascii=False)) * 2 // 7
+        uso = {"prompt_tokens": entrada, "completion_tokens": 40, "total_tokens": entrada + 40}
         if cuerpo.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

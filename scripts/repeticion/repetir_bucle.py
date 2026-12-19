@@ -4,7 +4,8 @@ y compara qué le devuelve cada harness.
 El motor falso (motor_falso.py) responde, en orden, las 61 llamadas grabadas en bucle_pampa_turno1.json, sin mirar
 lo que el harness le contesta. Así los dos brazos reciben exactamente las mismas llamadas, y lo único que cambia es
 lo que el harness le habría puesto delante al modelo. Mide cuántas lecturas reemplazó la memoria de relecturas
-(guardias.rs, GuardiaRelectura) y cuántos bytes de salida de lecturas recibió el modelo.
+(guardias.rs, GuardiaRelectura), cuántos bytes de salida de lecturas recibió el modelo y, paso a paso, qué parte de
+los casos de Pampa tenía delante (lo que quedaba en su ventana de 32.768 tokens, la de la corrida grabada).
 
 No mide si un modelo real deja de leer y escribe código: un motor que repite un guion no reacciona a nada.
 
@@ -24,6 +25,26 @@ def puerto_libre():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def lineas(textos):
+    return {l.strip() for t in textos for l in t.splitlines() if len(l.strip()) >= 4}
+
+
+CASOS = lineas(p.read_text(encoding="utf-8") for p in (SCRIPTS / "proyecto_pampa/casos").glob("*/*.pampa"))
+
+
+def casos_a_la_vista(registro):
+    """Parte de las líneas de los casos que estaba en el pedido al modelo, en promedio sobre los pasos."""
+    partes = []
+    for fila in registro.read_text(encoding="utf-8").splitlines():
+        texto = "\n".join(m["content"] if isinstance(m.get("content"), str) else json.dumps(m.get("content"))
+                          for m in json.loads(fila)["mensajes"])
+        # leer_archivo numera las líneas («   12\t...»): se compara sin el número.
+        vistas = {l.split("\t", 1)[1].strip() if "\t" in l and l.split("\t", 1)[0].strip().isdigit() else l.strip()
+                  for l in texto.splitlines()}
+        partes.append(len(CASOS & vistas) / len(CASOS))
+    return round(sum(partes) / len(partes), 2) if partes else 0.0
 
 
 def medir(db):
@@ -53,8 +74,9 @@ def main():
     res = {}
     for etiqueta, activar in BRAZOS:
         puerto = puerto_libre()
+        registro = salida / f"pedidos_{etiqueta}.jsonl"
         motor = subprocess.Popen([sys.executable, str(AQUI / "motor_falso.py"), str(puerto),
-                                  str(AQUI / "bucle_pampa_turno1.json")])
+                                  str(AQUI / "bucle_pampa_turno1.json")], env=dict(os.environ, MOTOR_REGISTRO=str(registro)))
         time.sleep(1)
         try:
             env = dict(os.environ, HARNESS_VIVO_BIN=binario, HARNESS_VIVO_EVAL_MOTOR=f"http://127.0.0.1:{puerto}",
@@ -66,6 +88,7 @@ def main():
         finally:
             motor.kill()
         res[etiqueta] = medir(salida / "ab_continua" / etiqueta / "estado.sqlite")
+        res[etiqueta]["casos_a_la_vista"] = casos_a_la_vista(registro)
         print(f"{etiqueta:6}: {res[etiqueta]}")
     return res
 
