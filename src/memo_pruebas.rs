@@ -179,6 +179,30 @@ fn nucleo_de(trozo: &str) -> Option<(String, Vec<String>)> {
     ))
 }
 
+/// Un trozo que cambia la carpeta o el entorno de lo que viene después en el mismo comando.
+fn cambia_entorno(trozo: &str) -> bool {
+    let t = trozo.trim_start();
+    let palabra = t.split_whitespace().next().unwrap_or_default();
+    matches!(
+        palabra,
+        "cd" | "pushd"
+            | "popd"
+            | "export"
+            | "unset"
+            | "source"
+            | "."
+            | "set"
+            | "ulimit"
+            | "umask"
+            | "alias"
+    ) || palabra.split_once('=').is_some_and(|(nombre, _)| {
+        !nombre.is_empty()
+            && nombre
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 fn clave(nucleo: &str, huella: &str) -> String {
     let mut h = Sha256::new();
     h.update(nucleo.as_bytes());
@@ -204,10 +228,13 @@ pub fn planear(comando: &str, huella: &str, dir_host: &Path, dir_comando: &str) 
     let trozos = trozos(comando)?;
     let mut pruebas = Vec::new();
     let mut nuevo = String::with_capacity(comando.len() + 256);
+    // Lo que antes de la prueba cambia dónde o con qué corre (`cd sub &&`, `export X=1;`) entra en la clave: la misma
+    // prueba en otra carpeta es otra prueba.
+    let mut entorno = String::new();
     for (trozo, sep) in &trozos {
         let reescrito = match nucleo_de(trozo) {
             Some((nucleo, filtros)) => {
-                let k = clave(&nucleo, huella);
+                let k = clave(&format!("{entorno}{nucleo}"), huella);
                 let reutiliza = dir_host.join(format!("{k}.out")).is_file()
                     && dir_host.join(format!("{k}.code")).is_file();
                 let base = format!("{dir_comando}/{k}");
@@ -241,7 +268,13 @@ pub fn planear(comando: &str, huella: &str, dir_host: &Path, dir_comando: &str) 
                     )
                 }
             }
-            None => trozo.clone(),
+            None => {
+                if cambia_entorno(trozo) {
+                    entorno.push_str(trozo.trim());
+                    entorno.push('\0');
+                }
+                trozo.clone()
+            }
         };
         nuevo.push_str(&reescrito);
         nuevo.push_str(sep);
@@ -386,5 +419,45 @@ mod pruebas {
                 .starts_with("ls pampa; wc -l pampa/*.py 2>/dev/null; {")
         );
         assert!(plan.comando.ends_with("| tail -20; }"));
+    }
+
+    #[test]
+    fn la_misma_prueba_en_otra_carpeta_o_con_otro_entorno_es_otra() {
+        let dir = tempfile::tempdir().unwrap();
+        let memo = dir.path().join("memo");
+        std::fs::create_dir_all(&memo).unwrap();
+        // Una corrida guardada de `make test` en la raíz.
+        let base = planear("make test 2>&1", "h", &memo, "/m").unwrap();
+        std::fs::write(memo.join(format!("{}.out", base.pruebas[0].clave)), "ok").unwrap();
+        std::fs::write(memo.join(format!("{}.code", base.pruebas[0].clave)), "0").unwrap();
+        assert!(planear("make test 2>&1", "h", &memo, "/m").unwrap().pruebas[0].reutiliza);
+        assert!(
+            planear("ls; make test 2>&1 | tail", "h", &memo, "/m")
+                .unwrap()
+                .pruebas[0]
+                .reutiliza,
+            "un ls antes no cambia nada"
+        );
+        for otro in [
+            "cd sub && make test 2>&1",
+            "export DEBUG=1; make test 2>&1",
+            "DEBUG=1; make test 2>&1",
+            "source venv/bin/activate && make test 2>&1",
+        ] {
+            assert!(
+                !planear(otro, "h", &memo, "/m").unwrap().pruebas[0].reutiliza,
+                "{otro}"
+            );
+        }
+        assert_ne!(
+            planear("cd a && make test 2>&1", "h", &memo, "/m")
+                .unwrap()
+                .pruebas[0]
+                .clave,
+            planear("cd b && make test 2>&1", "h", &memo, "/m")
+                .unwrap()
+                .pruebas[0]
+                .clave
+        );
     }
 }

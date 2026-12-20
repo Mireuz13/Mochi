@@ -5,6 +5,12 @@ import json, os, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LLAMADAS = json.load(open(sys.argv[2]))
+# La base guarda cada evento recortado a 32 KB: un archivo más largo se escribe recortado y desde ahí la repetición ya no
+# es la corrida real (el código queda con la marca del recorte y no corre).
+_recortadas = [i for i, x in enumerate(LLAMADAS) if "recortado por el harness" in json.dumps(x, ensure_ascii=False)]
+if _recortadas:
+    print(f"aviso: la traza trae {len(_recortadas)} llamadas recortadas por la base (desde la n.º {_recortadas[0]}); "
+          "desde ahí lo que escribe no es lo de la corrida real", file=sys.stderr, flush=True)
 LOCK = threading.Lock()
 N = [0]
 
