@@ -341,6 +341,21 @@ class CorrerPruebas(unittest.TestCase):
         self.assertIn("Paré: 2 casos seguidos", texto)
         self.assertIn("1 de 12 casos pasan (3 corridos)", texto)
 
+    def test_un_traceback_queda_en_una_linea_con_el_lugar_y_la_excepcion(self):
+        raiz = Path("/tmp/proyecto")
+        err = ["Traceback (most recent call last):",
+               '  File "<frozen runpy>", line 203, in _run_module_as_main',
+               '  File "/tmp/proyecto/pampa/__main__.py", line 5, in <module>',
+               "    sys.exit(principal(sys.argv[1:]))",
+               '  File "/tmp/proyecto/pampa/interprete.py", line 632, in expr',
+               "    self.expr(e[2])",
+               "              ~^^^",
+               "IndexError: tuple index out of range",
+               "[línea 3] Error: algo"]
+        self.assertEqual(self.C.resumir_errores(err, raiz),
+                         ["se cayó en pampa/interprete.py:632 en expr: IndexError: tuple index out of range",
+                          "[línea 3] Error: algo"])
+
     def test_sin_colgados_corre_todo(self):
         codigo, texto = self.correr([(True, "")] * 12)
         self.assertEqual((codigo, texto.strip()), (0, "12 de 12 casos pasan"))

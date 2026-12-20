@@ -66,7 +66,7 @@ impl Firma {
     /// El orden importa: un motivo puede traer varias cosas y manda la más grave.
     pub fn de(motivo: &str) -> Self {
         let m = motivo.to_lowercase();
-        if m.contains("traceback") || m.contains("panicked") {
+        if m.contains("traceback") || m.contains("se cayó") || m.contains("panicked") {
             Self::SeCae
         } else if m.contains("tardó más") || m.contains("timed out") || m.contains("timeout") {
             Self::Tiempo
@@ -1026,6 +1026,10 @@ mod pruebas {
         );
         assert_eq!(
             Firma::de("falta en errores: 'x'; 19 líneas de error: ['Traceback (most…"),
+            Firma::SeCae
+        );
+        assert_eq!(
+            Firma::de("errores inesperados: ['se cayó en pampa/i.py:3 en f: IndexError: x']"),
             Firma::SeCae
         );
         assert_eq!(Firma::de("tardó más de 5 s"), Firma::Tiempo);

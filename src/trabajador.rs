@@ -3954,6 +3954,12 @@ pub(crate) fn ubicaciones_de_error(salida: &str) -> Vec<(String, usize)> {
         } else if let Some((loc, _)) = t.split_once(": error") {
             compilador.extend(separar(loc));
         }
+        // El resumen de un traceback de `tests/correr.py` (Pampa): «se cayó en ruta:línea en función: …».
+        for (i, _) in t.match_indices("se cayó en ") {
+            if let Some((loc, _)) = t[i + "se cayó en ".len()..].split_once(" en ") {
+                python.extend(separar(loc));
+            }
+        }
     }
     // Del traceback interesan los marcos más profundos (los últimos).
     let profundos = python.len().saturating_sub(3);
@@ -4621,6 +4627,12 @@ mod pruebas {
         );
         let py = "Traceback (most recent call last):\n  File \"/usr/lib/x.py\", line 9, in f\n  File \"calc.py\", line 2, in <module>\nZeroDivisionError\n";
         assert!(super::ubicaciones_de_error(py).contains(&("calc.py".to_owned(), 2)));
+        let pampa = "FALLA 02_expresiones/02_resto.pampa: salida [], se esperaba ['1']; errores inesperados: \
+                     ['se cayó en pampa/interprete.py:632 en expr: IndexError: tuple index out of range']";
+        assert_eq!(
+            super::ubicaciones_de_error(pampa),
+            vec![("pampa/interprete.py".to_owned(), 632)]
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         let codigo: String = (1..=10).map(|n| format!("linea {n}\n")).collect();

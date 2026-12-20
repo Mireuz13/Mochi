@@ -31,6 +31,33 @@ def esperado(fuente: str) -> dict:
     return {"out": out, "err": err, "err_lineas": err_lineas, "codigo": codigo}
 
 
+def resumir_errores(err: list[str], raiz: Path = RAIZ) -> list[str]:
+    """Las líneas de stderr para el informe, con cada traceback de Python en una sola línea: dónde se cayó en el
+    intérprete y con qué excepción. Sus primeras líneas son siempre las de runpy y `__main__.py`, que no dicen nada."""
+    salida, i = [], 0
+    while i < len(err):
+        if not err[i].startswith("Traceback (most recent call last):"):
+            if err[i].strip() and not err[i].startswith(("During handling of the above", "The above exception")):
+                salida.append(err[i])
+            i += 1
+            continue
+        j, donde = i + 1, ""
+        while j < len(err) and (err[j].startswith(" ") or not err[j].strip()):
+            if m := re.match(r'\s*File "(.+)", line (\d+), in (.+)', err[j]):
+                ruta = m.group(1)
+                if not ruta.startswith("<"):
+                    try:
+                        ruta = str(Path(ruta).resolve().relative_to(raiz.resolve()))
+                    except ValueError:
+                        pass
+                    donde = f"{ruta}:{m.group(2)} en {m.group(3)}"
+            j += 1
+        excepcion = err[j] if j < len(err) else "?"
+        salida.append(f"se cayó en {donde}: {excepcion}" if donde else f"se cayó: {excepcion}")
+        i = j + 1
+    return salida
+
+
 def correr_caso(caso: Path, raiz: Path = RAIZ, programa: Path | None = None, limite: int = LIMITE_S) -> tuple[bool, str]:
     esp = esperado(caso.read_text(encoding="utf-8"))
     try:
@@ -40,6 +67,7 @@ def correr_caso(caso: Path, raiz: Path = RAIZ, programa: Path | None = None, lim
         return False, f"tardó más de {limite} s"
     out = r.stdout.splitlines()
     err = r.stderr.splitlines()
+    vista = resumir_errores(err, raiz)
     problemas = []
     if out != esp["out"]:
         problemas.append(f"salida {out[:8]!r}, se esperaba {esp['out'][:8]!r}")
@@ -51,9 +79,9 @@ def correr_caso(caso: Path, raiz: Path = RAIZ, programa: Path | None = None, lim
             problemas.append(f"falta un error en la línea {n}")
     n_err = len(esp["err"]) + len(esp["err_lineas"])
     if n_err and len(err) != n_err:
-        problemas.append(f"{len(err)} líneas de error, se esperaban {n_err}: {err[:6]!r}")
+        problemas.append(f"{len(err)} líneas de error, se esperaban {n_err}: {vista[:6]!r}")
     if not n_err and err:
-        problemas.append(f"errores inesperados: {err[:4]!r}")
+        problemas.append(f"errores inesperados: {vista[:4]!r}")
     if r.returncode != esp["codigo"]:
         problemas.append(f"código {r.returncode}, se esperaba {esp['codigo']}")
     return not problemas, "; ".join(problemas)
