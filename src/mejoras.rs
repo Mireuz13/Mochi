@@ -249,6 +249,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "sin esfuerzo explícito, el tope de razonamiento de cada paso es media + 4 desviaciones del largo de los razonamientos que el modelo terminó solo en el tramo, entre 1.024 y 3.072 tokens (el estimador de plazos de TCP, RFC 6298). En Pampa (19-12) el 99 % terminó bajo 600 tokens y 21 de los 22 que pasaron de 2.000 no escribieron nada",
     ),
     (
+        "recientes_sin_pasos_ajenos",
+        "en modo nativo, «Eventos recientes» del primer mensaje no lleva herramientas de otra tarea (sí los mensajes y respuestas). En Pampa (19-12), desde el turno 2 llevaba las 11 últimas lecturas del turno anterior: ~4.000 de los ~10.800 tokens fijos de cada pedido, con lo que la ventana retiraba cada 2 a 4 pasos y dejaba 2 a la vista",
+    ),
+    (
         "copia_lecturas",
         "con mundo_jepa, vuelve a poner en el pedido, una vez cada línea, lo que mostraron las lecturas que la ventana retiró. Apagada: en Pampa (19-12) agrandó el pedido hasta 41 KB, el modelo respondió el triple de largo y «mundo» hizo 13 casos contra 103 de «rama»",
     ),
@@ -298,6 +302,7 @@ pub const EXPERIMENTALES: &[&str] = &[
     "copia_lecturas",
     "sin_pensar_tras_corte",
     "tope_razonamiento_adaptativo",
+    "recientes_sin_pasos_ajenos",
 ];
 
 fn lista(variable: &str) -> Vec<String> {

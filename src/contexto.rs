@@ -1541,9 +1541,18 @@ pub(crate) fn preparar_con_progreso(
                     recientes_filtrados.push(ev.clone());
                 }
             }
+            // `recientes_sin_pasos_ajenos`: las herramientas de otra tarea no entran. En el proyecto continuo eran las
+            // últimas lecturas del turno anterior (código que ya cambió): ~4.000 tokens fijos en cada pedido del turno.
+            let sin_ajenos = crate::mejoras::activa("recientes_sin_pasos_ajenos");
             for ev in candidatos_recientes {
                 if recientes_filtrados.len() >= 12 {
                     break;
+                }
+                if sin_ajenos
+                    && ev.tarea != tarea.id
+                    && matches!(ev.tipo.as_str(), "herramienta" | "fallo_herramienta")
+                {
+                    continue;
                 }
                 if usados.insert(ev.id) {
                     recientes_filtrados.push(ev);
