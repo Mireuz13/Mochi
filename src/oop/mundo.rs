@@ -389,6 +389,14 @@ pub fn etapa(id: &str) -> &str {
     }
 }
 
+/// El número de una etapa numerada (`06_clausuras` → 6). `None` si no empieza con dígitos seguidos de `_`.
+fn numero_de_etapa(etapa: &str) -> Option<u32> {
+    let (n, resto) = etapa.split_once('_')?;
+    (!n.is_empty() && !resto.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .then(|| n.parse().ok())
+        .flatten()
+}
+
 fn grupo_de(id: &str, firma: Firma) -> String {
     format!("{} · {}", etapa(id), firma.texto())
 }
@@ -599,11 +607,31 @@ impl MemoriaMundo {
     }
 
     /// Thompson: el grupo con mayor θ̃·mín(n, 3). Determinista para el mismo número de bloques.
+    ///
+    /// Si las etapas van numeradas (`01_lexico`, `02_expresiones`…), solo compiten los grupos de la primera etapa que
+    /// falla y no se agotó: en una cadena así una etapa usa lo de las anteriores, y arreglar una temprana suele arreglar
+    /// casos de las siguientes, nunca al revés. En Pampa (19-12) «mundo» mandó 7 veces a seguir con la etapa 13 o 14 mientras la 01
+    /// y la 02 fallaban, contra lo que pedían el objetivo y el mensaje de cada turno.
     fn elegir_foco(&self, priors: &Priors) -> Option<String> {
         let mut azar =
             Azar::nuevo(0x9e37_79b9_7f4a_7c15 ^ u64::from(self.bloques).wrapping_mul(0x1000_0001));
-        self.grupos_que_fallan()
+        let grupos = self.grupos_que_fallan();
+        let agotado = |g: &String| self.sin_ganar.get(g).is_some_and(|n| *n >= BLOQUES_AGOTADO);
+        // La primera etapa numerada con algún grupo que no se agotó; si la temprana ya se intentó sin ganar nada,
+        // pasa la siguiente (como «Déjalos para después»).
+        let primera = grupos
+            .iter()
+            .filter(|(g, _)| !agotado(g))
+            .filter_map(|(g, _)| numero_de_etapa(g.split(" · ").next().unwrap_or_default()))
+            .min();
+        grupos
             .into_iter()
+            .filter(
+                |(g, _)| match numero_de_etapa(g.split(" · ").next().unwrap_or_default()) {
+                    Some(n) => primera.is_none_or(|p| n == p),
+                    None => true,
+                },
+            )
             .map(|(g, (firma, casos))| {
                 let creencia = self
                     .grupos
@@ -962,6 +990,33 @@ mod pruebas {
                          FALLA 11_dic/09_clave.pampa: falta en errores: 'clave no encontrada'\n\
                          FALLA 11_dic/12_literal.pampa: falta en errores: 'clave inválida'\n\
                          200 de 203 casos pasan";
+
+    #[test]
+    fn con_etapas_numeradas_el_foco_va_a_la_primera_que_falla() {
+        assert_eq!(numero_de_etapa("06_clausuras"), Some(6));
+        assert_eq!(numero_de_etapa("parser"), None);
+        assert_eq!(numero_de_etapa("06"), None);
+        let p = priors();
+        let salida = "FALLA 02_expresiones/01_suma.pampa: salida [], se esperaba ['3']\n\
+                      FALLA 14_programas/01_a.pampa: salida [], se esperaba ['1']\n\
+                      FALLA 14_programas/02_b.pampa: salida [], se esperaba ['1']\n\
+                      FALLA 14_programas/03_c.pampa: salida [], se esperaba ['1']\n\
+                      FALLA 13_errores/01_x.pampa: salida [], se esperaba ['1']\n\
+                      198 de 203 casos pasan";
+        // Con cualquier semilla de Thompson, el foco es la etapa 02 aunque la 14 tenga más casos.
+        for bloques in 0..20 {
+            let mut m = MemoriaMundo::default();
+            m.bloques = bloques;
+            m.observar(&pruebas("python3 tests/correr.py", salida), &p);
+            assert!(
+                m.foco
+                    .as_deref()
+                    .is_some_and(|f| f.starts_with("02_expresiones")),
+                "{:?}",
+                m.foco
+            );
+        }
+    }
 
     #[test]
     fn firma_manda_la_mas_grave() {
