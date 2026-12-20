@@ -47,13 +47,13 @@ class Plan(unittest.TestCase):
         self.assertEqual([json.loads(args[2])[i]["etiqueta"] for i in range(2)], ["rama", "mundo"])
         self.assertEqual(json.loads(args[2])[0]["activar"], "tope_razonamiento_adaptativo,sin_pensar_tras_corte,recientes_sin_pasos_ajenos,rescatar_corte")
         self.assertEqual(json.loads(args[2])[1]["activar"], "mundo_jepa,conductas_vivas,experiencia,jepa_adaptador_v2,jepa_aprende_en_tarea,tope_razonamiento_adaptativo,sin_pensar_tras_corte,recientes_sin_pasos_ajenos,rescatar_corte")
-        self.assertEqual(args[3:], ["--horas", "0.5", "--pasos", "120", "--plazo", "1800", "--sin-avance-horas", "3",
+        self.assertEqual(args[3:], ["--horas", "2.25", "--pasos", "120", "--plazo", "1800", "--sin-avance-horas", "3",
                                     "--salida", "comparacion_continua.json"])
 
-    def test_el_cuaderno_de_la_rama_corre_solo_pampa_media_hora_por_brazo(self):
+    def test_el_cuaderno_de_la_rama_corre_solo_pampa_2_h_15_por_brazo(self):
         aj, variables = CC.ajustes_del_cuaderno(str(RAIZ))
         self.assertTrue(aj["correr_continua"])
-        self.assertEqual(aj["horas_continua"], 0.5)
+        self.assertEqual(aj["horas_continua"], 2.25)
         self.assertEqual(list(aj["brazos_continua"]), ["rama", "mundo"])
         for apagado in ("correr_ab_jepa", "correr_ab_pareado", "correr_estres_duro", "comparar_con_main",
                         "correr_repaso_jepa", "correr_tests_rust"):
@@ -65,7 +65,7 @@ class Plan(unittest.TestCase):
         # Los ajustes de eficiencia van en los dos brazos, para que la comparación mida solo las memorias.
         for brazo in ("rama", "mundo"):
             self.assertIn("rescatar_corte", variables["BRAZOS_CONTINUA"][brazo]["activar"], brazo)
-        self.assertEqual(CC.describir_plan(aj), "Plan: proyecto Pampa, 0.5 h por brazo (rama, mundo).")
+        self.assertEqual(CC.describir_plan(aj), "Plan: proyecto Pampa, 2.25 h por brazo (rama, mundo).")
 
     def test_un_cuaderno_abierto_viejo_no_lanza(self):
         # Los ajustes de la corrida del 19-12 (20261219-140954-7638cf8): el cuaderno abierto seguía en tareas largas.
