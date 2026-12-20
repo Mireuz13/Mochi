@@ -550,12 +550,24 @@ impl NucleoJepa {
         intervenidos: &[usize],
         completa: bool,
     ) -> Vec<VentanaObservada> {
-        let (obs, banderas): (Vec<_>, Vec<_>) = pasos.iter().copied().unzip();
         let futuro_minimo = if completa {
             FUTURO_MINIMO_COMPLETA
         } else {
             FUTURO_MINIMO
         };
+        self.ventanas_con_futuro(pasos, intervenidos, futuro_minimo)
+    }
+
+    /// Las ventanas con al menos `futuro_minimo` pasos de futuro a la vista. Con [`HORIZONTE`] son las ya cerradas:
+    /// su etiqueta no cambia con los pasos que vengan, ni las saca un aviso posterior. Son un prefijo de las que
+    /// devuelve [`Self::ventanas_observadas`] al cerrar la tarea.
+    fn ventanas_con_futuro(
+        &self,
+        pasos: &[(ObservacionPasoJepa, BanderasPaso)],
+        intervenidos: &[usize],
+        futuro_minimo: usize,
+    ) -> Vec<VentanaObservada> {
+        let (obs, banderas): (Vec<_>, Vec<_>) = pasos.iter().copied().unzip();
         (VENTANA_JEPA - 1..obs.len().saturating_sub(futuro_minimo))
             .filter(|t| {
                 !intervenidos
@@ -823,15 +835,91 @@ pub fn aprender_de_tarea(db: &Almacen, tarea_id: &str) -> Result<()> {
         &pasos_intervenidos(&eventos),
         tarea.estado == "completa",
     );
-    if ventanas.is_empty() {
+    let marca = marca_de_bloques(db, tarea_id)?;
+    if marca.is_some_and(|(_, final_)| final_) {
         return Ok(());
     }
+    let hasta = marca.map_or(0, |(h, _)| h);
     let mut estado = Adaptador::de(db, &modelo_de(db, &tarea)?, &nucleo.huella)?;
-    if estado.ya_aprendio(db, tarea_id)? {
+    // Sin marca de bloques, un estado guardado en esta tarea es que ya aprendió de ella entera.
+    if marca.is_none() && estado.ya_aprendio(db, tarea_id)? {
         return Ok(());
     }
-    estado.aprender(&ventanas);
-    estado.guardar(db, &tarea)
+    let resto = ventanas.get(hasta..).unwrap_or_default();
+    if !resto.is_empty() {
+        estado.aprender(resto);
+        estado.guardar(db, &tarea)?;
+    }
+    if marca.is_some() {
+        marcar_bloques(db, &tarea, ventanas.len().max(hasta), true)?;
+    }
+    Ok(())
+}
+
+/// Ventanas por bloque cuando el adaptador aprende sin esperar a que termine la tarea (`jepa_aprende_en_tarea`).
+/// Repasando las trazas con [`crate::oop::jepa_trazas`]: en Pampa (19-12, 4 tareas de ~80 ventanas) la habilidad del
+/// adaptador v2 contra la climatología pasa de −3,3 % a +2,9 % con bloques de 8, y en las tareas largas del 18-12
+/// (320 tareas de ~6 ventanas) queda igual (+44,9 %), porque ahí casi ninguna tarea llega a un bloque.
+const BLOQUE_EN_TAREA: usize = 8;
+const EVENTO_BLOQUES: &str = "jepa_bloques";
+
+/// Cuántas ventanas de la tarea ya aprendió el adaptador por bloques y si ya cerró la tarea.
+fn marca_de_bloques(db: &Almacen, tarea: &str) -> Result<Option<(usize, bool)>> {
+    Ok(db
+        .recientes_tarea(tarea, EVENTO_BLOQUES, 1)?
+        .first()
+        .and_then(|e| serde_json::from_str::<Value>(&e.contenido).ok())
+        .map(|v| {
+            (
+                v["hasta"].as_u64().unwrap_or(0) as usize,
+                v["final"].as_bool().unwrap_or(false),
+            )
+        }))
+}
+
+fn marcar_bloques(db: &Almacen, tarea: &Tarea, hasta: usize, final_: bool) -> Result<()> {
+    db.registrar_evento_tarea(
+        &tarea.sesion,
+        &tarea.id,
+        EVENTO_BLOQUES,
+        &json!({"hasta": hasta, "final": final_}).to_string(),
+    )?;
+    Ok(())
+}
+
+/// El adaptador aprende de la tarea en curso por bloques de [`BLOQUE_EN_TAREA`] ventanas ya cerradas (con todo su
+/// horizonte a la vista), en vez de esperar al final: en una sesión larga, como el proyecto continuo, hay una tarea por
+/// turno y el adaptador aprendía unas pocas veces por hora. Es aprendizaje en línea con retroalimentación demorada
+/// (Joulani, György y Szepesvári 2013, ICML): cada etiqueta se usa solo cuando ya se conoce.
+pub fn aprender_en_tarea(db: &Almacen, tarea: &Tarea) -> Result<()> {
+    if !crate::mejoras::activa("jepa_aprende_en_tarea")
+        || !crate::mejoras::activa("nucleo_jepa")
+        || !crate::mejoras::activa("adaptacion_film")
+    {
+        return Ok(());
+    }
+    let marca = marca_de_bloques(db, &tarea.id)?;
+    if marca.is_some_and(|(_, final_)| final_) {
+        return Ok(());
+    }
+    let nucleo = NucleoJepa::vigente();
+    let eventos = db.eventos_tarea(&tarea.id)?;
+    let cerradas = nucleo.ventanas_con_futuro(
+        &secuencia_desde_eventos(&eventos, tarea.max_pasos),
+        &pasos_intervenidos(&eventos),
+        HORIZONTE,
+    );
+    let mut hasta = marca.map_or(0, |(h, _)| h);
+    if hasta + BLOQUE_EN_TAREA > cerradas.len() {
+        return Ok(());
+    }
+    let mut estado = Adaptador::de(db, &modelo_de(db, tarea)?, &nucleo.huella)?;
+    while hasta + BLOQUE_EN_TAREA <= cerradas.len() {
+        estado.aprender(&cerradas[hasta..hasta + BLOQUE_EN_TAREA]);
+        hasta += BLOQUE_EN_TAREA;
+    }
+    estado.guardar(db, tarea)?;
+    marcar_bloques(db, tarea, hasta, false)
 }
 
 /// Pasos de herramienta tras los que JEPA actuó (en trazas de antes de 2026-12-13, con un aviso al modelo). Al entrenar
@@ -1272,6 +1360,74 @@ mod pruebas {
                 .ventanas_observadas(&pasos[..6], &[], true)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn el_adaptador_aprende_por_bloques_cerrados_y_el_cierre_solo_el_resto() {
+        let dir = tempfile::tempdir().unwrap();
+        let proy = dir.path().join("p");
+        std::fs::create_dir_all(&proy).unwrap();
+        let db = Almacen::abrir(&dir.path().join("e.sqlite")).unwrap();
+        db.crear_raiz(
+            "r",
+            &proy,
+            crate::tipos::MotorConfig::Demo,
+            8192,
+            true,
+            false,
+        )
+        .unwrap();
+        let s = db.crear_sesion("r", None).unwrap();
+        let ahora = crate::tipos::ahora();
+        let t = db.encolar(&s.id, "x", 80, 1, ahora, ahora + 600).unwrap();
+        let paso = |i: usize| {
+            db.registrar_evento_tarea(
+                &s.id,
+                &t.id,
+                "herramienta",
+                &json!({"nombre": "leer_archivo", "argumentos": {"ruta": format!("a{i}.rs")}, "salida": "x"})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        for i in 0..20 {
+            paso(i);
+        }
+        aprender_en_tarea(&db, &t).unwrap();
+        // 20 pasos: ventanas cerradas desde t=5 hasta t=13 (9), un bloque de 8.
+        assert_eq!(marca_de_bloques(&db, &t.id).unwrap(), Some((8, false)));
+        aprender_en_tarea(&db, &t).unwrap();
+        assert_eq!(
+            db.recientes_tarea(&t.id, EVENTO_BLOQUES, 10).unwrap().len(),
+            1,
+            "sin bloque nuevo no guarda"
+        );
+        for i in 20..30 {
+            paso(i);
+        }
+        aprender_en_tarea(&db, &t).unwrap();
+        assert_eq!(marca_de_bloques(&db, &t.id).unwrap(), Some((16, false)));
+        // Al cerrar aprende el resto (lo que no llegó a bloque) y marca el final; una segunda vez no hace nada.
+        aprender_de_tarea(&db, &t.id).unwrap();
+        let (hasta, final_) = marca_de_bloques(&db, &t.id).unwrap().unwrap();
+        assert!(final_ && hasta > 16, "{hasta}");
+        let estados = db
+            .recientes_tarea(&t.id, "adaptador_jepa", 50)
+            .unwrap()
+            .len()
+            + db.recientes_tarea(&t.id, "adaptador_jepa_v2", 50)
+                .unwrap()
+                .len();
+        aprender_de_tarea(&db, &t.id).unwrap();
+        aprender_en_tarea(&db, &t).unwrap();
+        let despues = db
+            .recientes_tarea(&t.id, "adaptador_jepa", 50)
+            .unwrap()
+            .len()
+            + db.recientes_tarea(&t.id, "adaptador_jepa_v2", 50)
+                .unwrap()
+                .len();
+        assert_eq!(estados, despues);
     }
 
     #[test]

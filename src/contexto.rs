@@ -852,6 +852,7 @@ pub(crate) fn preparar_con_progreso(
         // Además, JEPA (+ FiLM) puede aportar una directiva breve de atención adaptativa para `aviso_final`.
         if crate::mejoras::activa("razonamiento_cortado_fuera") {
             use crate::oop::razonamiento_historial as historial;
+            crate::oop::jepa::aprender_en_tarea(db, tarea)?;
             let senal = crate::oop::jepa::evaluar_atencion(db, tarea)?;
             if crate::mejoras::activa("atencion_jepa") {
                 atencion_jepa = senal.etiqueta.zip(senal.directiva);
