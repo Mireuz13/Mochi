@@ -943,6 +943,27 @@ impl Trabajador {
                 (d, serde_json::to_string(&contexto)?)
             }
         };
+        // `rescatar_corte`: un escribir_archivo cortado por el tope de salida guarda las líneas completas que alcanzó a
+        // escribir y el modelo sigue desde ahí, en vez de mandar todo otra vez.
+        let mut nota_corte: Option<String> = None;
+        let d = match d {
+            Decision::Herramienta { nombre, argumentos }
+                if nombre == crate::motor::RESPUESTA_CORTADA
+                    && crate::mejoras::activa("rescatar_corte") =>
+            {
+                match rescate_de_corte(&argumentos) {
+                    Some((nuevos, nota)) => {
+                        nota_corte = Some(nota);
+                        Decision::Herramienta {
+                            nombre: "escribir_archivo".into(),
+                            argumentos: nuevos,
+                        }
+                    }
+                    None => Decision::Herramienta { nombre, argumentos },
+                }
+            }
+            otra => otra,
+        };
         let sesion = db.sesion(&t.sesion)?;
         let perfil = db.perfil(&sesion.perfil)?;
         let extensiones = if perfil.bash {
@@ -1739,6 +1760,10 @@ impl Trabajador {
                             if let Some(nota) = nota_alias.take() {
                                 acotada.push_str(&format!("{MARCA_NOTA}{nota}"));
                                 intervenciones.push("alias_argumentos");
+                            }
+                            if let Some(nota) = nota_corte.take() {
+                                acotada.push_str(&format!("{MARCA_NOTA}{nota}"));
+                                intervenciones.push("corte_rescatado");
                             }
                             // K9c: comprobar `test result: ok` sobre la salida completa `s` ANTES de acotarla a 8 KiB,
                             // porque salidas largas de `cargo test` truncaban el resumen final.
@@ -3652,6 +3677,43 @@ fn paginar(s: &str, args: &Value) -> Result<String> {
 }
 
 /// Lo que el modelo necesita saber tras una respuesta cortada: dónde quedó y de qué tamaño hacer cada parte.
+/// Líneas mínimas para que valga la pena guardar lo escrito antes de un corte.
+const RESCATE_MIN_LINEAS: usize = 20;
+
+/// La llamada `escribir_archivo` que guarda las líneas completas de una respuesta cortada, y la nota para el modelo.
+/// Las APIs de modelos piden, ante un corte por tope de salida, subir el tope o continuar la respuesta (Anthropic,
+/// «Handling stop reasons»); aquí el tope lo pone el plazo del paso, así que se continúa desde lo ya escrito.
+/// En Pampa (19-12) «mundo» perdió dos archivos enteros cortados a ~8.000 tokens: unos 215 s de escritura.
+fn rescate_de_corte(argumentos: &Value) -> Option<(Value, String)> {
+    let ruta = argumentos["ruta"].as_str().filter(|r| !r.is_empty())?;
+    let parcial = argumentos["contenido_parcial"].as_str()?;
+    let completo = &parcial[..=parcial.rfind('\n')?];
+    let lineas = completo.lines().count();
+    if lineas < RESCATE_MIN_LINEAS {
+        return None;
+    }
+    let anexar = argumentos["anexar"].as_bool().unwrap_or(false);
+    let ultima = completo
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| cortar(l.trim(), 100))
+        .unwrap_or_default();
+    let tokens = argumentos["tokens"].as_u64().unwrap_or(0);
+    let parte = (lineas / 2).clamp(40, 200);
+    let nota = format!(
+        "Tu respuesta se cortó al llegar al tope de {tokens} tokens de salida. No se perdió: guardé en {ruta} las \
+         {lineas} líneas completas que alcanzaste a escribir{}; la última es «{ultima}». Sigue desde la línea \
+         siguiente con escribir_archivo y anexar:true, en partes de como máximo ~{parte} líneas, y no vuelvas a \
+         mandar lo que ya está.",
+        if anexar { " al final del archivo" } else { "" }
+    );
+    Some((
+        json!({"ruta": ruta, "contenido": completo, "anexar": anexar}),
+        nota,
+    ))
+}
+
 fn guia_corte(argumentos: &Value, seguidos: usize) -> String {
     guia_corte_con(
         argumentos,
@@ -4642,6 +4704,36 @@ mod pruebas {
             !sin.contains("razonamiento") && sin.contains("anexar:true"),
             "{sin}"
         );
+    }
+
+    #[test]
+    fn el_corte_de_un_archivo_largo_guarda_sus_lineas_completas() {
+        let parcial: String = (0..30)
+            .map(|i| format!("linea_{i} = {i}\n"))
+            .collect::<String>()
+            + "linea_30 = ";
+        let args = json!({"herramienta": "escribir_archivo", "tokens": 7964, "ruta": "pampa/__init__.py",
+            "contenido_parcial": parcial, "anexar": false});
+        let (nuevos, nota) = super::rescate_de_corte(&args).expect("rescata");
+        let contenido = nuevos["contenido"].as_str().unwrap();
+        assert_eq!(
+            contenido.lines().count(),
+            30,
+            "la línea a medias queda fuera"
+        );
+        assert!(contenido.ends_with("linea_29 = 29\n"));
+        assert_eq!(nuevos["ruta"], "pampa/__init__.py");
+        assert_eq!(nuevos["anexar"], false);
+        assert!(
+            nota.contains("30 líneas")
+                && nota.contains("«linea_29 = 29»")
+                && nota.contains("anexar:true")
+        );
+        // Poco escrito, sin ruta o sin contenido: corte de siempre.
+        let poco = json!({"ruta": "a.py", "contenido_parcial": "x = 1\ny = 2\n"});
+        assert!(super::rescate_de_corte(&poco).is_none());
+        assert!(super::rescate_de_corte(&json!({"contenido_parcial": parcial})).is_none());
+        assert!(super::rescate_de_corte(&json!({"ruta": "a.py"})).is_none());
     }
 
     #[test]

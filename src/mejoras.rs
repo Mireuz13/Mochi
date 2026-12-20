@@ -253,6 +253,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "en modo nativo, «Eventos recientes» del primer mensaje no lleva herramientas de otra tarea (sí los mensajes y respuestas). En Pampa (19-12), desde el turno 2 llevaba las 11 últimas lecturas del turno anterior: ~4.000 de los ~10.800 tokens fijos de cada pedido, con lo que la ventana retiraba cada 2 a 4 pasos y dejaba 2 a la vista",
     ),
     (
+        "rescatar_corte",
+        "si un escribir_archivo se corta por el tope de salida, el harness guarda las líneas completas que alcanzó a escribir y el modelo sigue con anexar:true, en vez de mandar todo otra vez. En Pampa (19-12) «mundo» perdió así dos archivos enteros (~8.000 tokens, ~215 s)",
+    ),
+    (
         "copia_lecturas",
         "con mundo_jepa, vuelve a poner en el pedido, una vez cada línea, lo que mostraron las lecturas que la ventana retiró. Apagada: en Pampa (19-12) agrandó el pedido hasta 41 KB, el modelo respondió el triple de largo y «mundo» hizo 13 casos contra 103 de «rama»",
     ),
@@ -303,6 +307,7 @@ pub const EXPERIMENTALES: &[&str] = &[
     "sin_pensar_tras_corte",
     "tope_razonamiento_adaptativo",
     "recientes_sin_pasos_ajenos",
+    "rescatar_corte",
 ];
 
 fn lista(variable: &str) -> Vec<String> {

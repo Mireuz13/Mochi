@@ -60,7 +60,13 @@ class H(BaseHTTPRequestHandler):
             nombre, args = LLAMADAS[i]["nombre"], LLAMADAS[i]["argumentos"]
         else:
             nombre, args = "finalizar", {"respuesta": "Fin del guion."}
-        llamada = {"id": f"c{i}", "type": "function", "function": {"name": nombre, "arguments": json.dumps(args)}}
+        argumentos_json = json.dumps(args)
+        # Opcional (campo `cortar` de la traza): la llamada se corta a esos caracteres, como un tope de salida.
+        corte = LLAMADAS[i].get("cortar") if i < len(LLAMADAS) else None
+        if corte:
+            argumentos_json = argumentos_json[:corte]
+        fin = "length" if corte else "tool_calls"
+        llamada = {"id": f"c{i}", "type": "function", "function": {"name": nombre, "arguments": argumentos_json}}
         razon = razonamiento(LLAMADAS[i].get("razonamiento") if i < len(LLAMADAS) else None, cuerpo)
         # Tokens de entrada estimados del largo real del pedido (~3,5 caracteres por token), para que la ventana del
         # harness retire pasos como lo haría con el modelo de verdad.
@@ -73,12 +79,12 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             for tr in [*([{"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": razon}}]}] if razon else []),
                        {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", "tool_calls": [{"index": 0, **llamada}]}}]},
-                       {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
+                       {"choices": [{"index": 0, "delta": {}, "finish_reason": fin}]},
                        {"choices": [], "usage": uso}]:
                 self.wfile.write(f"data: {json.dumps(tr)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             return
-        self._json({"choices": [{"index": 0, "finish_reason": "tool_calls",
+        self._json({"choices": [{"index": 0, "finish_reason": fin,
                                  "message": {"role": "assistant", "content": "", "tool_calls": [llamada],
                                              **({"reasoning_content": razon} if razon else {})}}],
                     "usage": uso})
