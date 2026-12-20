@@ -3,6 +3,8 @@
 Versiones internas del harness (la versión del crate sigue en `0.1.0`). Mediciones y reglas de aprobación en `docs/mvp.md`.
 
 ## Sin versionar — Proyecto continuo de 10 horas
+- Cuaderno: «mundo» enciende también `jepa_aprende_en_tarea` (decisión del 20-12). Repitiendo los turnos 1 y 2 de Pampa con el motor falso, el adaptador aprendió en 28 bloques sin errores.
+- Primer mensaje: una sección con varios elementos lleva su título una sola vez. «Eventos recientes» repetía el título delante de cada evento (12 veces en Pampa); si la ventana retira el primero, el siguiente toma el título.
 - Evaluaciones de Colab: cada brazo tiene su almacén de experiencia (`HARNESS_VIVO_EXPERIENCIA` en la carpeta del brazo). Sin esa variable la mejora `experiencia` no hace nada, así que hasta el 20-12 la memoria episódica de «mundo» nunca corrió en Colab. Repitiendo los turnos 1 y 2 de «rama» con «mundo», el turno 2 ya recibe dos lecciones del turno 1.
 - Cuaderno: «mundo» enciende también `jepa_adaptador_v2` (decisión del 20-12, por el repaso de `jepa-repasar`). Si el cuaderno abierto tiene otro plan, el aviso de lanzar da también `BRAZOS_CONTINUA` y `BRAZOS_JEPA`.
 - Interruptor `jepa_aprende_en_tarea` (apagado): el adaptador de JEPA aprende de la tarea en curso cada 8 ventanas ya cerradas (con su horizonte de 6 pasos a la vista) y al cerrar solo de lo que faltaba, en vez de una vez por tarea (retroalimentación demorada, Joulani et al. 2013). En el proyecto continuo hay una tarea por turno. Repasando las trazas con esa regla: Pampa del 19-12, habilidad del v2 −3,3 % → +2,9 %; tareas largas del 18-12, igual (+44,9 %).

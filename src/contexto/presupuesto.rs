@@ -103,6 +103,10 @@ pub(super) struct Bloque {
     fin: usize,
     prioridad: Option<Prioridad>,
     referencia: Option<Referencia>,
+    etiqueta: String,
+    /// Sigue al bloque anterior de la misma sección sin repetir su título: si aquel se retira,
+    /// [`recortar`] pone el título delante de este.
+    continua: bool,
 }
 
 pub(super) struct Borrador {
@@ -157,8 +161,17 @@ impl Borrador {
         if contenido.is_empty() {
             return false;
         }
-        let header = format!("\n{etiqueta}:\n");
         let inicio = self.len();
+        // Una sección con varios elementos (p. ej. «Eventos recientes») lleva su título una sola vez.
+        let continua = self
+            .bloques
+            .last()
+            .is_some_and(|b| b.fin == inicio && b.etiqueta == etiqueta);
+        let header = if continua {
+            String::new()
+        } else {
+            format!("\n{etiqueta}:\n")
+        };
         let espacio = limite.saturating_sub(inicio + header.len() + 1);
         if espacio < 64 {
             return false;
@@ -171,6 +184,8 @@ impl Borrador {
             fin: self.len(),
             prioridad,
             referencia: None,
+            etiqueta: etiqueta.to_owned(),
+            continua,
         });
         true
     }
@@ -370,10 +385,45 @@ impl Contexto {
 fn recortar(original: &str, bloques: &[Bloque], omitir: &[bool]) -> String {
     let inicio = bloques.first().map_or(original.len(), |b| b.inicio);
     let mut texto = original[..inicio].to_owned();
+    let mut anterior: Option<&str> = None;
     for (bloque, retirar) in bloques.iter().zip(omitir) {
-        if !retirar {
-            texto.push_str(&original[bloque.inicio..bloque.fin]);
+        if *retirar {
+            continue;
         }
+        if bloque.continua && anterior != Some(bloque.etiqueta.as_str()) {
+            texto.push_str(&format!("\n{}:\n", bloque.etiqueta));
+        }
+        texto.push_str(&original[bloque.inicio..bloque.fin]);
+        anterior = Some(&bloque.etiqueta);
     }
     texto
+}
+
+#[cfg(test)]
+mod pruebas_secciones {
+    use super::*;
+
+    #[test]
+    fn una_seccion_lleva_su_titulo_una_vez_aunque_se_retire_el_primero() {
+        let mut b = Borrador::nuevo("Objetivo vigente:\nx\n".into());
+        for t in ["#1 a", "#2 b", "#3 c"] {
+            assert!(b.agregar_opcional(Prioridad::Reciente, 10_000, "Eventos recientes", t));
+        }
+        assert!(b.agregar(10_000, "Lecciones", "l"));
+        assert_eq!(b.texto.matches("Eventos recientes:").count(), 1);
+        assert!(b.texto.contains("#1 a\n#2 b\n#3 c\n"));
+        let todo = recortar(&b.texto, &b.bloques, &[false; 4]);
+        assert_eq!(todo, b.texto);
+        // Sin el primero, el segundo toma el título.
+        let sin_primero = recortar(&b.texto, &b.bloques, &[true, false, false, false]);
+        assert_eq!(
+            sin_primero,
+            "Objetivo vigente:\nx\n\nEventos recientes:\n#2 b\n#3 c\n\nLecciones:\nl\n"
+        );
+        let sin_medio = recortar(&b.texto, &b.bloques, &[false, true, false, false]);
+        assert_eq!(sin_medio.matches("Eventos recientes:").count(), 1);
+        assert!(sin_medio.contains("#1 a\n#3 c\n"));
+        let sin_eventos = recortar(&b.texto, &b.bloques, &[true, true, true, false]);
+        assert!(!sin_eventos.contains("Eventos"));
+    }
 }
