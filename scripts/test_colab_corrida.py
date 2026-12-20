@@ -45,7 +45,7 @@ class Plan(unittest.TestCase):
         args = lanzados[0][1:]
         self.assertEqual(args[0], "scripts/eval_continua.py")
         self.assertEqual([json.loads(args[2])[i]["etiqueta"] for i in range(2)], ["rama", "mundo"])
-        self.assertEqual(json.loads(args[2])[1]["activar"], "mundo_jepa,conductas_vivas,experiencia")
+        self.assertEqual(json.loads(args[2])[1]["activar"], "mundo_jepa,conductas_vivas,experiencia,jepa_adaptador_v2")
         self.assertEqual(args[3:], ["--horas", "0.5", "--pasos", "120", "--plazo", "1800", "--sin-avance-horas", "3",
                                     "--salida", "comparacion_continua.json"])
 
@@ -58,6 +58,8 @@ class Plan(unittest.TestCase):
                         "correr_repaso_jepa", "correr_tests_rust"):
             self.assertFalse(aj[apagado], apagado)
         self.assertEqual((variables["SOLO_CONTINUA"], variables["SOLO_LARGAS"]), (True, False))
+        # El aviso de plan distinto da también los brazos, que cambian lo que se enciende en cada uno.
+        self.assertIn("jepa_adaptador_v2", variables["BRAZOS_CONTINUA"]["mundo"]["activar"])
         self.assertEqual(CC.describir_plan(aj), "Plan: proyecto Pampa, 0.5 h por brazo (rama, mundo).")
 
     def test_un_cuaderno_abierto_viejo_no_lanza(self):

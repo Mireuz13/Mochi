@@ -1243,7 +1243,8 @@ def correr(ajustes_ruta, fd_candado=None) -> int:
 # cuaderno armado para Pampa estaba en GitHub y corrieron casi 3 h de tareas largas con los ajustes de antes).
 CLAVES_PLAN = ("correr_continua", "horas_continua", "brazos_continua", "correr_ab_jepa", "suites_jepa", "brazos_jepa",
                "rondas_largas", "horas_largas", "correr_ab_pareado", "correr_estres_duro", "comparar_con_main")
-VARIABLES_PLAN = ("SOLO_CONTINUA", "SOLO_LARGAS", "HORAS_CONTINUA", "HORAS_LARGAS", "RONDAS_LARGAS")
+VARIABLES_PLAN = ("SOLO_CONTINUA", "SOLO_LARGAS", "HORAS_CONTINUA", "HORAS_LARGAS", "RONDAS_LARGAS", "BRAZOS_CONTINUA",
+                  "BRAZOS_JEPA")
 CUADERNO = os.path.join("notebooks", "colab_l4_eval_ab.ipynb")
 
 
