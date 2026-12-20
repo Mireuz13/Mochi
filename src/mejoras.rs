@@ -234,7 +234,7 @@ pub const MEJORAS: &[(&str, &str)] = &[
     ),
     (
         "mundo_jepa",
-        "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946)",
+        "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946). Si ningún archivo cambió desde la última corrida de la misma prueba, reutiliza su salida en vez de correrla (Build Systems à la Carte, ICFP 2018)",
     ),
     (
         "copia_lecturas",

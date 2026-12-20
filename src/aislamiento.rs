@@ -307,6 +307,11 @@ impl TmpTarea {
     pub fn borrar(&self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+
+    /// La carpeta en el equipo (dentro de la jaula se ve como `/tmp`).
+    pub fn ruta(&self) -> &Path {
+        &self.0
+    }
 }
 
 /// `aislamiento.estado()`: ¿se puede crear el aislamiento? (disponible, motivo)

@@ -17,6 +17,7 @@ pub mod interactivo;
 pub mod lector_pruebas;
 pub mod mcp;
 pub mod mejoras;
+pub mod memo_pruebas;
 pub mod memoria;
 pub mod motor;
 pub mod nucleo;

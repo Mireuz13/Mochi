@@ -2913,17 +2913,65 @@ async fn ejecutar_herramienta(
             };
             let cwd = cwd.to_owned();
             let inicio = tokio::time::Instant::now();
-            let comando_ais = comando.clone();
-            let (argv, entorno) = timeout(
-                plazo,
-                tokio::task::spawn_blocking(move || aislamiento::comando(&comando_ais, &cwd, None)),
-            )
-            .await
-            .context("plazo preparando el aislamiento")??
-            .map_err(|(_, e)| anyhow::anyhow!("{e}"))?;
-            let mut argv = con_toolchains(argv);
-            if let Some(tmp) = TmpTarea::de(&principal.id) {
-                argv = tmp.montar(argv);
+            // «mundo»: si nada del proyecto cambió desde la última vez que corrió la misma prueba, se reutiliza su
+            // salida (`memo_pruebas`). Los resultados viven en el /tmp de la tarea.
+            let tmp = TmpTarea::de(&principal.id);
+            let memo = match (&tmp, extension) {
+                (Some(tmp), None)
+                    if crate::mejoras::activa("mundo_jepa")
+                        && crate::memo_pruebas::hay_prueba(&comando) =>
+                {
+                    let dir_host = tmp.ruta().join("memo");
+                    let dir_comando = if aislamiento::sin_aislamiento() {
+                        dir_host.to_string_lossy().into_owned()
+                    } else {
+                        "/tmp/memo".to_owned()
+                    };
+                    let (proyecto, comando_m, dir_m) =
+                        (perfil.proyecto.clone(), comando.clone(), dir_host.clone());
+                    tokio::task::spawn_blocking(move || {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .create(&dir_m)
+                            .ok()?;
+                        let huella = crate::memo_pruebas::huella_proyecto(&proyecto)?;
+                        crate::memo_pruebas::planear(&comando_m, &huella, &dir_m, &dir_comando)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|plan| (plan, dir_host))
+                }
+                _ => None,
+            };
+            let preparar = async |texto: &str| -> Result<(Vec<String>, Vec<(String, String)>)> {
+                let (texto, cwd) = (texto.to_owned(), cwd.clone());
+                let (argv, entorno) = timeout(
+                    plazo,
+                    tokio::task::spawn_blocking(move || aislamiento::comando(&texto, &cwd, None)),
+                )
+                .await
+                .context("plazo preparando el aislamiento")??
+                .map_err(|(_, e)| anyhow::anyhow!("{e}"))?;
+                let mut argv = con_toolchains(argv);
+                if let Some(tmp) = &tmp {
+                    argv = tmp.montar(argv);
+                }
+                Ok((argv, entorno))
+            };
+            let (mut argv, mut entorno) =
+                preparar(memo.as_ref().map_or(&comando, |(plan, _)| &plan.comando)).await?;
+            // Dentro de la jaula, la memoria solo se ve si el /tmp de la tarea quedó montado.
+            let memo = memo.filter(|(_, dir)| {
+                aislamiento::sin_aislamiento()
+                    || argv.windows(3).any(|w| {
+                        w[0] == "--bind"
+                            && Path::new(&w[1]) == dir.parent().unwrap_or(dir)
+                            && w[2] == "/tmp"
+                    })
+            });
+            if memo.is_none() && argv.iter().any(|a| a.contains("/tmp/memo/")) {
+                (argv, entorno) = preparar(&comando).await?;
             }
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..]).env_clear().envs(entorno);
@@ -2934,13 +2982,31 @@ async fn ejecutar_herramienta(
                     Ok(c) => anyhow::anyhow!(con_salidas(&c.motivo, &c.stdout, &c.stderr)),
                     Err(e) => e,
                 })?;
+            let nota_memo = match &memo {
+                Some((plan, dir)) => {
+                    let (plan_t, dir_t, proyecto) =
+                        (plan.clone(), dir.clone(), perfil.proyecto.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let huella = crate::memo_pruebas::huella_proyecto(&proyecto);
+                        crate::memo_pruebas::tras_correr(&plan_t, huella.as_deref(), &dir_t);
+                    })
+                    .await;
+                    // Con la marca de nota del harness, para que `sin_notas` la quite al comparar resultados.
+                    crate::memo_pruebas::nota(plan).map(|n| format!("{MARCA_NOTA}{n}"))
+                }
+                None => None,
+            }
+            .unwrap_or_default();
             if !out.estado.success() {
-                bail!(con_salidas(&out.estado, &out.stdout, &out.stderr));
+                bail!(
+                    "{}{nota_memo}",
+                    con_salidas(&out.estado, &out.stdout, &out.stderr)
+                );
             }
             Ok(if out.stderr.is_empty() {
-                out.stdout
+                format!("{}{nota_memo}", out.stdout)
             } else {
-                format!("{}\nstderr:\n{}", out.stdout, out.stderr)
+                format!("{}\nstderr:\n{}{nota_memo}", out.stdout, out.stderr)
             })
         }
         _ => bail!("herramienta no registrada: {tool}"),
