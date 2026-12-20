@@ -2464,10 +2464,13 @@ mod pruebas {
         match parsear(&extraer_respuesta_local(&v, true, &lista).unwrap().texto).unwrap() {
             Decision::Herramienta { nombre, argumentos } => {
                 assert_eq!(nombre, RESPUESTA_CORTADA);
-                assert_eq!(
-                    argumentos,
-                    json!({"herramienta": "escribir_archivo", "tokens": 8192, "ruta": "src/lib.rs", "lineas": 1, "razonamiento": 0})
-                );
+                let mut esperado = json!({"herramienta": "escribir_archivo", "tokens": 8192, "ruta": "src/lib.rs", "lineas": 1, "razonamiento": 0});
+                // Con `rescatar_corte` (en `cargo test` van todas las mejoras) también viaja lo ya escrito.
+                if crate::mejoras::activa("rescatar_corte") {
+                    esperado["contenido_parcial"] = json!("pub fn a() {\n");
+                    esperado["anexar"] = json!(false);
+                }
+                assert_eq!(argumentos, esperado);
             }
             otro => panic!("esperado respuesta cortada, recibido {otro:?}"),
         }
