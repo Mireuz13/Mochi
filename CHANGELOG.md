@@ -3,6 +3,7 @@
 Versiones internas del harness (la versión del crate sigue en `0.1.0`). Mediciones y reglas de aprobación en `docs/mvp.md`.
 
 ## Sin versionar — Proyecto continuo de 10 horas
+- Cuaderno: los dos brazos de Pampa encienden `tope_razonamiento_adaptativo`, `sin_pensar_tras_corte`, `recientes_sin_pasos_ajenos` y `rescatar_corte` (decisión del 20-12). Repitiendo los turnos 1 y 2 de Pampa con «mundo» y el motor falso: razonamiento estimado 39.200 → 28.500 tokens (−27 %), sin errores nuevos. Al ir en los dos, la comparación sigue midiendo solo las memorias.
 - Cuaderno: «mundo» enciende también `jepa_aprende_en_tarea` (decisión del 20-12). Repitiendo los turnos 1 y 2 de Pampa con el motor falso, el adaptador aprendió en 28 bloques sin errores.
 - Primer mensaje: una sección con varios elementos lleva su título una sola vez. «Eventos recientes» repetía el título delante de cada evento (12 veces en Pampa); si la ventana retira el primero, el siguiente toma el título.
 - Evaluaciones de Colab: cada brazo tiene su almacén de experiencia (`HARNESS_VIVO_EXPERIENCIA` en la carpeta del brazo). Sin esa variable la mejora `experiencia` no hace nada, así que hasta el 20-12 la memoria episódica de «mundo» nunca corrió en Colab. Repitiendo los turnos 1 y 2 de «rama» con «mundo», el turno 2 ya recibe dos lecciones del turno 1.

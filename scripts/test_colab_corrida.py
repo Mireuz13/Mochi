@@ -45,7 +45,8 @@ class Plan(unittest.TestCase):
         args = lanzados[0][1:]
         self.assertEqual(args[0], "scripts/eval_continua.py")
         self.assertEqual([json.loads(args[2])[i]["etiqueta"] for i in range(2)], ["rama", "mundo"])
-        self.assertEqual(json.loads(args[2])[1]["activar"], "mundo_jepa,conductas_vivas,experiencia,jepa_adaptador_v2,jepa_aprende_en_tarea")
+        self.assertEqual(json.loads(args[2])[0]["activar"], "tope_razonamiento_adaptativo,sin_pensar_tras_corte,recientes_sin_pasos_ajenos,rescatar_corte")
+        self.assertEqual(json.loads(args[2])[1]["activar"], "mundo_jepa,conductas_vivas,experiencia,jepa_adaptador_v2,jepa_aprende_en_tarea,tope_razonamiento_adaptativo,sin_pensar_tras_corte,recientes_sin_pasos_ajenos,rescatar_corte")
         self.assertEqual(args[3:], ["--horas", "0.5", "--pasos", "120", "--plazo", "1800", "--sin-avance-horas", "3",
                                     "--salida", "comparacion_continua.json"])
 
@@ -61,6 +62,9 @@ class Plan(unittest.TestCase):
         # El aviso de plan distinto da también los brazos, que cambian lo que se enciende en cada uno.
         self.assertIn("jepa_adaptador_v2", variables["BRAZOS_CONTINUA"]["mundo"]["activar"])
         self.assertIn("jepa_aprende_en_tarea", variables["BRAZOS_CONTINUA"]["mundo"]["activar"])
+        # Los ajustes de eficiencia van en los dos brazos, para que la comparación mida solo las memorias.
+        for brazo in ("rama", "mundo"):
+            self.assertIn("rescatar_corte", variables["BRAZOS_CONTINUA"][brazo]["activar"], brazo)
         self.assertEqual(CC.describir_plan(aj), "Plan: proyecto Pampa, 0.5 h por brazo (rama, mundo).")
 
     def test_un_cuaderno_abierto_viejo_no_lanza(self):
