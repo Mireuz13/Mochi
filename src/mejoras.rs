@@ -237,6 +237,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946). Si ningún archivo cambió desde la última corrida de la misma prueba, reutiliza su salida en vez de correrla (Build Systems à la Carte, ICFP 2018)",
     ),
     (
+        "resumen_tras_fijados",
+        "el resumen de los pasos retirados va después de la especificación fijada y no en el primer mensaje: así un retiro no obliga al motor a releerla (en Pampa, 19-12, ~3.500 tokens por retiro, uno cada ~5 pasos con 32K)",
+    ),
+    (
         "copia_lecturas",
         "con mundo_jepa, vuelve a poner en el pedido, una vez cada línea, lo que mostraron las lecturas que la ventana retiró. Apagada: en Pampa (19-12) agrandó el pedido hasta 41 KB, el modelo respondió el triple de largo y «mundo» hizo 13 casos contra 103 de «rama»",
     ),

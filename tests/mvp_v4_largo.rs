@@ -157,14 +157,18 @@ fn tarea_larga_de_75_pasos_retira_ventana_sin_perder_spec_ni_mapa_de_archivos() 
         Some(spec_id),
         "SPEC.md debe seguir fijada tras retirar ventana en tarea larga"
     );
-    // 2. El resumen de pasos retirados conserva el archivo modificado y la última comprobación.
+    // 2. El resumen de pasos retirados conserva el archivo modificado y la última comprobación. Con la
+    // especificación fijada va después de ella, como aviso antes del primer paso que sigue.
+    let visto = std::iter::once(ctx.prompt.as_str())
+        .chain(ctx.avisos_previos())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        ctx.prompt.contains("src/codec.rs"),
-        "el resumen de pasos retirados debe conservar archivos modificados: {}",
-        ctx.prompt
+        visto.contains("src/codec.rs"),
+        "el resumen de pasos retirados debe conservar archivos modificados: {visto}"
     );
     assert!(
-        ctx.prompt.contains("cargo test"),
+        visto.contains("cargo test"),
         "el resumen de pasos retirados debe conservar última comprobación"
     );
     Ok(())

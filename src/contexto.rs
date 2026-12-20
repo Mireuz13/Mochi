@@ -268,6 +268,14 @@ impl Contexto {
         self.conversacion_nativa.aviso_final.as_deref()
     }
 
+    /// Mensajes `user` que van entre los pasos de la conversación nativa (el resumen de lo retirado incluido).
+    pub fn avisos_previos(&self) -> impl Iterator<Item = &str> {
+        self.conversacion_nativa
+            .pasos
+            .iter()
+            .filter_map(|p| p.aviso_previo.as_deref())
+    }
+
     pub fn texto_completo(&self) -> String {
         if self.sistema.is_empty() {
             self.prompt.clone()
@@ -699,6 +707,8 @@ pub(crate) fn preparar_con_progreso(
     let mut visibles_tramo: Vec<crate::tipos::Evento> = Vec::new();
     let mut ventana_inicio = 0;
     let mut fijados_retiro: Vec<i64> = Vec::new();
+    // Pasos fijados (la especificación) que encabezan la conversación nativa tras un retiro.
+    let mut n_fijados = 0usize;
     let mut atencion_jepa: Option<(&'static str, &'static str)> = None;
     if modo_nativo {
         // Los pasos del tramo salen del contexto por bloques y no de a uno: así el prefijo de la
@@ -816,6 +826,7 @@ pub(crate) fn preparar_con_progreso(
                 pasos_nativos.push(paso);
             }
         }
+        n_fijados = fijados_nativos.len();
         if !fijados_nativos.is_empty() {
             fijados_nativos.extend(pasos_nativos);
             pasos_nativos = fijados_nativos;
@@ -1549,11 +1560,21 @@ pub(crate) fn preparar_con_progreso(
         recientes_contexto = Some(ids_recientes_incluidos);
     }
     if !pasos_retirados.is_empty() {
-        prompt.agregar(
-            limite,
-            "Pasos anteriores retirados del contexto",
-            &resumen_pasos_retirados(&pasos_retirados),
-        );
+        let resumen = resumen_pasos_retirados(&pasos_retirados);
+        // El resumen cambia en cada retiro. En el primer mensaje obligaba a releer también la especificación fijada
+        // (~3.500 tokens en Pampa) en cada retiro; después de ella, esa parte sigue en la caché del motor.
+        let despues = (modo_nativo && crate::mejoras::activa("resumen_tras_fijados"))
+            .then(|| indice_tras_fijados(&pasos_nativos, n_fijados))
+            .flatten();
+        if let Some(i) = despues {
+            let paso = &mut pasos_nativos[i];
+            paso.aviso_previo = Some(match paso.aviso_previo.take() {
+                Some(aviso) => format!("{TITULO_RETIRADOS}:\n{resumen}\n\n{aviso}"),
+                None => format!("{TITULO_RETIRADOS}:\n{resumen}"),
+            });
+        } else {
+            prompt.agregar(limite, TITULO_RETIRADOS, &resumen);
+        }
     }
     for hallazgo in &archivo.hallazgos {
         let texto = format!(
@@ -4387,6 +4408,16 @@ pub(crate) fn inicio_ventana_nativa(total: usize) -> usize {
     }
 }
 
+const TITULO_RETIRADOS: &str = "Pasos anteriores retirados del contexto";
+
+/// Primer paso después de los fijados que abre su propio mensaje `assistant` (otro lote): ahí va el resumen de lo
+/// retirado, para que el prefijo con la especificación fijada no cambie al retirar. `None` sin fijados o sin pasos
+/// después de ellos.
+fn indice_tras_fijados(pasos: &[crate::motor::PasoHerramienta], n_fijados: usize) -> Option<usize> {
+    let ultimo = pasos.get(n_fijados.checked_sub(1)?)?.lote_id;
+    (n_fijados..pasos.len()).find(|&i| ultimo.is_none() || pasos[i].lote_id != ultimo)
+}
+
 /// Una línea por paso retirado: qué herramienta, sobre qué y si falló. Los archivos siguen en disco.
 fn resumen_pasos_retirados(pasos: &[Evento]) -> String {
     let mut texto = format!(
@@ -6425,6 +6456,53 @@ mod pruebas_e5_y_fijar_spec {
         assert!(
             !ctx.prompt.contains(&format!("#{spec_id} leer_archivo")),
             "el paso fijado no debe duplicarse en el resumen de pasos retirados"
+        );
+        // El resumen va después de la especificación fijada, así un retiro no cambia el prefijo que la contiene.
+        assert!(
+            !ctx.prompt
+                .contains("Pasos anteriores retirados del contexto")
+        );
+        let tras = &ctx.conversacion_nativa.pasos[1];
+        assert!(
+            tras.aviso_previo
+                .as_deref()
+                .is_some_and(|a| a.starts_with("Pasos anteriores retirados del contexto:\n")),
+            "{:?}",
+            tras.aviso_previo
+        );
+        assert!(ctx.conversacion_nativa.pasos[0].aviso_previo.is_none());
+    }
+
+    #[test]
+    fn el_resumen_de_lo_retirado_va_despues_del_lote_fijado() {
+        use super::indice_tras_fijados;
+        let paso = |lote| crate::motor::PasoHerramienta {
+            id: 0,
+            nombre: "leer_archivo".into(),
+            argumentos: json!({}),
+            resultado: String::new(),
+            lote_id: lote,
+            razonamiento: None,
+            texto_asistente: None,
+            aviso_previo: None,
+            orden_argumentos: Vec::new(),
+        };
+        let pasos = vec![paso(Some(1)), paso(Some(1)), paso(Some(2)), paso(None)];
+        assert_eq!(
+            indice_tras_fijados(&pasos, 1),
+            Some(2),
+            "no parte el lote fijado"
+        );
+        assert_eq!(indice_tras_fijados(&pasos, 3), Some(3));
+        assert_eq!(
+            indice_tras_fijados(&pasos, 0),
+            None,
+            "sin fijados va en el primer mensaje"
+        );
+        assert_eq!(
+            indice_tras_fijados(&pasos, 4),
+            None,
+            "sin pasos después de los fijados"
         );
     }
 

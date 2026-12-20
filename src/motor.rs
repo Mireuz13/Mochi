@@ -1366,6 +1366,20 @@ fn mensajes_anthropic(prompt: &str, nativa: &ConversacionNativa) -> Vec<Value> {
         let grupo = &nativa.pasos[i..fin];
         let mut uses = Vec::with_capacity(grupo.len());
         let mut results = Vec::with_capacity(grupo.len());
+        // Mismo aviso previo que en `mensajes_openai`, para que el conteo de tokens lo incluya. Anthropic alterna
+        // `user` y `assistant`: va como texto en el mensaje `user` anterior.
+        if let Some(av) = grupo
+            .iter()
+            .find_map(|p| p.aviso_previo.as_deref().filter(|s| !s.trim().is_empty()))
+            && let Some(ultimo) = msgs.last_mut()
+        {
+            if let Some(texto) = ultimo["content"].as_str().map(str::to_owned) {
+                ultimo["content"] = json!([{"type": "text", "text": texto}]);
+            }
+            if let Some(bloques) = ultimo["content"].as_array_mut() {
+                bloques.push(json!({"type": "text", "text": av}));
+            }
+        }
         for p in grupo {
             let id = format!("call_ev_{}", p.id);
             let nombre = nombre_herramienta_nativa(&p.nombre);
@@ -2732,6 +2746,14 @@ mod pruebas {
             .filter(|m| m["role"] == "user" && m["content"] == "Aviso X")
             .count();
         assert_eq!(avisos, 1, "el aviso se inserta una sola vez por lote");
+        // El conteo con /v1/messages/count_tokens también lo lleva, en el `user` anterior y una vez.
+        let a = mensajes_anthropic("objetivo", &conv);
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert_eq!(
+            a[0]["content"],
+            json!([{"type": "text", "text": "objetivo"}, {"type": "text", "text": "Aviso X"}])
+        );
+        assert_eq!(a[1]["role"], "assistant");
     }
 
     #[test]
