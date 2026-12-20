@@ -237,6 +237,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946)",
     ),
     (
+        "copia_lecturas",
+        "con mundo_jepa, vuelve a poner en el pedido, una vez cada línea, lo que mostraron las lecturas que la ventana retiró. Apagada: en Pampa (19-12) agrandó el pedido hasta 41 KB, el modelo respondió el triple de largo y «mundo» hizo 13 casos contra 103 de «rama»",
+    ),
+    (
         "conductas_vivas",
         "al cerrar cada tarea rehace la caja de conductas con las últimas 25 tareas (0,13 s medido sobre la base de la corrida de 10 h); sin esto la caja solo se arma con el comando `conductas`, así que en Colab las conductas nunca intervenían",
     ),
@@ -279,6 +283,7 @@ pub const EXPERIMENTALES: &[&str] = &[
     "jepa_adaptador_v2",
     "conductas_vivas",
     "mundo_jepa",
+    "copia_lecturas",
 ];
 
 fn lista(variable: &str) -> Vec<String> {

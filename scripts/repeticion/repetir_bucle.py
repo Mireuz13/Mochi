@@ -9,7 +9,10 @@ los casos de Pampa tenía delante (lo que quedaba en su ventana de 32.768 tokens
 
 No mide si un modelo real deja de leer y escribe código: un motor que repite un guion no reacciona a nada.
 
-Uso, desde scripts/:  python3 repeticion/repetir_bucle.py
+Uso, desde scripts/:  python3 repeticion/repetir_bucle.py [traza.json] [activar de «mundo»]
+Trazas: bucle_pampa_turno1.json (17-12, el bucle de lecturas) y pampa_mundo_19dic_turno1.json (19-12, «mundo» con la
+copia de lecturas: 13 casos contra 103 de «rama»). Para comparar con la copia, el segundo argumento puede ser
+mundo_jepa,conductas_vivas,experiencia,copia_lecturas.
 Necesita el binario compilado (HARNESS_VIVO_BIN, o target/debug/harness-vivo) y bubblewrap en el PATH.
 """
 import json, os, socket, sqlite3, subprocess, sys, tempfile, time
@@ -18,7 +21,10 @@ from pathlib import Path
 AQUI = Path(__file__).resolve().parent
 SCRIPTS = AQUI.parent
 MARCA = "[memoria] No te lo muestro otra vez"
-BRAZOS = [("rama", ""), ("mundo", "mundo_jepa,conductas_vivas,experiencia")]
+TRAZA = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else AQUI / "bucle_pampa_turno1.json"
+# Un solo turno: el guion corto cabe en el mínimo de 60 s; el de 113 llamadas corre pruebas de verdad y tarda más.
+HORAS = "0.005" if TRAZA.name == "bucle_pampa_turno1.json" else "0.06"
+BRAZOS = [("rama", ""), ("mundo", sys.argv[2] if len(sys.argv) > 2 else "mundo_jepa,conductas_vivas,experiencia")]
 
 
 def puerto_libre():
@@ -76,13 +82,13 @@ def main():
         puerto = puerto_libre()
         registro = salida / f"pedidos_{etiqueta}.jsonl"
         motor = subprocess.Popen([sys.executable, str(AQUI / "motor_falso.py"), str(puerto),
-                                  str(AQUI / "bucle_pampa_turno1.json")], env=dict(os.environ, MOTOR_REGISTRO=str(registro)))
+                                  str(TRAZA)], env=dict(os.environ, MOTOR_REGISTRO=str(registro)))
         time.sleep(1)
         try:
             env = dict(os.environ, HARNESS_VIVO_BIN=binario, HARNESS_VIVO_EVAL_MOTOR=f"http://127.0.0.1:{puerto}",
                        HARNESS_VIVO_EVAL_SALIDA=str(salida))
             brazos = json.dumps([{"modelo": "falso", "etiqueta": etiqueta, "activar": activar}])
-            subprocess.run([sys.executable, "eval_continua.py", "--brazos", brazos, "--horas", "0.005", "--pasos", "70",
+            subprocess.run([sys.executable, "eval_continua.py", "--brazos", brazos, "--horas", HORAS, "--pasos", "125",
                             "--plazo", "900", "--salida", f"comp_{etiqueta}.json"],
                            cwd=SCRIPTS, env=env, check=True, timeout=900, stdout=subprocess.DEVNULL)
         finally:

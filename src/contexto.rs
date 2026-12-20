@@ -1755,7 +1755,11 @@ pub(crate) fn preparar_con_progreso(
     );
     // «mundo»: lo que mostraron las lecturas retiradas vuelve una sola vez, con su propio tope y fuera del
     // presupuesto de secciones. Depende solo de los pasos retirados, así que cambia únicamente al retirar un bloque.
-    if modo_nativo && crate::mejoras::activa("mundo_jepa") && !pasos_retirados.is_empty() {
+    if modo_nativo
+        && crate::mejoras::activa("mundo_jepa")
+        && crate::mejoras::activa("copia_lecturas")
+        && !pasos_retirados.is_empty()
+    {
         let (copia, _, lecturas) =
             crate::guardias::copia_de_lecturas(&pasos_retirados, &visibles_tramo);
         if !copia.is_empty() {

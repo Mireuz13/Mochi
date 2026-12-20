@@ -156,6 +156,7 @@ impl GuardiaHerramienta for GuardiaRelectura {
             ctx.nombre,
             ctx.argumentos,
             salida_actual,
+            crate::mejoras::activa("copia_lecturas"),
         )?
         .map(|nota| Intervencion {
             etiqueta: "relectura",
@@ -381,6 +382,7 @@ pub(crate) fn nota_relectura(
     nombre: &str,
     argumentos: &Value,
     salida: &str,
+    con_copia: bool,
 ) -> Result<Option<String>> {
     if !es_lectura_de_contenido(nombre, argumentos) {
         return Ok(None);
@@ -395,7 +397,12 @@ pub(crate) fn nota_relectura(
     let pasos = db.ultimos_pasos(tarea, 256)?;
     let (a_la_vista, retirados, visibles) = pasos_a_la_vista(db, tarea)?;
     // Lo retirado que va en la copia de lecturas sigue a la vista (ver `copia_de_lecturas`).
-    let (_, en_copia, lecturas_copia) = copia_de_lecturas(&retirados, &visibles);
+    // Con la copia en el pedido (`copia_lecturas`), lo que trae cuenta como visto.
+    let (_, en_copia, lecturas_copia) = if con_copia {
+        copia_de_lecturas(&retirados, &visibles)
+    } else {
+        Default::default()
+    };
     let mut vistas = std::collections::HashSet::<String>::new();
     let mut lecturas = 0usize;
     for e in pasos.iter().rev() {
@@ -1477,7 +1484,7 @@ mod pruebas {
         };
         let cat = |c: &str| json!({"comando": c});
         let nota =
-            |args: Value, salida: &str| nota_relectura(&db, &tarea.id, "bash", &args, salida);
+            |args: Value, salida: &str| nota_relectura(&db, &tarea.id, "bash", &args, salida, true);
         // Pampa, 2026-12-17: las mismas carpetas otra vez, en otra combinación.
         assert!(
             nota(cat("cat casos/01/*.pampa"), &lexico)?.is_none(),
@@ -1529,7 +1536,8 @@ mod pruebas {
                 &tarea.id,
                 "bash",
                 &cat("python3 tests/correr.py"),
-                &lexico
+                &lexico,
+                true
             )?
             .is_none(),
             "solo lecturas"
@@ -1555,7 +1563,8 @@ mod pruebas {
                 &tarea.id,
                 "leer_archivo",
                 &json!({"ruta": "SPEC.md"}),
-                &numerada
+                &numerada,
+                true
             )?
             .is_some()
         );
@@ -1619,7 +1628,26 @@ mod pruebas {
         );
         assert!(vistas.contains("si clases_3 > 1 {"));
         // Lo que está en la copia sigue a la vista: releerlo se corta.
-        let nota = nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?;
+        // Sin la copia (`copia_lecturas` apagada) lo retirado no está a la vista: releerlo pasa entero.
+        assert!(
+            nota_relectura(
+                &db,
+                &tarea.id,
+                "bash",
+                &cat("cat casos/09/*"),
+                &listas,
+                false
+            )?
+            .is_none()
+        );
+        let nota = nota_relectura(
+            &db,
+            &tarea.id,
+            "bash",
+            &cat("cat casos/09/*"),
+            &listas,
+            true,
+        )?;
         assert!(nota.is_some_and(|n| n.starts_with(MARCA_RELECTURA)));
         // Escribir su propio código no saca los casos de la copia: releerlos se sigue cortando.
         paso(
@@ -1627,14 +1655,34 @@ mod pruebas {
             json!({"ruta": "pampa/interprete.py", "contenido": "x"}),
             "ok",
         )?;
-        assert!(nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?.is_some());
+        assert!(
+            nota_relectura(
+                &db,
+                &tarea.id,
+                "bash",
+                &cat("cat casos/09/*"),
+                &listas,
+                true
+            )?
+            .is_some()
+        );
         // Escribir en una carpeta que se leyó deja fuera esa lectura: releerla pasa entera.
         paso(
             "escribir_archivo",
             json!({"ruta": "casos/09/nuevo.pampa", "contenido": "x"}),
             "ok",
         )?;
-        assert!(nota_relectura(&db, &tarea.id, "bash", &cat("cat casos/09/*"), &listas)?.is_none());
+        assert!(
+            nota_relectura(
+                &db,
+                &tarea.id,
+                "bash",
+                &cat("cat casos/09/*"),
+                &listas,
+                true
+            )?
+            .is_none()
+        );
         Ok(())
     }
 
