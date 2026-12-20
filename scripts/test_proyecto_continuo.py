@@ -313,5 +313,38 @@ class Bucle(unittest.TestCase):
         self.assertEqual(r["turnos"], 6)
 
 
+class CorrerPruebas(unittest.TestCase):
+    """`tests/correr.py` del proyecto: su informe tiene que llegar antes de que el harness corte el comando."""
+
+    def setUp(self):
+        import contextlib, io
+        self.C = P.correr
+        self.salida = io.StringIO()
+        self.redir = contextlib.redirect_stdout(self.salida)
+
+    def correr(self, resultados):
+        viejo, viejos_casos = self.C.correr_caso, self.C.CASOS
+        it = iter(resultados)
+        self.C.correr_caso = lambda c: next(it)
+        self.C.CASOS = Path(self.C.__file__).resolve().parent.parent / "casos"   # en el repositorio, junto a pruebas/
+        try:
+            with self.redir:
+                codigo = self.C.main(["01"])
+        finally:
+            self.C.correr_caso, self.C.CASOS = viejo, viejos_casos
+        return codigo, self.salida.getvalue()
+
+    def test_dos_casos_colgados_seguidos_paran_la_corrida(self):
+        colgado = (False, f"tardó más de {self.C.LIMITE_S} s")
+        codigo, texto = self.correr([(True, ""), colgado, colgado] + [(True, "")] * 50)
+        self.assertEqual(codigo, 1)
+        self.assertIn("Paré: 2 casos seguidos", texto)
+        self.assertIn("1 de 12 casos pasan (3 corridos)", texto)
+
+    def test_sin_colgados_corre_todo(self):
+        codigo, texto = self.correr([(True, "")] * 12)
+        self.assertEqual((codigo, texto.strip()), (0, "12 de 12 casos pasan"))
+
+
 if __name__ == "__main__":
     unittest.main()

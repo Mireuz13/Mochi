@@ -5,12 +5,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 AQUI = Path(__file__).resolve().parent
 RAIZ = AQUI.parent
 CASOS = AQUI / "casos"
 LIMITE_S = 10
+# El harness corta un comando a los ~120 s y, con `| tail`, sin mostrar nada: el informe tiene que llegar antes.
+LIMITE_TOTAL_S = 90
+COLGADOS_SEGUIDOS = 2
 
 
 def esperado(fuente: str) -> dict:
@@ -63,14 +67,25 @@ def casos(etapa: str = "") -> list[Path]:
 def main(argv: list[str]) -> int:
     etapa = argv[0] if argv else ""
     todos = casos(etapa)
-    fallan = 0
+    fallan = corridos = colgados = 0
+    inicio = time.monotonic()
     for c in todos:
+        if time.monotonic() - inicio > LIMITE_TOTAL_S:
+            print(f"Paré a los {LIMITE_TOTAL_S} s sin correr {len(todos) - corridos} casos: corre una etapa, "
+                  "por ejemplo `python3 tests/correr.py 05`.")
+            break
         ok, motivo = correr_caso(c)
+        corridos += 1
         if not ok:
             fallan += 1
-            print(f"FALLA {c.relative_to(CASOS)}: {motivo}")
-    print(f"{len(todos) - fallan} de {len(todos)} casos pasan")
-    return 1 if fallan else 0
+            print(f"FALLA {c.relative_to(CASOS)}: {motivo}", flush=True)
+        colgados = colgados + 1 if motivo.startswith("tardó más de") else 0
+        if colgados >= COLGADOS_SEGUIDOS:
+            print(f"Paré: {colgados} casos seguidos tardaron más de {LIMITE_S} s. Suele ser un bucle que no termina "
+                  "en el intérprete; córrelo a mano con uno de esos casos y `timeout 10`.")
+            break
+    print(f"{corridos - fallan} de {len(todos)} casos pasan" + (f" ({corridos} corridos)" if corridos < len(todos) else ""))
+    return 1 if fallan or corridos < len(todos) else 0
 
 
 if __name__ == "__main__":
