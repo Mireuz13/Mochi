@@ -207,6 +207,9 @@ pub struct ConversacionNativa {
     pub escape_bucle: Option<(f32, u64, f32)>,
     /// Esfuerzo explícito por turno (`"none" | "low" | "medium" | "high" | "max"`), sin env var global.
     pub esfuerzo_usuario: Option<String>,
+    /// Tope de razonamiento estimado con lo que el modelo suele pensar en esta tarea (`tope_razonamiento_adaptativo`).
+    /// Solo baja el tope cuando no hay esfuerzo explícito.
+    pub tope_adaptativo: Option<u32>,
     /// En este turno solo queda responder (`contexto::toca_cerrar`): la respuesta final llega en el `hito` de `continuar`.
     ///
     /// Con el puro aviso el modelo pensaba «ya está, escribo el resumen» y llamaba otra vez a `bash`. Sin herramientas en el pedido
@@ -818,7 +821,8 @@ impl MotorIntegrado {
                                         esfuerzo_explicito,
                                         s.razonamiento,
                                         tope,
-                                    );
+                                    )
+                                    .map(|t| nativa.tope_adaptativo.map_or(t, |a| t.min(a)));
                                 }
                             }
                         }
@@ -2670,6 +2674,7 @@ mod pruebas {
             latente: PerfilLatente::default(),
             escape_bucle: None,
             esfuerzo_usuario: None,
+            tope_adaptativo: None,
             cerrar: false,
         };
         let msgs = mensajes_openai("objetivo", &conv);
@@ -2734,6 +2739,7 @@ mod pruebas {
             latente: PerfilLatente::default(),
             escape_bucle: None,
             esfuerzo_usuario: None,
+            tope_adaptativo: None,
             cerrar: false,
         };
         let msgs = mensajes_openai("objetivo", &conv);

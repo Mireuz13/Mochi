@@ -51,7 +51,9 @@ class H(BaseHTTPRequestHandler):
             # Opcional: guarda lo que el harness le habría puesto delante al modelo en cada paso.
             if os.environ.get("MOTOR_REGISTRO"):
                 with open(os.environ["MOTOR_REGISTRO"], "a") as f:
-                    f.write(json.dumps({"paso": i, "mensajes": cuerpo.get("messages", [])}, ensure_ascii=False) + "\n")
+                    f.write(json.dumps({"paso": i, "mensajes": cuerpo.get("messages", []),
+                                        "tope": cuerpo.get("reasoning_budget_tokens"),
+                                        "pensar": pensar(cuerpo)}, ensure_ascii=False) + "\n")
         # Opcional: espera antes de cada llamada, para ensayar una corrida con tiempos parecidos a los de Qwen.
         time.sleep(float(os.environ.get("MOTOR_PAUSA_S", "0")))
         if i < len(LLAMADAS):
@@ -59,23 +61,47 @@ class H(BaseHTTPRequestHandler):
         else:
             nombre, args = "finalizar", {"respuesta": "Fin del guion."}
         llamada = {"id": f"c{i}", "type": "function", "function": {"name": nombre, "arguments": json.dumps(args)}}
+        razon = razonamiento(LLAMADAS[i].get("razonamiento") if i < len(LLAMADAS) else None, cuerpo)
         # Tokens de entrada estimados del largo real del pedido (~3,5 caracteres por token), para que la ventana del
         # harness retire pasos como lo haría con el modelo de verdad.
         entrada = len(json.dumps(cuerpo.get("messages", []), ensure_ascii=False)) * 2 // 7
-        uso = {"prompt_tokens": entrada, "completion_tokens": 40, "total_tokens": entrada + 40}
+        salida = 40 + int(len(razon) / CARACTERES_POR_TOKEN)
+        uso = {"prompt_tokens": entrada, "completion_tokens": salida, "total_tokens": entrada + salida}
         if cuerpo.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for tr in [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", "tool_calls": [{"index": 0, **llamada}]}}]},
+            for tr in [*([{"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": razon}}]}] if razon else []),
+                       {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "", "tool_calls": [{"index": 0, **llamada}]}}]},
                        {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]},
                        {"choices": [], "usage": uso}]:
                 self.wfile.write(f"data: {json.dumps(tr)}\n\n".encode())
             self.wfile.write(b"data: [DONE]\n\n")
             return
         self._json({"choices": [{"index": 0, "finish_reason": "tool_calls",
-                                 "message": {"role": "assistant", "content": "", "tool_calls": [llamada]}}],
+                                 "message": {"role": "assistant", "content": "", "tool_calls": [llamada],
+                                             **({"reasoning_content": razon} if razon else {})}}],
                     "usage": uso})
+
+
+# Razonamiento grabado en la traza (campo opcional `razonamiento`): se devuelve como lo haría PolyStrata. Si el pedido
+# apaga el razonamiento no hay; si el tope del pedido es menor que el largo, se corta con la frase de PolyStrata.
+FRASE_DE_CORTE = "I have thought about this long enough; time to give my answer."
+CARACTERES_POR_TOKEN = 3.9
+
+
+def pensar(cuerpo: dict) -> bool:
+    return (cuerpo.get("chat_template_kwargs") or {}).get("enable_thinking", True) is not False
+
+
+def razonamiento(texto, cuerpo: dict) -> str:
+    if not texto or not pensar(cuerpo):
+        return ""
+    sin_frase = texto.rstrip().removesuffix(FRASE_DE_CORTE).rstrip()
+    tope = cuerpo.get("reasoning_budget_tokens")
+    if tope and len(sin_frase) > tope * CARACTERES_POR_TOKEN:
+        return sin_frase[:int(tope * CARACTERES_POR_TOKEN)] + "\n\n" + FRASE_DE_CORTE
+    return texto
 
 
 if __name__ == "__main__":

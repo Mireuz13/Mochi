@@ -241,6 +241,14 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "el resumen de los pasos retirados va después de la especificación fijada y no en el primer mensaje: así un retiro no obliga al motor a releerla (en Pampa, 19-12, ~3.500 tokens por retiro, uno cada ~5 pasos con 32K)",
     ),
     (
+        "sin_pensar_tras_corte",
+        "si el paso anterior llegó al tope de razonamiento sin escribir nada, este va sin razonamiento: el modelo responde directo con su acción (NoThinking, Ma et al. 2025, arXiv 2504.09858: con poco presupuesto de tokens, no pensar rinde igual o mejor). En el turno 1 de Pampa (19-12) pasó 7 veces en «rama» y 12 en «mundo», a ~50 s cada una, casi siempre con el intérprete a medio escribir en el razonamiento",
+    ),
+    (
+        "tope_razonamiento_adaptativo",
+        "sin esfuerzo explícito, el tope de razonamiento de cada paso es media + 4 desviaciones del largo de los razonamientos que el modelo terminó solo en el tramo, entre 1.024 y 3.072 tokens (el estimador de plazos de TCP, RFC 6298). En Pampa (19-12) el 99 % terminó bajo 600 tokens y 21 de los 22 que pasaron de 2.000 no escribieron nada",
+    ),
+    (
         "copia_lecturas",
         "con mundo_jepa, vuelve a poner en el pedido, una vez cada línea, lo que mostraron las lecturas que la ventana retiró. Apagada: en Pampa (19-12) agrandó el pedido hasta 41 KB, el modelo respondió el triple de largo y «mundo» hizo 13 casos contra 103 de «rama»",
     ),
@@ -288,6 +296,8 @@ pub const EXPERIMENTALES: &[&str] = &[
     "conductas_vivas",
     "mundo_jepa",
     "copia_lecturas",
+    "sin_pensar_tras_corte",
+    "tope_razonamiento_adaptativo",
 ];
 
 fn lista(variable: &str) -> Vec<String> {

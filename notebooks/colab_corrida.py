@@ -1043,7 +1043,8 @@ def escribir_tabla_brazos(e) -> int:
                                  # Lo que dice si se quedó leyendo (scripts/eval_continua.py, actividad_lecturas).
                                  "lecturas": r.get("lecturas", ""),
                                  "relecturas_cortadas": r.get("relecturas_cortadas", ""),
-                                 "primera_escritura_turno1": r.get("primera_escritura_turno1", "")})
+                                 "primera_escritura_turno1": r.get("primera_escritura_turno1", ""),
+                                 "razonamientos_al_tope": r.get("cortes_razonamiento", "")})
                 elif sub == "ab_largas":
                     fila.update({"ok": f"{r['ok']}/{r['n']}", "errores_herr": r["errores_herr"],
                                  "raz_tok": r["raz_tok_medio"], "dur_s": r["duracion_media_s"],

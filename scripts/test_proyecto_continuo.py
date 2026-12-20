@@ -126,6 +126,29 @@ class Proyecto(unittest.TestCase):
         self.assertEqual(P.pruebas_cambiadas(self.ws), [])
 
 
+class Actividad(unittest.TestCase):
+    def test_cuenta_lecturas_primera_escritura_y_razonamientos_al_tope(self):
+        import sqlite3  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "estado.sqlite"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE eventos(id INTEGER PRIMARY KEY, tarea TEXT, tipo TEXT, contenido TEXT)")
+            filas = [
+                ("decision", {"razonamiento_paso": "voy a leer"}),
+                ("herramienta", {"nombre": "leer_archivo", "argumentos": {"ruta": "SPEC.md"}, "salida": "x"}),
+                ("decision", {"razonamiento_paso": "class Parser: ...\n\n" + EC.FRASE_DE_CORTE}),
+                ("herramienta", {"nombre": "bash", "argumentos": {"comando": "cat tests/a.pampa"}, "salida": "y"}),
+                ("herramienta", {"nombre": "escribir_archivo", "argumentos": {"ruta": "a.py"}, "salida": "creado"}),
+            ]
+            for tipo, c in filas:
+                con.execute("INSERT INTO eventos(tarea,tipo,contenido) VALUES ('t',?,?)", (tipo, json.dumps(c)))
+            con.commit()
+            con.close()
+            a = EC.actividad_lecturas(db, "t")
+        self.assertEqual(a, {"lecturas": 2, "relecturas_cortadas": 0, "primera_escritura": 3,
+                             "cortes_razonamiento": 1})
+
+
 class Reanudar(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

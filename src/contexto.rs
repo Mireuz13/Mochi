@@ -241,6 +241,12 @@ pub struct Contexto {
     /// Huella corta del primer mensaje: si cambia entre pasos, la caché KV se pierde desde ahí.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub huella_prompt: String,
+    /// Este paso va sin razonamiento porque el anterior llegó a su tope sin escribir nada.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sin_pensar: bool,
+    /// Tope de razonamiento adaptativo de este paso, si lo hubo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tope_adaptativo: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -709,6 +715,10 @@ pub(crate) fn preparar_con_progreso(
     let mut fijados_retiro: Vec<i64> = Vec::new();
     // Pasos fijados (la especificación) que encabezan la conversación nativa tras un retiro.
     let mut n_fijados = 0usize;
+    // El paso anterior llegó al tope de razonamiento sin escribir nada: este va sin pensar (`sin_pensar_tras_corte`).
+    let mut sin_pensar = false;
+    // Tope de razonamiento según lo que el modelo suele pensar en este tramo (`tope_razonamiento_adaptativo`).
+    let mut tope_adaptativo = None;
     let mut atencion_jepa: Option<(&'static str, &'static str)> = None;
     if modo_nativo {
         // Los pasos del tramo salen del contexto por bloques y no de a uno: así el prefijo de la
@@ -803,6 +813,13 @@ pub(crate) fn preparar_con_progreso(
             HashSet::new()
         };
         let decisiones_tramo = db.decisiones_del_tramo(&tarea.id, ultimo_hito_id)?;
+        if crate::mejoras::activa("tope_razonamiento_adaptativo") {
+            tope_adaptativo = crate::oop::razonamiento_historial::tope_adaptativo(
+                decisiones_tramo
+                    .iter()
+                    .filter_map(|(_, r, _, _)| r.as_deref()),
+            );
+        }
         let vincular_decision = |paso: &mut PasoHerramienta| {
             vincular_decision_con(&decisiones_tramo, paso);
         };
@@ -839,6 +856,8 @@ pub(crate) fn preparar_con_progreso(
             if crate::mejoras::activa("atencion_jepa") {
                 atencion_jepa = senal.etiqueta.zip(senal.directiva);
             }
+            sin_pensar = crate::mejoras::activa("sin_pensar_tras_corte")
+                && historial::ultimo_cortado_sin_escribir(&pasos_nativos);
             historial::filtrar(&mut pasos_nativos, &historial::cadena(), senal.frena_bucle);
         }
     }
@@ -1687,7 +1706,12 @@ pub(crate) fn preparar_con_progreso(
             aviso_final: (!avisos_nativos.is_empty()).then(|| avisos_nativos.join("\n\n")),
             latente: perfil_latente,
             escape_bucle: crate::motor::temperatura_escape_bucle(bloqueos),
-            esfuerzo_usuario: politica.esfuerzo_usuario.clone(),
+            // Un esfuerzo pedido por el usuario manda sobre `sin_pensar`.
+            esfuerzo_usuario: politica
+                .esfuerzo_usuario
+                .clone()
+                .or_else(|| sin_pensar.then(|| "none".to_owned())),
+            tope_adaptativo,
             cerrar,
         }
     } else {
@@ -1842,6 +1866,8 @@ pub(crate) fn preparar_con_progreso(
         ventana_inicio,
         fijados_retiro,
         huella_prompt: String::new(),
+        sin_pensar,
+        tope_adaptativo,
     })
 }
 

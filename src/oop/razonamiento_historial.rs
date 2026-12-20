@@ -72,6 +72,59 @@ fn escribe(p: &PasoHerramienta) -> bool {
         }
 }
 
+/// Si el último paso de `pasos` fue un razonamiento que el motor cortó por su tope sin que el paso escribiera nada.
+pub fn ultimo_cortado_sin_escribir(pasos: &[PasoHerramienta]) -> bool {
+    let Some(ultimo) = pasos.last() else {
+        return false;
+    };
+    let inicio = match ultimo.lote_id {
+        Some(l) => pasos
+            .iter()
+            .rposition(|p| p.lote_id != Some(l))
+            .map_or(0, |i| i + 1),
+        None => pasos.len() - 1,
+    };
+    let lote = &pasos[inicio..];
+    lote.iter()
+        .find_map(|p| p.razonamiento.as_deref())
+        .is_some_and(cortado)
+        && !lote.iter().any(escribe)
+}
+
+/// Caracteres por token del razonamiento, medido en Pampa (19-12): los cortados a 3.072 tokens median ~12.000.
+const CARACTERES_POR_TOKEN: f64 = 3.9;
+/// Razonamientos terminados solos que hacen falta para estimar, y cuántos de los últimos se miran.
+const MUESTRAS_MIN: usize = 8;
+const MUESTRAS_MAX: usize = 32;
+/// Límites del tope adaptativo, en tokens: el piso es el del esfuerzo «low» y el techo el tope fijo de hoy.
+const TOPE_PISO: f64 = 1024.0;
+const TOPE_TECHO: f64 = 3072.0;
+
+/// Tope de razonamiento para el próximo paso, a partir del largo de los razonamientos que el modelo terminó solo en esta
+/// tarea: media + 4 desviaciones, entre 1.024 y 3.072 tokens. Es el estimador del plazo de retransmisión de TCP
+/// (Jacobson 1988, RFC 6298: SRTT + 4·RTTVAR), que acota la espera por lo que suele tardar y no por el peor caso.
+///
+/// Por qué: en Pampa (19-12) el largo era bimodal. De 486 razonamientos que terminaron solos, el 99 % midió menos de
+/// 600 tokens y solo 3 más de 2.000; otros 19 llegaron al tope de 3.072 (~50 s cada uno). De esos 22 largos, 21 pasos
+/// no escribieron nada. Pensar más no ayudó: con presupuesto acotado no pensar rinde igual o mejor (Ma et al. 2025,
+/// arXiv 2504.09858) y las cadenas más cortas aciertan más (Hassid et al. 2025, arXiv 2505.17813).
+/// `None` con menos de 8 muestras: se queda el tope de siempre.
+pub fn tope_adaptativo<'a>(razonamientos: impl IntoIterator<Item = &'a str>) -> Option<u32> {
+    let largos: Vec<f64> = razonamientos
+        .into_iter()
+        .filter(|r| !cortado(r))
+        .map(|r| r.chars().count() as f64 / CARACTERES_POR_TOKEN)
+        .collect();
+    let largos = &largos[largos.len().saturating_sub(MUESTRAS_MAX)..];
+    if largos.len() < MUESTRAS_MIN {
+        return None;
+    }
+    let n = largos.len() as f64;
+    let media = largos.iter().sum::<f64>() / n;
+    let desvio = (largos.iter().map(|x| (x - media).powi(2)).sum::<f64>() / n).sqrt();
+    Some((media + 4.0 * desvio).clamp(TOPE_PISO, TOPE_TECHO).round() as u32)
+}
+
 /// Lo que el modelo ya pensó, en tramos de 8 palabras seguidas.
 #[derive(Default)]
 pub struct YaPensado(HashSet<u64>);
@@ -208,6 +261,59 @@ mod pruebas {
 
     fn cortado() -> String {
         format!("{}\n\n{FRASE_DE_CORTE}", "fn render() {} ".repeat(60))
+    }
+
+    #[test]
+    fn el_tope_adaptativo_sigue_lo_que_el_modelo_suele_pensar() {
+        let corto = "x".repeat(400); // ~100 tokens
+        assert_eq!(
+            tope_adaptativo(vec![corto.as_str(); 7]),
+            None,
+            "pocas muestras"
+        );
+        assert_eq!(tope_adaptativo(vec![corto.as_str(); 8]), Some(1024), "piso");
+        // Los cortados no cuentan: miden el tope y no lo que el modelo necesitaba.
+        let c = cortado();
+        let mut con_cortes = vec![corto.as_str(); 8];
+        con_cortes.extend([c.as_str(); 5]);
+        assert_eq!(tope_adaptativo(con_cortes), Some(1024));
+        // Una tarea que piensa largo de verdad sube el tope, hasta el de siempre.
+        let largo = "x".repeat(8000);
+        let mut variado = vec![corto.as_str(); 6];
+        variado.extend([largo.as_str(); 2]);
+        let t = tope_adaptativo(variado).unwrap();
+        assert!(t > 2000 && t <= 3072, "{t}");
+        let muy_largo = "x".repeat(13_000);
+        assert_eq!(
+            tope_adaptativo(vec![muy_largo.as_str(); 8]),
+            Some(3072),
+            "techo"
+        );
+    }
+
+    #[test]
+    fn el_ultimo_cortado_sin_escribir_mira_solo_el_ultimo_lote() {
+        let c = cortado();
+        assert!(!ultimo_cortado_sin_escribir(&[]));
+        assert!(ultimo_cortado_sin_escribir(&[
+            paso(1, "listar", "x", "corto"),
+            paso(2, "leer_archivo", "x", &c),
+            paso(2, "listar", "x", &c),
+        ]));
+        assert!(
+            !ultimo_cortado_sin_escribir(&[
+                paso(1, "listar", "x", &c),
+                paso(2, "listar", "x", "corto")
+            ]),
+            "un corte anterior ya no cuenta"
+        );
+        assert!(
+            !ultimo_cortado_sin_escribir(&[
+                paso(2, "listar", "x", &c),
+                paso(2, "escribir_archivo", "creado: a", &c)
+            ]),
+            "el lote escribió"
+        );
     }
 
     #[test]

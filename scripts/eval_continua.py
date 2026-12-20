@@ -77,6 +77,9 @@ def es_lectura(comando: str) -> bool:
     return bool(partes) and all(p.split()[0] in LEEN or p.startswith("echo") for p in partes)
 
 
+FRASE_DE_CORTE = "I have thought about this long enough; time to give my answer."
+
+
 def actividad_lecturas(db_path: Path, tid: str) -> dict:
     """Lo que dice si el modelo se quedó leyendo: lecturas, relecturas que la memoria cortó y en qué paso escribió por
     primera vez (contado entre las llamadas a herramientas del turno; 0 si no escribió)."""
@@ -88,6 +91,10 @@ def actividad_lecturas(db_path: Path, tid: str) -> dict:
     try:
         filas = con.execute("SELECT contenido FROM eventos WHERE tarea=? AND tipo IN ('herramienta','fallo_herramienta') "
                             "ORDER BY id", (tid,)).fetchall()
+        # Razonamientos que el motor cerró al llegar a su tope (src/oop/razonamiento_historial.rs, FRASE_DE_CORTE).
+        cortes = con.execute("SELECT count(*) FROM eventos WHERE tarea=? AND tipo='decision' AND json_valid(contenido) "
+                             "AND rtrim(json_extract(contenido, '$.razonamiento_paso'), ' ' || char(10)) LIKE ?",
+                             (tid, "%" + FRASE_DE_CORTE)).fetchone()[0]
     except sqlite3.Error:
         return {}
     finally:
@@ -105,7 +112,8 @@ def actividad_lecturas(db_path: Path, tid: str) -> dict:
                 str((d.get("argumentos") or {}).get("comando", "")))):
             lecturas += 1
             cortadas += str(d.get("salida") or "").startswith(MARCA_RELECTURA)
-    return {"lecturas": lecturas, "relecturas_cortadas": cortadas, "primera_escritura": primera}
+    return {"lecturas": lecturas, "relecturas_cortadas": cortadas, "primera_escritura": primera,
+            "cortes_razonamiento": cortes}
 
 
 def resumir(prog: dict) -> dict:
@@ -131,6 +139,7 @@ def resumir(prog: dict) -> dict:
         "aprendió": suma("aprendió"),
         "lecturas": suma("lecturas"),
         "relecturas_cortadas": suma("relecturas_cortadas"),
+        "cortes_razonamiento": suma("cortes_razonamiento"),
         # Paso del primer turno en que escribió por primera vez (0: no escribió en ese turno).
         "primera_escritura_turno1": t[0].get("primera_escritura", 0) if t else 0,
         "tocó_pruebas": any(x["eval"].get("tocó_pruebas") for x in t),
@@ -251,6 +260,7 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
                 f"err={met.get('errores_herr', 0)} señales={jepa.get('señales', 0)} atención={jepa.get('atención', 0)} "
                 f"aprendió={jepa.get('aprendió', 0)} lecturas={jepa.get('lecturas', 0)} "
                 f"cortadas={jepa.get('relecturas_cortadas', 0)} escribe_en={jepa.get('primera_escritura', 0) or '-'} "
+                f"topes={jepa.get('cortes_razonamiento', 0)} "
                 f"dur={dur:6.1f}s",
                 flush=True,
             )
@@ -299,7 +309,8 @@ def main() -> None:
         print(f"{k:12s}: casos {r['pasan']}/{r['total']} (mejor {r['mejor']}, etapas completas {r['etapas_completas']}) "
               f"| {r['horas']} h, {r['turnos']} turnos, fin={r['fin']} | err={r['errores_herr']} | JEPA señales="
               f"{r['señales']} atención={r['atención']} aprendió={r['aprendió']} | lecturas={r['lecturas']} "
-              f"cortadas={r['relecturas_cortadas']} primera escritura (turno 1)={r['primera_escritura_turno1'] or 'no'}")
+              f"cortadas={r['relecturas_cortadas']} primera escritura (turno 1)={r['primera_escritura_turno1'] or 'no'} "
+              f"| razonamientos al tope={r.get('cortes_razonamiento', 0)}")
 
 
 if __name__ == "__main__":
