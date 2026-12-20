@@ -86,7 +86,7 @@ def correr_brazo(model_id: str, etiqueta: str, rondas: int, pasos: int, plazo: i
         "HARNESS_VIVO_MODELO": model_id,
         **({"HARNESS_VIVO_MEMORIA_ONNX": E.E5_ONNX} if Path(E.E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        **E.interruptores(activar, desactivar),
+        **E.interruptores(activar, desactivar, arm_dir),
     }
     srv = subprocess.Popen(
         [str(E.BIN_HV), "servir", "--bind", f"127.0.0.1:{puerto}", "--estado", str(db_path), "--proyecto", str(arm_dir),

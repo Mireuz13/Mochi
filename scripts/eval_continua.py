@@ -176,7 +176,7 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
         "HARNESS_VIVO_MODELO": model_id,
         **({"HARNESS_VIVO_MEMORIA_ONNX": E.E5_ONNX} if Path(E.E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        **E.interruptores(activar, desactivar),
+        **E.interruptores(activar, desactivar, arm_dir),
     }
     def levantar() -> subprocess.Popen:
         tok_path.unlink(missing_ok=True)

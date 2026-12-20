@@ -606,9 +606,15 @@ def leer_brazos(texto: str) -> list[dict]:
     return brazos
 
 
-def interruptores(activar: str = "", desactivar: str = "") -> dict:
-    """Variables de entorno de un brazo: `revision` siempre apagada, más lo que pida el brazo."""
+def interruptores(activar: str = "", desactivar: str = "", arm_dir: Path | None = None) -> dict:
+    """Variables de entorno de un brazo: `revision` siempre apagada, más lo que pida el brazo.
+
+    Con `arm_dir`, el almacén de experiencia queda en la carpeta del brazo. Sin `HARNESS_VIVO_EXPERIENCIA` la mejora
+    `experiencia` (memoria episódica de «mundo») no hace nada: hasta el 20-12 ninguna corrida de Colab la tuvo.
+    """
     env = {"HARNESS_VIVO_DESACTIVAR": ",".join(x for x in ["revision", *desactivar.split(",")] if x.strip())}
+    if arm_dir is not None:
+        env["HARNESS_VIVO_EXPERIENCIA"] = str(Path(arm_dir) / "experiencia.sqlite")
     if activar.strip():
         env["HARNESS_VIVO_ACTIVAR"] = activar
     return env
@@ -662,7 +668,7 @@ def correr_brazo(
         "HARNESS_VIVO_MODELO": model_id,
         **({"HARNESS_VIVO_MEMORIA_ONNX": E5_ONNX} if Path(E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        **interruptores(activar, desactivar),
+        **interruptores(activar, desactivar, arm_dir),
     }
     srv = subprocess.Popen(
         [
