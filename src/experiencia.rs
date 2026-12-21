@@ -432,7 +432,7 @@ impl Experiencias {
             // Cerrar en el paso de gracia no cuenta como completar: se agotaron los pasos.
             let agotada = es_agotada(d.completa, d.pasos, d.max_pasos);
             let ayudo = if clave.starts_with("flujo:") || clave.starts_with("habilidad:") {
-                d.completa && !agotada
+                d.completa && !agotada && d.rechazos == 0
             } else if clave.starts_with("cierre:")
                 || clave.starts_with("contrato:")
                 || clave == "pasos:agotados"
@@ -1195,7 +1195,10 @@ pub fn destilar(db: &Almacen, tarea: &str, lenguaje: &str) -> Result<Destilado> 
             ),
         );
     }
-    if d.completa && !agotada && t.paso > 0 {
+    // Solo un cierre limpio es un ejemplo de flujo: uno aceptado tras rechazos de las compuertas se aceptó para no
+    // encerrar al modelo, no porque estuviera hecho (Pampa, 20-12: un turno cerró con 44 de 203 casos y su flujo
+    // quedó como «una tarea parecida se completó»).
+    if d.completa && !agotada && t.paso > 0 && d.rechazos == 0 {
         d.nuevas.insert(
             format!("flujo:{lenguaje}"),
             (
@@ -2135,6 +2138,53 @@ mod pruebas {
             |r| r.get(0),
         )?;
         assert_eq!(dueno, USUARIO);
+        Ok(())
+    }
+    #[test]
+    fn un_cierre_aceptado_tras_rechazos_no_deja_flujo() -> Result<()> {
+        use crate::persistencia::Almacen;
+        use crate::tipos::MotorConfig;
+        let dir = tempfile::tempdir()?;
+        let proyecto = dir.path().join("proyecto");
+        std::fs::create_dir(&proyecto)?;
+        let db = Almacen::abrir(&dir.path().join("estado.sqlite"))?;
+        db.crear_raiz("raiz", &proyecto, MotorConfig::Demo, 8192, true, false)?;
+        let sesion = db.crear_sesion("raiz", None)?;
+        let ahora = 1_800_000_000;
+        let tarea = db.encolar(
+            &sesion.id,
+            "Arregla el intérprete",
+            20,
+            1,
+            ahora,
+            ahora + 600,
+        )?;
+        let paso = serde_json::json!({"nombre": "bash", "argumentos": {"comando": "python3 -m pampa x.pampa"},
+                                      "salida": "ok"})
+        .to_string();
+        db.registrar_evento_tarea(&sesion.id, &tarea.id, "herramienta", &paso)?;
+        db.db.execute(
+            "UPDATE tareas SET estado='completa', paso=3 WHERE id=?1",
+            [&tarea.id],
+        )?;
+        assert!(
+            destilar(&db, &tarea.id, "python")?
+                .nuevas
+                .contains_key("flujo:python"),
+            "cierre limpio"
+        );
+        db.registrar_evento_tarea(
+            &sesion.id,
+            &tarea.id,
+            "cierre_sin_comprobar",
+            r#"{"motivo":"la última prueba falló"}"#,
+        )?;
+        assert!(
+            !destilar(&db, &tarea.id, "python")?
+                .nuevas
+                .contains_key("flujo:python"),
+            "con un rechazo"
+        );
         Ok(())
     }
 }
