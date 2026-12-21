@@ -5420,6 +5420,10 @@ pub(crate) const TIPOS_SOLO_TRAZA: &[&str] = &[
     "tramo",
     "revision",
     "anomalia_silenciosa",
+    // Volcados internos de JEPA y de la memoria del mundo: la memoria ya entra resumida en su
+    // propia sección; el JSON crudo solo ocupaba la ventana (unos 2 KB por turno en «mundo»).
+    crate::oop::jepa::EVENTO_BLOQUES,
+    crate::oop::mundo::TIPO_EVENTO,
 ];
 
 #[cfg(test)]

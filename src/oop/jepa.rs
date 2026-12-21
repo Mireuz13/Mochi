@@ -861,7 +861,7 @@ pub fn aprender_de_tarea(db: &Almacen, tarea_id: &str) -> Result<()> {
 /// adaptador v2 contra la climatología pasa de −3,3 % a +2,9 % con bloques de 8, y en las tareas largas del 18-12
 /// (320 tareas de ~6 ventanas) queda igual (+44,9 %), porque ahí casi ninguna tarea llega a un bloque.
 const BLOQUE_EN_TAREA: usize = 8;
-const EVENTO_BLOQUES: &str = "jepa_bloques";
+pub(crate) const EVENTO_BLOQUES: &str = "jepa_bloques";
 
 /// Cuántas ventanas de la tarea ya aprendió el adaptador por bloques y si ya cerró la tarea.
 fn marca_de_bloques(db: &Almacen, tarea: &str) -> Result<Option<(usize, bool)>> {
