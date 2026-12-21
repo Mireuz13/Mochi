@@ -1,6 +1,7 @@
 """Pruebas del proyecto continuo: los 203 casos se pueden resolver, el esqueleto no resuelve ninguno, el evaluador no
 se deja engañar y el brazo se reanuda con su espacio de trabajo."""
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -123,6 +124,23 @@ class Proyecto(unittest.TestCase):
         # Sin casos rotos, o con un progreso viejo que no guardaba cuáles fallaban, no hay aviso.
         self.assertFalse(P.mensaje_siguiente(ahora, None, set(todos[:15]), 15).startswith("Ojo"))
         self.assertEqual(P.nombres_que_pasan({"pasan": 3}), set())
+        con_copia = P.mensaje_siguiente(ahora, None, antes, mejor=20, copia_mejor=True)
+        self.assertIn("Guardé la versión con 20 casos en `.mejor/pampa/`", con_copia.split("\n\n")[0])
+        self.assertNotIn("Guardé", P.mensaje_siguiente(ahora, None, antes, mejor=20))
+
+    def test_guardar_mejor_copia_el_paquete(self):
+        (self.ws / "pampa" / "x.py").write_text("v1\n", encoding="utf-8")
+        P.guardar_mejor(self.ws)
+        (self.ws / "pampa" / "x.py").write_text("v2\n", encoding="utf-8")
+        self.assertEqual((self.ws / ".mejor" / "pampa" / "x.py").read_text(encoding="utf-8"), "v1\n")
+        P.guardar_mejor(self.ws)
+        self.assertEqual((self.ws / ".mejor" / "pampa" / "x.py").read_text(encoding="utf-8"), "v2\n")
+        # La copia no cambia la medida: se mide `pampa/`, con o sin `.mejor/` al lado.
+        P.usar_referencia(self.ws)
+        con = P.evaluar(self.ws)["pasan"]
+        shutil.rmtree(self.ws / ".mejor")
+        self.assertEqual(con, P.evaluar(self.ws)["pasan"])
+        self.assertEqual(con, 203)
 
     def test_evaluar_nombra_los_casos_que_fallan(self):
         ev = P.evaluar(self.ws)

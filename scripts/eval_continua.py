@@ -237,7 +237,8 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
                 prog["turnos"][-1]["pruebas_restauradas"] = restauradas
             # Casos que pasaron en algún turno: si el último rompió alguno, el mensaje lo dice primero.
             antes = set().union(*(P.nombres_que_pasan(t["eval"]) for t in prog["turnos"])) if prog["turnos"] else set()
-            siguiente = (P.mensaje_siguiente(ultimo, restauradas, antes, prog.get("mejor", 0)) if ultimo else "")
+            copia = (ws / P.MEJOR / "pampa").is_dir()
+            siguiente = (P.mensaje_siguiente(ultimo, restauradas, antes, prog.get("mejor", 0), copia) if ultimo else "")
             msg = P.OBJETIVO + ("\n\n" + siguiente if siguiente else "") if primero else siguiente
             plazo_t = int(max(60, min(plazo, limite - prog["segundos"])))
             t0 = time.monotonic()
@@ -261,6 +262,7 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
             prog["segundos"] += dur
             if ev["pasan"] > prog["mejor"]:
                 prog["mejor"], prog["sin_avance"], prog["seg_mejor"] = ev["pasan"], 0, prog["segundos"]
+                P.guardar_mejor(ws)   # para volver a ella si un turno la rompe (el mensaje se lo dice)
             else:
                 prog["sin_avance"] += 1
             rec = {"n": len(prog["turnos"]) + 1, "sesion": sesion, "duracion_s": round(dur, 1),

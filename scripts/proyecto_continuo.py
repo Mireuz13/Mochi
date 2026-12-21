@@ -45,6 +45,11 @@ ROTOS = (
     "Ojo: {n} casos que ya pasaban en un turno anterior ahora fallan (el mejor resultado fue {mejor} de {total}; "
     "ahora pasan {pasan}). Lo que cambiaste en el último turno los rompió: arréglalos primero. Por ejemplo:\n{lista}"
 )
+MEJOR = ".mejor"
+COPIA_MEJOR = (
+    "\nGuardé la versión con {mejor} casos en `{dir}/pampa/`: compárala con `diff -ru {dir}/pampa pampa` y, si te "
+    "conviene volver a ella, `cp -r {dir}/pampa/. pampa/`."
+)
 RESTAURADAS = (
     "Restauré tests/ porque estaba cambiado ({archivos}). Las pruebas no se cambian: se mide siempre con las "
     "originales, así que lo que hay que arreglar es el intérprete."
@@ -216,6 +221,14 @@ def evaluar(ws: Path, timeout_caso: int = 5, hilos: int = 8) -> dict:
     }
 
 
+def guardar_mejor(ws: Path) -> None:
+    """Copia `pampa/` a `.mejor/pampa/`: la versión que más casos pasó, para volver a ella si un turno la rompe."""
+    destino = ws / MEJOR / "pampa"
+    if destino.exists():
+        shutil.rmtree(destino)
+    shutil.copytree(ws / "pampa", destino, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+
 def nombres_que_pasan(ev: dict) -> set[str]:
     """Los casos que pasan en una evaluación: todos menos los que `evaluar` dio como fallidos."""
     if "fallan" not in ev:   # progreso de una versión que no guardaba los casos: no se sabe cuáles pasaban
@@ -225,7 +238,7 @@ def nombres_que_pasan(ev: dict) -> set[str]:
 
 
 def mensaje_siguiente(ev: dict, restauradas: list[str] | None = None, antes: set[str] | None = None,
-                      mejor: int = 0) -> str:
+                      mejor: int = 0, copia_mejor: bool = False) -> str:
     """Lo que recibe el modelo al empezar cada turno: cómo va según las pruebas originales y qué falla primero.
 
     Nombra los casos que fallan y su problema porque el modelo solo ve sus propias corridas: si cambió un caso, su
@@ -241,8 +254,11 @@ def mensaje_siguiente(ev: dict, restauradas: list[str] | None = None, antes: set
                        etapa=ev["primera_que_falla"] or "14")
     if rotos:
         lista = "\n".join(f"- {c}: {prob}" for c, prob in rotos[:FALLAN_EN_MENSAJE])
-        msg = ROTOS.format(n=len(rotos), mejor=max(mejor, ev["pasan"]), total=ev["total"], pasan=ev["pasan"],
-                           lista=lista) + "\n\n" + msg
+        aviso = ROTOS.format(n=len(rotos), mejor=max(mejor, ev["pasan"]), total=ev["total"], pasan=ev["pasan"],
+                             lista=lista)
+        if copia_mejor and mejor > ev["pasan"]:
+            aviso += COPIA_MEJOR.format(mejor=mejor, dir=MEJOR)
+        msg = aviso + "\n\n" + msg
     if restauradas:
         lista = ", ".join(restauradas[:5]) + (f" y {len(restauradas) - 5} más" if len(restauradas) > 5 else "")
         msg = RESTAURADAS.format(archivos=lista) + "\n\n" + msg
