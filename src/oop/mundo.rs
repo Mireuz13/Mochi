@@ -175,8 +175,8 @@ pub struct Caso {
     pub firma: Firma,
     pub falla: bool,
     pub paso_alguna_vez: bool,
-    /// Motivo de la última falla, corto.
-    #[serde(default)]
+    /// Motivo de la última falla, corto (vacío mientras pasa: solo se muestra el de los que fallan).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub motivo: String,
 }
 
@@ -571,12 +571,14 @@ impl MemoriaMundo {
             }
             k.falla = false;
             k.paso_alguna_vez = true;
+            k.motivo.clear();
         }
         if c.completa {
             for (id, k) in self.casos.iter_mut() {
                 if k.falla && en_alcance(id, &c.filtros) && !fallan.contains(id.as_str()) {
                     k.falla = false;
                     k.paso_alguna_vez = true;
+                    k.motivo.clear();
                     if !ultimo.ganados.contains(id) {
                         ultimo.ganados.push(id.clone());
                     }
@@ -858,7 +860,8 @@ fn ultima_foto(db: &Almacen, clave: &str) -> Result<Option<MemoriaMundo>> {
     let texto: Option<String> = db
         .db
         .query_row(
-            "SELECT contenido FROM eventos WHERE tipo=?1 AND json_extract(contenido,'$.proyecto')=?2
+            "SELECT contenido FROM eventos WHERE tipo=?1 AND json_valid(contenido)
+             AND json_extract(contenido,'$.proyecto')=?2
              ORDER BY id DESC LIMIT 1",
             rusqlite::params![TIPO_EVENTO, clave],
             |r| r.get(0),
@@ -1528,5 +1531,56 @@ mod pruebas {
             "test_con_ventas",
             &["tests.test_informe.Informe.test_sin_ventas".into()]
         ));
+    }
+}
+
+#[cfg(test)]
+mod pruebas_foto_grande {
+    use super::*;
+    use crate::tipos::{MotorConfig, ahora};
+
+    /// El corte del brazo «mundo» del 21-12: una foto con los 203 casos de Pampa pasa de 32 KB.
+    #[test]
+    fn foto_de_203_casos_se_guarda_y_se_vuelve_a_leer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let proyecto = dir.path().join("proyecto");
+        std::fs::create_dir(&proyecto)?;
+        let db = Almacen::abrir(&dir.path().join("estado.sqlite"))?;
+        db.crear_raiz("raiz", &proyecto, MotorConfig::Demo, 8192, true, false)?;
+        let sesion = db.crear_sesion("raiz", None)?;
+        let tarea = db.encolar(
+            &sesion.id,
+            "Escribe el intérprete",
+            20,
+            1,
+            ahora(),
+            ahora() + 600,
+        )?;
+        let mut m = MemoriaMundo::default();
+        for i in 0..203 {
+            let etapa = format!("{:02}_etapa", i % 14 + 1);
+            m.casos.insert(
+                format!("{etapa}/caso_numero_{i:03}_con_nombre_largo.pmp"),
+                Caso {
+                    firma: Firma::SalidaDistinta,
+                    falla: i % 3 == 0,
+                    paso_alguna_vez: true,
+                    motivo: "salida distinta: se esperaba «[1, 2, 3]» y salió «[1, 2]» en la línea 4 del caso".repeat(2)
+                        .chars().take(140).collect(),
+                },
+            );
+        }
+        m.pasan = Some((148, 203));
+        let foto = json!({"proyecto": "pampa", "memoria": m}).to_string();
+        db.registrar_evento_tarea(&sesion.id, &tarea.id, TIPO_EVENTO, &foto)?;
+        // Antes: el evento quedaba cortado a 32 KB, con JSON inválido, y esta lectura fallaba con «malformed JSON».
+        ultima_foto(&db, "pampa")?;
+        // Una base con un evento así (la del 21-12) sigue sirviendo: se lo salta.
+        db.db.execute(
+            "INSERT INTO eventos(sesion,tarea,tipo,contenido,fecha) VALUES(?1,?2,?3,'{\"proyecto\":\"pampa\",\"mem',0)",
+            rusqlite::params![sesion.id, tarea.id, TIPO_EVENTO],
+        )?;
+        ultima_foto(&db, "pampa")?;
+        Ok(())
     }
 }

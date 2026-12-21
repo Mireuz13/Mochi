@@ -248,7 +248,9 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
                                    "plazo_segundos": plazo_t, "privado": True},
                                   timeout=plazo_t + 120)
             except Exception as e:  # un turno colgado no tumba el brazo: cuenta el tiempo y sigue
-                print(f"  aviso: turno {len(prog['turnos']) + 1} sin respuesta del harness ({e})", flush=True)
+                # El cuerpo de un 400 trae el motivo; el 21-12 solo quedó «Bad Request» y no se supo por qué.
+                cuerpo = e.read().decode("utf-8", "replace")[:500] if hasattr(e, "read") else ""
+                print(f"  aviso: turno {len(prog['turnos']) + 1} sin respuesta del harness ({e}) {cuerpo}", flush=True)
                 resp = {}
             sin_respuesta = 0 if resp else sin_respuesta + 1
             dur = time.monotonic() - t0
