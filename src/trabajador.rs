@@ -723,6 +723,19 @@ impl Trabajador {
     /// El motor no atendió el paso: si solo está cargando se espera; si no, es un fallo con su reintento.
     fn fallo_de_motor(&self, db: &Almacen, r: &Reserva, e: &anyhow::Error) -> Result<()> {
         let causa = format!("{e:#}");
+        if plazo_agotado_en_motor(&causa, ahora(), r.tarea.limite) {
+            return db.fallo_explicado(
+                r,
+                "error_motor",
+                &causa,
+                &format!(
+                    "Se acabó el plazo de la tarea mientras el modelo respondía, en el paso {} de {}. El motor no \
+                     falló: el pedido se cortó al llegar al plazo.",
+                    r.tarea.paso + 1,
+                    r.tarea.max_pasos
+                ),
+            );
+        }
         let dice = match self.espera_motor.esperar(e) {
             Some((cada, tope)) if db.esperar_motor(r, &causa, cada, tope)? => return Ok(()),
             Some(_) => {
@@ -4184,6 +4197,16 @@ fn resultado_de_comprobacion(comando: &str, salida: &str) -> Option<String> {
 
 /// Texto con que se rechaza una comprobación que no aportaría nada: cuántas veces seguidas va y qué dio la última que sí
 /// corrió. Con el mismo texto el modelo repite la misma llamada (2026-12-12: 5 rechazos idénticos seguidos).
+/// El pedido al motor se cortó porque llegó el plazo de la tarea: el plazo del pedido es el tiempo que le quedaba.
+/// En la corrida de Pampa del 19-12, el turno 2 de «mundo» terminó así y su resultado decía «El motor falló y no
+/// pude seguir. Vuelve a enviar el mensaje», texto que el turno siguiente leyó en «Lo que quedó».
+fn plazo_agotado_en_motor(causa: &str, ahora: i64, limite: i64) -> bool {
+    let por_tiempo = ["timed out", "timeout", "deadline has elapsed"]
+        .iter()
+        .any(|t| causa.to_lowercase().contains(t));
+    por_tiempo && ahora + 2 >= limite
+}
+
 fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], cmd: &str, porque: &str) -> String {
     let eventos: Vec<(bool, Value)> = recientes
         .iter()
@@ -5149,6 +5172,21 @@ mod pruebas_repeticion_consecutiva {
                 "{contenido}"
             );
         }
+    }
+
+    #[test]
+    fn un_pedido_cortado_por_el_plazo_de_la_tarea_no_es_una_falla_del_motor() {
+        let causa = "error sending request for url (http://127.0.0.1:8090/v1/chat/completions): operation timed out";
+        // Corrida del 19-12: el error llegó en el mismo segundo del límite.
+        assert!(super::plazo_agotado_en_motor(causa, 1_797_708_673, 1_797_708_673));
+        assert!(super::plazo_agotado_en_motor(causa, 1_797_708_672, 1_797_708_673));
+        // Con tiempo de sobra, o sin ser un plazo, sigue siendo una falla del motor.
+        assert!(!super::plazo_agotado_en_motor(causa, 1_797_708_000, 1_797_708_673));
+        assert!(!super::plazo_agotado_en_motor(
+            "error sending request: connection refused",
+            1_797_708_673,
+            1_797_708_673
+        ));
     }
 
     #[test]
