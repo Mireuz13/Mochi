@@ -351,12 +351,27 @@ class CorrerPruebas(unittest.TestCase):
             self.C.correr_caso, self.C.CASOS = viejo, viejos_casos
         return codigo, self.salida.getvalue()
 
-    def test_dos_casos_colgados_seguidos_paran_la_corrida(self):
+    def test_dos_casos_colgados_saltan_el_resto_de_su_etapa(self):
         colgado = (False, f"tardó más de {self.C.LIMITE_S} s")
         codigo, texto = self.correr([(True, ""), colgado, colgado] + [(True, "")] * 50)
         self.assertEqual(codigo, 1)
-        self.assertIn("Paré: 2 casos seguidos", texto)
+        self.assertIn("Etapa 01_lexico: 2 casos tardaron más de 5 s y salté los 9 que faltaban", texto)
         self.assertIn("1 de 12 casos pasan (3 corridos)", texto)
+
+    def test_si_se_cuelga_con_todo_para_pronto(self):
+        colgado = (False, f"tardó más de {self.C.LIMITE_S} s")
+        viejo, viejos_casos = self.C.correr_caso, self.C.CASOS
+        self.C.correr_caso = lambda c: colgado
+        self.C.CASOS = Path(self.C.__file__).resolve().parent.parent / "casos"
+        try:
+            with self.redir:
+                codigo = self.C.main([])
+        finally:
+            self.C.correr_caso, self.C.CASOS = viejo, viejos_casos
+        texto = self.salida.getvalue()
+        self.assertEqual(codigo, 1)
+        self.assertIn("Paré: 4 casos seguidos", texto)
+        self.assertIn("(4 corridos)", texto)
 
     def test_un_traceback_queda_en_una_linea_con_el_lugar_y_la_excepcion(self):
         raiz = Path("/tmp/proyecto")

@@ -11,10 +11,13 @@ from pathlib import Path
 AQUI = Path(__file__).resolve().parent
 RAIZ = AQUI.parent
 CASOS = AQUI / "casos"
-LIMITE_S = 10
+LIMITE_S = 5   # el mismo plazo por caso que usa la medida de cada turno
 # El harness corta un comando a los ~120 s y, con `| tail`, sin mostrar nada: el informe tiene que llegar antes.
 LIMITE_TOTAL_S = 90
-COLGADOS_SEGUIDOS = 2
+# Con tantos casos colgados en una etapa se salta su resto y sigue con la siguiente: así se ven las demás etapas.
+COLGADOS_POR_ETAPA = 2
+# Tantos colgados seguidos, sin un caso que termine entre medio, es el intérprete colgándose con todo: se para.
+COLGADOS_SEGUIDOS = 4
 
 
 def esperado(fuente: str) -> dict:
@@ -95,23 +98,36 @@ def casos(etapa: str = "") -> list[Path]:
 def main(argv: list[str]) -> int:
     etapa = argv[0] if argv else ""
     todos = casos(etapa)
-    fallan = corridos = colgados = 0
+    fallan = corridos = seguidos = 0
+    colgados: dict[str, int] = {}
+    saltados: dict[str, int] = {}
     inicio = time.monotonic()
     for c in todos:
         if time.monotonic() - inicio > LIMITE_TOTAL_S:
-            print(f"Paré a los {LIMITE_TOTAL_S} s sin correr {len(todos) - corridos} casos: corre una etapa, "
-                  "por ejemplo `python3 tests/correr.py 05`.")
+            print(f"Paré a los {LIMITE_TOTAL_S} s sin correr {len(todos) - corridos - sum(saltados.values())} casos: "
+                  "corre una etapa, por ejemplo `python3 tests/correr.py 05`.")
             break
+        e = c.parent.name
+        if colgados.get(e, 0) >= COLGADOS_POR_ETAPA:
+            saltados[e] = saltados.get(e, 0) + 1
+            continue
         ok, motivo = correr_caso(c)
         corridos += 1
         if not ok:
             fallan += 1
             print(f"FALLA {c.relative_to(CASOS)}: {motivo}", flush=True)
-        colgados = colgados + 1 if motivo.startswith("tardó más de") else 0
-        if colgados >= COLGADOS_SEGUIDOS:
-            print(f"Paré: {colgados} casos seguidos tardaron más de {LIMITE_S} s. Suele ser un bucle que no termina "
-                  "en el intérprete; córrelo a mano con uno de esos casos y `timeout 10`.")
+        if motivo.startswith("tardó más de"):
+            colgados[e] = colgados.get(e, 0) + 1
+            seguidos += 1
+        else:
+            seguidos = 0
+        if seguidos >= COLGADOS_SEGUIDOS:
+            print(f"Paré: {seguidos} casos seguidos tardaron más de {LIMITE_S} s, en {len(colgados)} etapas. Parece "
+                  "que el intérprete se cuelga con cualquier programa; córrelo a mano con uno chico y `timeout 10`.")
             break
+    for e, n in saltados.items():
+        print(f"Etapa {e}: {COLGADOS_POR_ETAPA} casos tardaron más de {LIMITE_S} s y salté los {n} que faltaban. Suele "
+              f"ser un bucle que no termina en el intérprete; córrelo a mano con uno de esos casos y `timeout 10`.")
     print(f"{corridos - fallan} de {len(todos)} casos pasan" + (f" ({corridos} corridos)" if corridos < len(todos) else ""))
     return 1 if fallan or corridos < len(todos) else 0
 
