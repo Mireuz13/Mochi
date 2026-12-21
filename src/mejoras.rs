@@ -257,6 +257,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "si un escribir_archivo se corta por el tope de salida, el harness guarda las líneas completas que alcanzó a escribir y el modelo sigue con anexar:true, en vez de mandar todo otra vez. En Pampa (19-12) «mundo» perdió así dos archivos enteros (~8.000 tokens, ~215 s)",
     ),
     (
+        "python_es_python3",
+        "donde no hay `python` pero sí `python3`, `python` y `pip` llaman a `python3` en los comandos del modelo. En las tareas largas del 18-12, 240 de 320 tareas perdieron su primer paso con «python: command not found»",
+    ),
+    (
         "escape_tras_repeticion",
         "si el paso anterior repitió una llamada que ya había dado exactamente el mismo resultado, el siguiente se muestrea con el escape de bucle más suave (temperatura 0,6) en vez de esperar al primer rechazo: con decodificación voraz el mismo contexto da la misma salida (Holtzman et al. 2020). En Pampa (20-12) «mundo» corrió 27 veces la misma llamada dos veces seguidas antes de que el rechazo del tercer intento subiera la temperatura",
     ),
