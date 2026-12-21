@@ -1352,6 +1352,7 @@ impl Trabajador {
                                 "motivo": "comprobacion_redundante",
                                 "error": rechazo_comprobacion(
                                     &recientes,
+                                    cmd,
                                     "es la misma comprobación que ya pasó y no cambiaste código desde entonces, así que \
                                      daría lo mismo",
                                 ),
@@ -1374,6 +1375,7 @@ impl Trabajador {
                                 "motivo": "comprobacion_redundante",
                                 "error": rechazo_comprobacion(
                                     &recientes,
+                                    cmd,
                                     "ya corriste esta comprobación varias veces cambiando solo números (rutas \
                                      temporales) sin editar código, así que daría lo mismo",
                                 ),
@@ -4182,7 +4184,7 @@ fn resultado_de_comprobacion(comando: &str, salida: &str) -> Option<String> {
 
 /// Texto con que se rechaza una comprobación que no aportaría nada: cuántas veces seguidas va y qué dio la última que sí
 /// corrió. Con el mismo texto el modelo repite la misma llamada (2026-12-12: 5 rechazos idénticos seguidos).
-fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], porque: &str) -> String {
+fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], cmd: &str, porque: &str) -> String {
     let eventos: Vec<(bool, Value)> = recientes
         .iter()
         .filter_map(|e| {
@@ -4196,11 +4198,19 @@ fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], porque: &str) -> Str
         .iter()
         .take_while(|(_, v)| v["motivo"] == "comprobacion_redundante")
         .count();
-    let dio = eventos
+    // Se cita lo que dio esta misma comprobación: con otra más reciente en medio (una prueba suelta tras
+    // la suite), el rechazo de la suite decía «1 pruebas pasan» (tareas largas del 18-12).
+    let comprobaciones: Vec<(&str, &str)> = eventos
         .iter()
         .filter(|(ok, v)| *ok && v["nombre"] == "bash")
         .filter_map(|(_, v)| Some((v["argumentos"]["comando"].as_str()?, v["salida"].as_str()?)))
-        .find(|(comando, _)| crate::contexto::es_comprobacion_pub(comando))
+        .filter(|(comando, _)| crate::contexto::es_comprobacion_pub(comando))
+        .collect();
+    let esqueleto = esqueleto_comprobacion(cmd);
+    let dio = comprobaciones
+        .iter()
+        .find(|(comando, _)| esqueleto_comprobacion(comando) == esqueleto)
+        .or_else(|| comprobaciones.first())
         .and_then(|(comando, salida)| resultado_de_comprobacion(comando, salida))
         .map(|r| format!(" (resultado: {r})"))
         .unwrap_or_default();
@@ -5156,17 +5166,34 @@ mod pruebas_repeticion_consecutiva {
                        "error": "No la corrí"}),
             )
         };
-        let primero = super::rechazo_comprobacion(std::slice::from_ref(&verde), "es la misma");
+        let primero = super::rechazo_comprobacion(std::slice::from_ref(&verde), "cargo test", "es la misma");
         assert!(
             primero.starts_with("No la corrí: es la misma (resultado: 2 pruebas pasan, 0 fallan)."),
             "{primero}"
         );
-        let tercero = super::rechazo_comprobacion(&[rechazo(), rechazo(), verde], "es la misma");
+        let tercero = super::rechazo_comprobacion(&[rechazo(), rechazo(), verde], "cargo test", "es la misma");
         assert!(
             tercero.starts_with("Rechazo n.º 3: no la corrí")
                 && tercero.contains("2 pruebas pasan"),
             "{tercero}"
         );
+        // Con una prueba suelta más reciente, el rechazo de la suite cita lo que dio la suite.
+        let suite = ev(
+            "herramienta",
+            json!({"nombre": "bash", "argumentos": {"comando": "python3 -m unittest discover -s tests -t ."},
+                   "salida": "...\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n"}),
+        );
+        let suelta = ev(
+            "herramienta",
+            json!({"nombre": "bash", "argumentos": {"comando": "python3 -m unittest tests.test_informe.Informe.test_sin_ventas"},
+                   "salida": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"}),
+        );
+        let de_la_suite = super::rechazo_comprobacion(
+            &[suelta, suite],
+            "python3 -m unittest discover -s tests -t .",
+            "es la misma",
+        );
+        assert!(de_la_suite.contains("(resultado: 3 pruebas pasan"), "{de_la_suite}");
         let resultado = super::resultado_de_comprobacion;
         assert_eq!(
             resultado("cargo build", "    Finished `dev` profile in 0.2s").as_deref(),

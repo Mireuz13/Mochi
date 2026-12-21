@@ -343,11 +343,20 @@ fn leer_corrida(comando: &str, salida: &str) -> Corrida {
         c.filtros.clear();
     }
     let mut cuentas = Vec::new();
-    for l in salida.lines() {
-        match crate::lector_pruebas::leer(l.trim_end()) {
+    let lineas: Vec<&str> = salida.lines().map(str::trim_end).collect();
+    for (i, l) in lineas.iter().enumerate() {
+        match crate::lector_pruebas::leer(l) {
             Some(Hecho::Falla { id, motivo }) => {
-                if !c.fallan.iter().any(|(x, _)| x == id) {
-                    c.fallan.push((id.to_owned(), motivo.to_owned()));
+                let motivo = if motivo.is_empty() {
+                    motivo_del_bloque(&lineas[i + 1..]).unwrap_or_default()
+                } else {
+                    motivo.to_owned()
+                };
+                match c.fallan.iter_mut().find(|(x, _)| x == id) {
+                    // `pytest -v` nombra la falla sin motivo y su resumen corto la repite con él.
+                    Some((_, m)) if m.is_empty() => *m = motivo,
+                    Some(_) => {}
+                    None => c.fallan.push((id.to_owned(), motivo)),
                 }
             }
             Some(Hecho::Pasa { id }) => c.pasan_ids.push(id.to_owned()),
@@ -376,6 +385,47 @@ fn leer_corrida(comando: &str, salida: &str) -> Corrida {
     }
     c.reconocida |= !c.fallan.is_empty() || !cuentas.is_empty();
     c
+}
+
+/// Motivo de una falla que `unittest`, `pytest` o `cargo test` dan en un bloque aparte, tras la línea que la
+/// nombra: la última línea de excepción del bloque (`NameError: name 'totl' is not defined`). Sin él, el aviso
+/// decía `test_sin_ventas ()` y la firma quedaba en «otra falla» (tareas largas del 18-12, brazo «mundo»).
+/// Una excepción que no es de aserción se escribe como en el corredor de Pampa, «se cayó: …», para que la firma
+/// sea la misma.
+fn motivo_del_bloque(siguientes: &[&str]) -> Option<String> {
+    let mut motivo = None;
+    for l in siguientes.iter().take(80) {
+        if l.starts_with("======") || crate::lector_pruebas::leer(l).is_some() {
+            break;
+        }
+        if l.starts_with("Ran ") && motivo.is_some() {
+            break;
+        }
+        let t = l.trim();
+        if let Some(resto) = t.strip_prefix("thread '")
+            && let Some((_, donde)) = resto.split_once("' panicked at ")
+        {
+            motivo = Some(format!("panicked at {}", donde.trim_end_matches(':')));
+            continue;
+        }
+        let nombre = t.split(':').next().unwrap_or_default();
+        let clase = nombre.rsplit('.').next().unwrap_or_default();
+        let es_excepcion = !l.starts_with(' ')
+            && t.contains(':')
+            && !nombre.contains(' ')
+            && clase.starts_with(|c: char| c.is_ascii_uppercase())
+            && ["Error", "Exception", "Exit", "Interrupt"]
+                .iter()
+                .any(|f| clase.len() > f.len() && clase.ends_with(f));
+        if es_excepcion {
+            motivo = Some(if nombre.ends_with("AssertionError") {
+                t.to_owned()
+            } else {
+                format!("se cayó: {t}")
+            });
+        }
+    }
+    motivo
 }
 
 /// Etapa de un caso: `06_clausuras/04.pampa` → `06_clausuras`; `mod::sub::prueba` → `mod::sub`.
@@ -417,6 +467,15 @@ fn en_alcance(id: &str, filtros: &[String]) -> bool {
                 || f.rsplit_once('/')
                     .is_some_and(|(_, ult)| !ult.is_empty() && id.starts_with(ult))
         })
+}
+
+/// `caso (motivo)`, o solo el caso si no hay motivo.
+fn con_motivo(id: &str, motivo: &str) -> String {
+    if motivo.is_empty() {
+        id.to_owned()
+    } else {
+        format!("{id} ({})", corto(motivo, 80))
+    }
 }
 
 fn corto(s: &str, n: usize) -> String {
@@ -695,7 +754,7 @@ impl MemoriaMundo {
             let detalle: Vec<String> = rotos
                 .iter()
                 .take(3)
-                .map(|id| format!("{id} ({})", corto(&self.casos[*id].motivo, 80)))
+                .map(|id| con_motivo(id, &self.casos[*id].motivo))
                 .collect();
             let mut s = format!(
                 "- Rompiste {} que ya pasaba{}: {}{}.",
@@ -729,7 +788,7 @@ impl MemoriaMundo {
             let ej: Vec<String> = casos
                 .iter()
                 .take(3)
-                .map(|id| format!("{id} ({})", corto(&self.casos[*id].motivo, 80)))
+                .map(|id| con_motivo(id, &self.casos[*id].motivo))
                 .collect();
             l.push(format!(
                 "- Sigue con {f}, {} caso{}: {}.",
@@ -1397,6 +1456,48 @@ mod pruebas {
             "{:?}",
             m.casos.keys().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn el_motivo_de_unittest_y_pytest_sale_de_su_bloque() {
+        let unittest = "======================================================================\n\
+                        ERROR: test_sin_ventas (tests.test_informe.Informe.test_sin_ventas)\n\
+                        ----------------------------------------------------------------------\n\
+                        Traceback (most recent call last):\n  \
+                        File \"/w/informe/principal.py\", line 12, in generar\n    \
+                        f\"Total: {moneda(totl)}\",\n\
+                        NameError: name 'totl' is not defined. Did you mean: 'total'?\n\n\
+                        ======================================================================\n\
+                        FAIL: test_total (tests.test_informe.Informe.test_total)\n\
+                        ----------------------------------------------------------------------\n\
+                        Traceback (most recent call last):\n  \
+                        File \"/w/tests/test_informe.py\", line 9, in test_total\n\
+                        AssertionError: '1.000' != '1000'\n\n\
+                        ----------------------------------------------------------------------\n\
+                        Ran 3 tests in 0.002s\n\nFAILED (failures=1, errors=1)";
+        let c = leer_corrida("python3 -m unittest discover -s tests -t .", unittest);
+        assert_eq!(
+            c.fallan,
+            vec![
+                (
+                    "test_sin_ventas".to_owned(),
+                    "se cayó: NameError: name 'totl' is not defined. Did you mean: 'total'?".to_owned()
+                ),
+                ("test_total".to_owned(), "AssertionError: '1.000' != '1000'".to_owned()),
+            ]
+        );
+        assert_eq!(Firma::de(&c.fallan[0].1), Firma::SeCae);
+        assert_eq!(Firma::de(&c.fallan[1].1), Firma::SalidaDistinta);
+        // `pytest -v` nombra la falla sin motivo; el resumen corto la repite con él.
+        let pytest = "tests/test_a.py::test_uno FAILED\ntests/test_a.py::test_dos PASSED\n\
+                      FAILED tests/test_a.py::test_uno - assert 1 == 2";
+        let c = leer_corrida("pytest -v", pytest);
+        assert_eq!(
+            c.fallan,
+            vec![("tests/test_a.py::test_uno".to_owned(), "assert 1 == 2".to_owned())]
+        );
+        // Sin motivo, el aviso nombra el caso sin paréntesis vacíos.
+        assert_eq!(con_motivo("test_x", ""), "test_x");
     }
 
     #[test]

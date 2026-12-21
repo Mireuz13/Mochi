@@ -1,6 +1,6 @@
 //! Los volcados internos de JEPA (`jepa_bloques`) y de la memoria del mundo (`mundo`) no entran en
 //! «Eventos recientes». En el brazo «mundo» del proyecto Pampa (repeticiones del 19-12) cada pedido
-//! desde el turno 2 llevaba unos 2 KB de JSON crudo de estos eventos.
+//! desde el turno 2 llevaba ~1,6 KB de JSON crudo de estos eventos.
 use anyhow::Result;
 use harness_vivo::{
     contexto::{Politica, preparar},
