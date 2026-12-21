@@ -814,10 +814,10 @@ pub(crate) fn preparar_con_progreso(
         };
         let decisiones_tramo = db.decisiones_del_tramo(&tarea.id, ultimo_hito_id)?;
         if crate::mejoras::activa("tope_razonamiento_adaptativo") {
+            // Los de la sesión y no solo los del tramo: cada turno del proyecto continuo es una tarea nueva.
+            let previos = db.razonamientos_de_sesion(&tarea.sesion, 256)?;
             tope_adaptativo = crate::oop::razonamiento_historial::tope_adaptativo(
-                decisiones_tramo
-                    .iter()
-                    .filter_map(|(_, r, _, _)| r.as_deref()),
+                previos.iter().map(String::as_str),
             );
         }
         let vincular_decision = |paso: &mut PasoHerramienta| {

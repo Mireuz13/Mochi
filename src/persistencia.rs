@@ -1373,6 +1373,27 @@ impl Almacen {
     /// ordenadas por `id`. Permite reconstruir lotes multi-llamada en un solo mensaje `assistant`,
     /// reenviar `reasoning_content` y el aviso del turno anterior sin duplicar datos en los eventos
     /// `herramienta` ni migrar el esquema SQLite (`user_version = 12`).
+    /// Los razonamientos de los últimos `tope` pasos de la sesión, del más viejo al más nuevo (vacíos incluidos). El
+    /// tope adaptativo los usa desde el primer paso de cada turno: en el proyecto continuo cada turno es una tarea nueva,
+    /// y con solo los del tramo el tope de siempre regía justo en los primeros pasos, donde se concentraban los cortes.
+    pub(crate) fn razonamientos_de_sesion(&self, sesion: &str, tope: usize) -> Result<Vec<String>> {
+        let mut v: Vec<String> = self
+            .db
+            .prepare(
+                "SELECT CASE WHEN json_valid(contenido) THEN json_extract(contenido, '$.razonamiento_paso') END
+                 FROM eventos WHERE sesion=?1 AND tipo='decision' ORDER BY id DESC LIMIT ?2",
+            )?
+            .query_map(rusqlite::params![sesion, tope], |f| {
+                f.get::<_, Option<String>>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect();
+        v.reverse();
+        Ok(v)
+    }
+
     pub(crate) fn decisiones_del_tramo(
         &self,
         tarea: &str,

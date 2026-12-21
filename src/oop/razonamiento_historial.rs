@@ -100,29 +100,46 @@ const MUESTRAS_MAX: usize = 32;
 const TOPE_PISO: f64 = 1024.0;
 const TOPE_TECHO: f64 = 3072.0;
 
-/// Tope de razonamiento para el próximo paso, a partir del largo de los razonamientos que el modelo terminó solo en esta
-/// tarea: media + 4 desviaciones, entre 1.024 y 3.072 tokens. Es el estimador del plazo de retransmisión de TCP
-/// (Jacobson 1988, RFC 6298: SRTT + 4·RTTVAR), que acota la espera por lo que suele tardar y no por el peor caso.
+/// Tope de razonamiento para el próximo paso, a partir del largo de los razonamientos que el modelo terminó solo:
+/// mediana + 4·(1,4826·MAD), entre 1.024 y 3.072 tokens. Es el estimador del plazo de retransmisión de TCP (Jacobson
+/// 1988, RFC 6298: SRTT + 4·RTTVAR), que acota la espera por lo que suele tardar y no por el peor caso, con media y
+/// desvío cambiados por mediana y desviación absoluta mediana (Hampel 1974; Rousseeuw y Croux 1993: 1,4826·MAD estima
+/// σ en una normal y no se mueve con hasta la mitad de valores atípicos). Los pasos sin razonamiento no cuentan.
 ///
 /// Por qué: en Pampa (19-12) el largo era bimodal. De 486 razonamientos que terminaron solos, el 99 % midió menos de
 /// 600 tokens y solo 3 más de 2.000; otros 19 llegaron al tope de 3.072 (~50 s cada uno). De esos 22 largos, 21 pasos
 /// no escribieron nada. Pensar más no ayudó: con presupuesto acotado no pensar rinde igual o mejor (Ma et al. 2025,
-/// arXiv 2504.09858) y las cadenas más cortas aciertan más (Hassid et al. 2025, arXiv 2505.17813).
+/// arXiv 2504.09858) y las cadenas más cortas aciertan más (Hassid et al. 2025, arXiv 2505.17813). Con media + 4σ,
+/// esos pocos largos que terminaban solos justo bajo el tope inflaban el desvío y el tope quedaba en 3.072: en la
+/// corrida de Colab del 20-12 («rama»), 3.072 casi todo el turno. En las cuatro corridas guardadas del 19 y 20-12, de
+/// 39 pasos con más de 1.024 tokens de razonamiento solo 2 escribieron código.
 /// `None` con menos de 8 muestras: se queda el tope de siempre.
 pub fn tope_adaptativo<'a>(razonamientos: impl IntoIterator<Item = &'a str>) -> Option<u32> {
     let largos: Vec<f64> = razonamientos
         .into_iter()
-        .filter(|r| !cortado(r))
+        .filter(|r| !r.trim().is_empty() && !cortado(r))
         .map(|r| r.chars().count() as f64 / CARACTERES_POR_TOKEN)
         .collect();
     let largos = &largos[largos.len().saturating_sub(MUESTRAS_MAX)..];
     if largos.len() < MUESTRAS_MIN {
         return None;
     }
-    let n = largos.len() as f64;
-    let media = largos.iter().sum::<f64>() / n;
-    let desvio = (largos.iter().map(|x| (x - media).powi(2)).sum::<f64>() / n).sqrt();
-    Some((media + 4.0 * desvio).clamp(TOPE_PISO, TOPE_TECHO).round() as u32)
+    let mediana = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let n = v.len();
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) / 2.0
+        }
+    };
+    let med = mediana(&mut largos.to_vec());
+    let mad = mediana(&mut largos.iter().map(|x| (x - med).abs()).collect());
+    Some(
+        (med + 4.0 * 1.4826 * mad)
+            .clamp(TOPE_PISO, TOPE_TECHO)
+            .round() as u32,
+    )
 }
 
 /// Lo que el modelo ya pensó, en tramos de 8 palabras seguidas.
@@ -277,12 +294,21 @@ mod pruebas {
         let mut con_cortes = vec![corto.as_str(); 8];
         con_cortes.extend([c.as_str(); 5]);
         assert_eq!(tope_adaptativo(con_cortes), Some(1024));
-        // Una tarea que piensa largo de verdad sube el tope, hasta el de siempre.
+        // Unos pocos largos que terminaron solos no suben el tope (con media + 4σ lo llevaban al techo)...
         let largo = "x".repeat(8000);
-        let mut variado = vec![corto.as_str(); 6];
-        variado.extend([largo.as_str(); 2]);
+        let mut pocos = vec![corto.as_str(); 6];
+        pocos.extend([largo.as_str(); 2]);
+        assert_eq!(tope_adaptativo(pocos), Some(1024));
+        // ...ni cuentan los pasos sin razonamiento.
+        let mut vacios = vec![""; 20];
+        vacios.extend([corto.as_str(); 7]);
+        assert_eq!(tope_adaptativo(vacios), None, "los vacíos no son muestras");
+        // Un modelo que piensa largo de verdad sube el tope, hasta el de siempre.
+        let medio = "x".repeat(6000); // ~1.540 tokens
+        let mut variado = vec![medio.as_str(); 5];
+        variado.extend([corto.as_str(); 3]);
         let t = tope_adaptativo(variado).unwrap();
-        assert!(t > 2000 && t <= 3072, "{t}");
+        assert!(t > 1500 && t <= 3072, "{t}");
         let muy_largo = "x".repeat(13_000);
         assert_eq!(
             tope_adaptativo(vec![muy_largo.as_str(); 8]),
