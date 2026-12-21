@@ -1707,7 +1707,16 @@ pub(crate) fn preparar_con_progreso(
         let bloqueos = if cerrar {
             0
         } else {
-            contar_bloqueos_seguidos(&db.ultimos_pasos(&tarea.id, 12)?)
+            let ultimos = db.ultimos_pasos(&tarea.id, 12)?;
+            match contar_bloqueos_seguidos(&ultimos) {
+                // `escape_tras_repeticion`: la llamada anterior repitió un resultado idéntico; el escape más suave ya.
+                0 if crate::mejoras::activa("escape_tras_repeticion")
+                    && ultimo_repitio(&ultimos) =>
+                {
+                    1
+                }
+                n => n,
+            }
         };
         ConversacionNativa {
             sistema: (!sistema.is_empty()).then(|| sistema.clone()),
@@ -3032,6 +3041,20 @@ pub(crate) fn es_comprobacion_pub(comando: &str) -> bool {
 /// Bloqueos de repetición consecutivos al inicio de `pasos_desc` (orden DESC) que nunca
 /// ejecutaron la llamada. Ignora `decision`/`senal_jepa` y corta en el primer evento real
 /// (`herramienta`/`hito`/`fallo_herramienta` no-bloqueo).
+/// La última llamada ejecutada (en `pasos_desc`, orden DESC) dio exactamente el mismo resultado que otra anterior.
+fn ultimo_repitio(pasos_desc: &[crate::tipos::Evento]) -> bool {
+    pasos_desc
+        .iter()
+        .find(|e| e.tipo == "herramienta" || e.tipo == "fallo_herramienta")
+        .and_then(|e| serde_json::from_str::<serde_json::Value>(&e.contenido).ok())
+        .is_some_and(|v| {
+            [&v["salida"], &v["error"]].iter().any(|t| {
+                t.as_str()
+                    .is_some_and(|t| t.contains(crate::trabajador::MARCA_REPETICION))
+            })
+        })
+}
+
 pub(crate) fn contar_bloqueos_seguidos(pasos_desc: &[crate::tipos::Evento]) -> usize {
     let mut n = 0;
     for e in pasos_desc {
@@ -7328,5 +7351,45 @@ mod pruebas_contar_bloqueos_seguidos {
             ev("herramienta", json!({"huella": "h2"})),
         ];
         assert_eq!(super::contar_bloqueos_seguidos(&pasos), 2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_escape_tras_repeticion {
+    use crate::tipos::Evento;
+
+    fn ev(tipo: &str, contenido: serde_json::Value) -> Evento {
+        Evento {
+            id: 1,
+            sesion: "s".into(),
+            tarea: "t".into(),
+            tipo: tipo.into(),
+            contenido: contenido.to_string(),
+            fecha: 0,
+        }
+    }
+
+    #[test]
+    fn la_ultima_llamada_que_repitio_su_resultado_se_reconoce() {
+        let marca = format!(
+            "x{} exactamente este resultado en el evento #3",
+            crate::trabajador::MARCA_REPETICION
+        );
+        let repetida = ev(
+            "herramienta",
+            serde_json::json!({"nombre": "bash", "salida": marca}),
+        );
+        let normal = ev(
+            "herramienta",
+            serde_json::json!({"nombre": "bash", "salida": "ok"}),
+        );
+        let decision = ev("decision", serde_json::json!({}));
+        assert!(super::ultimo_repitio(&[
+            decision.clone(),
+            repetida.clone(),
+            normal.clone()
+        ]));
+        assert!(!super::ultimo_repitio(&[decision, normal, repetida]));
+        assert!(!super::ultimo_repitio(&[]));
     }
 }

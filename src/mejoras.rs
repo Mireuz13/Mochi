@@ -257,6 +257,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "si un escribir_archivo se corta por el tope de salida, el harness guarda las líneas completas que alcanzó a escribir y el modelo sigue con anexar:true, en vez de mandar todo otra vez. En Pampa (19-12) «mundo» perdió así dos archivos enteros (~8.000 tokens, ~215 s)",
     ),
     (
+        "escape_tras_repeticion",
+        "si el paso anterior repitió una llamada que ya había dado exactamente el mismo resultado, el siguiente se muestrea con el escape de bucle más suave (temperatura 0,6) en vez de esperar al primer rechazo: con decodificación voraz el mismo contexto da la misma salida (Holtzman et al. 2020). En Pampa (20-12) «mundo» corrió 27 veces la misma llamada dos veces seguidas antes de que el rechazo del tercer intento subiera la temperatura",
+    ),
+    (
         "jepa_aprende_en_tarea",
         "el adaptador de JEPA aprende de la tarea en curso cada 8 ventanas ya cerradas, en vez de solo al terminarla (retroalimentación demorada, Joulani et al. 2013). Repasando trazas: en Pampa (19-12) la habilidad del v2 pasa de −3,3 % a +2,9 %; en las tareas largas del 18-12 queda igual",
     ),
@@ -313,6 +317,7 @@ pub const EXPERIMENTALES: &[&str] = &[
     "recientes_sin_pasos_ajenos",
     "rescatar_corte",
     "jepa_aprende_en_tarea",
+    "escape_tras_repeticion",
 ];
 
 fn lista(variable: &str) -> Vec<String> {
