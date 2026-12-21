@@ -223,10 +223,10 @@ def correr_brazo(model_id: str, etiqueta: str, horas: float, pasos: int, plazo: 
             restauradas = P.restaurar_pruebas(ws)
             if prog["turnos"] and restauradas:
                 prog["turnos"][-1]["pruebas_restauradas"] = restauradas
-            if primero:
-                msg = P.OBJETIVO + ("\n\n" + P.mensaje_siguiente(ultimo, restauradas) if ultimo else "")
-            else:
-                msg = P.mensaje_siguiente(ultimo, restauradas)
+            # Casos que pasaron en algún turno: si el último rompió alguno, el mensaje lo dice primero.
+            antes = set().union(*(P.nombres_que_pasan(t["eval"]) for t in prog["turnos"])) if prog["turnos"] else set()
+            siguiente = (P.mensaje_siguiente(ultimo, restauradas, antes, prog.get("mejor", 0)) if ultimo else "")
+            msg = P.OBJETIVO + ("\n\n" + siguiente if siguiente else "") if primero else siguiente
             plazo_t = int(max(60, min(plazo, limite - prog["segundos"])))
             t0 = time.monotonic()
             try:

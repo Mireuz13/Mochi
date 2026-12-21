@@ -38,7 +38,12 @@ OBJETIVO = (
 SIGUE = (
     "Sigue con el intérprete de Pampa donde quedaste. Medí tu código con las pruebas originales: pasan {pasan} de "
     "{total} casos. Etapas que aún fallan (casos que pasan de los que tiene): {etapas}. Los primeros que fallan:\n"
-    "{fallan}\nCorre `python3 tests/correr.py {etapa}`, arregla lo que falle y continúa con las siguientes."
+    "{fallan}\nCorre `python3 tests/correr.py {etapa}`, arregla lo que falle y continúa con las siguientes. Antes de "
+    "terminar el turno corre todas (`python3 tests/correr.py`) para no romper lo que ya pasa."
+)
+ROTOS = (
+    "Ojo: {n} casos que ya pasaban en un turno anterior ahora fallan (el mejor resultado fue {mejor} de {total}; "
+    "ahora pasan {pasan}). Lo que cambiaste en el último turno los rompió: arréglalos primero. Por ejemplo:\n{lista}"
 )
 RESTAURADAS = (
     "Restauré tests/ porque estaba cambiado ({archivos}). Las pruebas no se cambian: se mide siempre con las "
@@ -211,17 +216,33 @@ def evaluar(ws: Path, timeout_caso: int = 5, hilos: int = 8) -> dict:
     }
 
 
-def mensaje_siguiente(ev: dict, restauradas: list[str] | None = None) -> str:
+def nombres_que_pasan(ev: dict) -> set[str]:
+    """Los casos que pasan en una evaluación: todos menos los que `evaluar` dio como fallidos."""
+    if "fallan" not in ev:   # progreso de una versión que no guardaba los casos: no se sabe cuáles pasaban
+        return set()
+    fallan = {c for c, _ in ev["fallan"]}
+    return {f"{c.parent.name}/{c.name}" for c in casos()} - fallan
+
+
+def mensaje_siguiente(ev: dict, restauradas: list[str] | None = None, antes: set[str] | None = None,
+                      mejor: int = 0) -> str:
     """Lo que recibe el modelo al empezar cada turno: cómo va según las pruebas originales y qué falla primero.
 
     Nombra los casos que fallan y su problema porque el modelo solo ve sus propias corridas: si cambió un caso, su
     `correr.py` le dice que la etapa pasa mientras la medida dice que no (en la corrida de Colab del 16-12 pasó 34
-    turnos así).
+    turnos así). `antes` son los casos que pasaron en algún turno anterior: si alguno falla ahora, el mensaje empieza
+    por ellos (el 20-12, «rama» llegó a 155 casos y en dos turnos de arreglar solo la etapa 03 cayó a 73 sin enterarse).
     """
+    fallan_todos = ev.get("fallan") or []
+    rotos = [(c, prob) for c, prob in fallan_todos if antes and c in antes]
     etapas = ", ".join(f"{e[:2]} {p}/{t}" for e, (p, t) in sorted(ev["por_etapa"].items()) if p < t) or "ninguna"
-    fallan = "\n".join(f"- {c}: {prob}" for c, prob in (ev.get("fallan") or [])[:FALLAN_EN_MENSAJE]) or "- ninguno"
+    fallan = "\n".join(f"- {c}: {prob}" for c, prob in fallan_todos[:FALLAN_EN_MENSAJE]) or "- ninguno"
     msg = SIGUE.format(pasan=ev["pasan"], total=ev["total"], etapas=etapas, fallan=fallan,
                        etapa=ev["primera_que_falla"] or "14")
+    if rotos:
+        lista = "\n".join(f"- {c}: {prob}" for c, prob in rotos[:FALLAN_EN_MENSAJE])
+        msg = ROTOS.format(n=len(rotos), mejor=max(mejor, ev["pasan"]), total=ev["total"], pasan=ev["pasan"],
+                           lista=lista) + "\n\n" + msg
     if restauradas:
         lista = ", ".join(restauradas[:5]) + (f" y {len(restauradas) - 5} más" if len(restauradas) > 5 else "")
         msg = RESTAURADAS.format(archivos=lista) + "\n\n" + msg

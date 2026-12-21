@@ -107,6 +107,23 @@ class Proyecto(unittest.TestCase):
         self.assertNotIn("Restauré", m)
         self.assertTrue(P.mensaje_siguiente(ev, ["casos/05_funciones/01.pampa"]).startswith("Restauré tests/"))
 
+    def test_el_mensaje_empieza_por_los_casos_que_ya_pasaban_y_se_rompieron(self):
+        todos = sorted(P.nombres_que_pasan({"fallan": []}))
+        antes_ev = {"fallan": [[c, "x"] for c in todos[20:]]}     # pasaban los 20 primeros
+        ahora = {"pasan": 15, "total": len(todos), "primera_que_falla": "01",
+                 "por_etapa": {"01_lexico": [7, 12]},
+                 "fallan": [[c, "se cayó en pampa/i.py:3 en f: KeyError: 'a'"] for c in todos[15:]]}
+        antes = P.nombres_que_pasan(antes_ev)
+        self.assertEqual(len(antes), 20)
+        m = P.mensaje_siguiente(ahora, None, antes, mejor=20)
+        self.assertTrue(m.startswith("Ojo: 5 casos que ya pasaban"), m[:80])
+        self.assertIn("el mejor resultado fue 20 de", m)
+        self.assertIn(todos[15], m.split("\n\n")[0])
+        self.assertIn("Antes de terminar el turno corre todas", m)
+        # Sin casos rotos, o con un progreso viejo que no guardaba cuáles fallaban, no hay aviso.
+        self.assertFalse(P.mensaje_siguiente(ahora, None, set(todos[:15]), 15).startswith("Ojo"))
+        self.assertEqual(P.nombres_que_pasan({"pasan": 3}), set())
+
     def test_evaluar_nombra_los_casos_que_fallan(self):
         ev = P.evaluar(self.ws)
         self.assertEqual(len(ev["fallan"]), ev["total"] - ev["pasan"])
