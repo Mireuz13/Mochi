@@ -77,6 +77,17 @@ def es_lectura(comando: str) -> bool:
     return bool(partes) and all(p.split()[0] in LEEN or p.startswith("echo") for p in partes)
 
 
+# Un comando de bash que cambia un .py del proyecto: sed -i, perl -i, redirección o tee a un .py, o un guion que lo abre
+# para escribir (`python3 - <<EOF … open('pampa/x.py','w')`). Sin esto, quien edita solo por bash figuraba sin escribir.
+EDITA_POR_BASH = (r"\bsed\s+(-\w*\s+)*-i|\bperl\s+-\w*i|>>?\s*(?!/tmp/)[\w./-]*\.py\b|\btee\s+(-a\s+)?(?!/tmp/)[\w./-]*\.py\b"
+                  r"|open\(\s*['\"](?!/tmp/)[^'\"]*\.py['\"]\s*,\s*['\"][wa]")
+
+
+def es_edicion_bash(comando: str) -> bool:
+    import re   # noqa: PLC0415
+    return bool(re.search(EDITA_POR_BASH, comando))
+
+
 FRASE_DE_CORTE = "I have thought about this long enough; time to give my answer."
 
 
@@ -106,7 +117,8 @@ def actividad_lecturas(db_path: Path, tid: str) -> dict:
         except ValueError:
             continue
         nombre = d.get("nombre")
-        if nombre in ESCRIBEN and not primera:
+        comando = str((d.get("argumentos") or {}).get("comando", "")) if nombre == "bash" else ""
+        if (nombre in ESCRIBEN or es_edicion_bash(comando)) and not primera:
             primera = n
         elif nombre in ("leer_archivo", "listar") or (nombre == "bash" and es_lectura(
                 str((d.get("argumentos") or {}).get("comando", "")))):

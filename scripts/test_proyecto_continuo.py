@@ -165,6 +165,14 @@ class Actividad(unittest.TestCase):
         self.assertEqual(a, {"lecturas": 2, "relecturas_cortadas": 0, "primera_escritura": 3,
                              "cortes_razonamiento": 1})
 
+    def test_una_edicion_por_bash_cuenta_como_escritura(self):
+        for c in ["sed -i 's/a/b/' pampa/interprete.py", "cat > pampa/interprete.py <<'EOF'\nx\nEOF",
+                  "python3 - <<'EOF'\nopen('pampa/interprete.py','w').write(s)\nEOF", "perl -pi -e 's/a/b/' x.py"]:
+            self.assertTrue(EC.es_edicion_bash(c), c)
+        for c in ["sed -n '1,20p' pampa/interprete.py", "python3 tests/correr.py 03 2>&1 | tail -5",
+                  "cat > /tmp/prueba.py <<'EOF'\nx\nEOF", "grep -n def pampa/interprete.py > /tmp/x.txt"]:
+            self.assertFalse(EC.es_edicion_bash(c), c)
+
 
 class Reanudar(unittest.TestCase):
     def setUp(self):
