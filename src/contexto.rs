@@ -3263,7 +3263,11 @@ pub(crate) fn cierre_sin_comprobar(db: &Almacen, tarea: &str) -> Result<Option<S
         }
         let a = &v["argumentos"];
         match v["nombre"].as_str().unwrap_or_default() {
-            "bash" if es_comprobacion(a["comando"].as_str().unwrap_or_default()) => {
+            // Una comprobación que el harness rechazó (lleva `motivo`) no corrió: no dice nada del código.
+            "bash"
+                if es_comprobacion(a["comando"].as_str().unwrap_or_default())
+                    && v["motivo"].is_null() =>
+            {
                 let cmd = a["comando"].as_str().unwrap_or_default();
                 let salida = v["salida"].as_str().unwrap_or_default();
                 let fallo = e.tipo != "herramienta" || salida_fallo_comprobacion(salida);
@@ -4509,8 +4513,27 @@ fn resumen_pasos_retirados(pasos: &[Evento]) -> String {
         } else {
             ""
         };
-        lineas.push(format!("#{} {nombre}{objeto}{detalle}{estado}", e.id));
+        // Llamadas idénticas seguidas van en una línea: en la repetición de Pampa del 19-12, 6 de 37 líneas eran el
+        // mismo `grep` (#911 a #926), y en las corridas reales los rechazos por repetición dejan tramos así.
+        let resto = format!("{nombre}{objeto}{detalle}{estado}");
+        match lineas.last_mut() {
+            Some((_, ultimo, igual, veces)) if *igual == resto => {
+                *ultimo = e.id;
+                *veces += 1;
+            }
+            _ => lineas.push((e.id, e.id, resto, 1usize)),
+        }
     }
+    let lineas: Vec<String> = lineas
+        .into_iter()
+        .map(|(primero, ultimo, resto, veces)| {
+            if veces == 1 {
+                format!("#{primero} {resto}")
+            } else {
+                format!("#{primero} a #{ultimo} {resto} ({veces} veces)")
+            }
+        })
+        .collect();
     // Si son muchos, quedan los últimos: son los más útiles para seguir.
     let mut cuerpo = String::new();
     for l in lineas.iter().rev() {
@@ -4599,7 +4622,11 @@ fn estado_de_pasos_retirados(pasos: &[Evento]) -> String {
                     archivos.push((ruta.to_owned(), e.id));
                 }
             }
-            "bash" if es_comprobacion(a["comando"].as_str().unwrap_or_default()) => {
+            // Una comprobación que el harness rechazó (lleva `motivo`) no corrió: no dice nada del código.
+            "bash"
+                if es_comprobacion(a["comando"].as_str().unwrap_or_default())
+                    && v["motivo"].is_null() =>
+            {
                 let salida = v["salida"].as_str().unwrap_or_default();
                 let paso = e.tipo == "herramienta" && !salida_fallo_comprobacion(salida);
                 if paso {
@@ -4631,8 +4658,16 @@ fn estado_de_pasos_retirados(pasos: &[Evento]) -> String {
             }
             _ => {}
         }
+        // Los rechazos del harness (repetición, ciclo, comprobación redundante, respuesta cortada) llevan `motivo`
+        // y no son errores del código: listarlos como «errores aún abiertos» mandaba a arreglar un rechazo.
+        // Tampoco lo son los fallos de uso de las herramientas de archivos (`texto_viejo no aparece`, leer fuera
+        // de rango): lo que sí cambió ya va en «Archivos que cambiaste».
         if e.tipo == "fallo_herramienta"
-            && v["motivo"].as_str() != Some("comprobacion_redundante")
+            && v["motivo"].is_null()
+            && !matches!(
+                nombre,
+                "leer_archivo" | "editar_archivo" | "escribir_archivo" | "listar" | "buscar"
+            )
             && let Some(err) = v["error"].as_str()
             && let Some(firma) = primera_linea_error_util(err)
         {
@@ -4730,11 +4765,19 @@ fn fusionar_rango(rangos: &mut Vec<(u64, u64)>, nuevo: (u64, u64)) {
 
 fn primera_linea_error_util(texto: &str) -> Option<String> {
     let limpia = crate::trabajador::sin_notas(texto);
+    // Una línea de código citada (`790\t…`, `→  4│ …`) no es el error, aunque diga `errores`.
+    let codigo_citado = |l: &str| {
+        l.contains('│')
+            || l
+                .split_once('\t')
+                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
     let elegida = limpia
         .lines()
         .map(str::trim)
         .find(|l| {
             !l.is_empty()
+                && !codigo_citado(l)
                 && !l.starts_with("exit status:")
                 && !l.starts_with("stdout:")
                 && !l.starts_with("stderr:")
@@ -5429,6 +5472,64 @@ pub(crate) const TIPOS_SOLO_TRAZA: &[&str] = &[
 #[cfg(test)]
 mod pruebas_guia {
     use super::{PASOS_NATIVOS_BLOQUE, PASOS_NATIVOS_MAX, inicio_ventana_nativa};
+
+    #[test]
+    fn el_resumen_de_pasos_retirados_junta_repeticiones_y_no_cuenta_rechazos_como_errores() {
+        let ev = |id: i64, tipo: &str, contenido: serde_json::Value| crate::tipos::Evento {
+            id,
+            sesion: "s".into(),
+            tarea: "t".into(),
+            tipo: tipo.into(),
+            contenido: contenido.to_string(),
+            fecha: 0,
+        };
+        let grep = serde_json::json!({"comando": "grep -n numero pampa/__init__.py"});
+        let prueba = serde_json::json!({"comando": "python3 tests/correr.py 05"});
+        let pasos = [
+            ev(
+                1,
+                "herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": prueba,
+                                   "salida": "18 de 18 casos pasan"}),
+            ),
+            ev(3, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(5, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(7, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(
+                9,
+                "fallo_herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": grep, "motivo": "repeticion_consecutiva",
+                                   "error": "Rechazo n.º 1: no ejecuté esta llamada porque es idéntica"}),
+            ),
+            ev(
+                11,
+                "fallo_herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": prueba, "motivo": "comprobacion_redundante",
+                                   "error": "No la corrí: es la misma comprobación que ya pasó"}),
+            ),
+        ];
+        let t = super::resumen_pasos_retirados(&pasos);
+        assert!(
+            t.contains("#3 a #7 bash grep -n numero pampa/__init__.py (3 veces)\n#9 bash"),
+            "{t}"
+        );
+        let estado = super::estado_de_pasos_retirados(&pasos);
+        assert!(!estado.contains("Rechazo"), "{estado}");
+        assert!(!estado.contains("Errores aún abiertos"), "{estado}");
+        let edicion = [ev(
+            13,
+            "fallo_herramienta",
+            serde_json::json!({"nombre": "editar_archivo", "argumentos": {"ruta": "pampa/__init__.py"},
+                               "error": "texto_viejo no aparece en el archivo\n   790\t    resolver(errores)"}),
+        )];
+        assert!(!super::estado_de_pasos_retirados(&edicion).contains("Errores"));
+        assert_eq!(
+            super::primera_linea_error_util("Traceback\n   790\t    resolver(errores)\nNameError: x").as_deref(),
+            Some("NameError: x")
+        );
+        // El rechazo de la comprobación redundante no la vuelve «falló»: la última que corrió pasó.
+        assert!(estado.contains("→ pasó (#1)"), "{estado}");
+    }
 
     #[test]
     fn el_resumen_de_pasos_retirados_dice_que_archivos_cambio_y_como_quedo_la_prueba() {
