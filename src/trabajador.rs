@@ -4199,7 +4199,7 @@ fn resultado_de_comprobacion(comando: &str, salida: &str) -> Option<String> {
 /// corrió. Con el mismo texto el modelo repite la misma llamada (2026-12-12: 5 rechazos idénticos seguidos).
 /// El pedido al motor se cortó porque llegó el plazo de la tarea: el plazo del pedido es el tiempo que le quedaba.
 /// En la corrida de Pampa del 19-12, el turno 2 de «mundo» terminó así y su resultado decía «El motor falló y no
-/// pude seguir. Vuelve a enviar el mensaje», texto que el turno siguiente leyó en «Lo que quedó».
+/// pude seguir. Vuelve a enviar el mensaje», texto que quedó en el resumen de cierre que ve el turno siguiente.
 fn plazo_agotado_en_motor(causa: &str, ahora: i64, limite: i64) -> bool {
     let por_tiempo = ["timed out", "timeout", "deadline has elapsed"]
         .iter()
