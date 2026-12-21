@@ -1196,8 +1196,8 @@ pub fn destilar(db: &Almacen, tarea: &str, lenguaje: &str) -> Result<Destilado> 
         );
     }
     // Solo un cierre limpio es un ejemplo de flujo: uno aceptado tras rechazos de las compuertas se aceptó para no
-    // encerrar al modelo, no porque estuviera hecho (Pampa, 20-12: un turno cerró con 44 de 203 casos y su flujo
-    // quedó como «una tarea parecida se completó»).
+    // encerrar al modelo, no porque estuviera hecho (Pampa, 20-12: un turno cerró con 44 de 203 casos y la última prueba
+    // fallando, y su flujo quedó como «una tarea parecida se completó»).
     if d.completa && !agotada && t.paso > 0 && d.rechazos == 0 {
         d.nuevas.insert(
             format!("flujo:{lenguaje}"),
