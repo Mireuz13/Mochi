@@ -409,7 +409,8 @@ fn en_alcance(id: &str, filtros: &[String]) -> bool {
         || filtros.iter().any(|f| {
             let f = f.as_str();
             if !id.contains('/') {
-                return id.contains(f);
+                // `unittest` filtra por ruta con puntos (`tests.test_x.Clase.test_y`) y nombra el caso por su método.
+                return id.contains(f) || f.ends_with(&format!(".{id}"));
             }
             id.starts_with(f)
                 || f.ends_with(id)
@@ -1354,5 +1355,77 @@ mod pruebas {
             &["tests/casos/03_variables/05.pampa".to_owned()]
         ));
         assert!(en_alcance("parser::a", &["parser".to_owned()]));
+    }
+    #[test]
+    fn traza_informe_en_cascada_no_deja_fallas_viejas() {
+        // Tareas largas del 18-12, brazo «mundo»: después de que todo pasó, el aviso seguía mandando a
+        // `test_sin_ventas` y el modelo pasó ~10 pasos dudando del harness.
+        let p = priors();
+        let mut m = MemoriaMundo::default();
+        let corridas: &[(&str, &str)] = &[
+            (
+                "python3 -m unittest discover -s tests -t . 2>&1 | tail -30",
+                "comprobación falló (exit enmascarado por pipe).\nE\n======================================================================\nERROR: tests.test_informe (unittest.loader._FailedTest.tests.test_informe)\n----------------------------------------------------------------------\nImportError: Failed to import test module: tests.test_informe\nTraceback (most recent call last):\n  File \"/usr/lib/python3.13/unittest/loader.py\", line 403, in _find_test_path\n    module = self._get_module_from_name(name)\n  File \"/usr/lib/python3.13/unittest/loader.py\", line 346, in _get_module_from_name\n    __import__(name)\n    ~~~~~~~~~~^^^^^^\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/tests/test_informe.py\", line 4, in <module>\n    from informe.principal import generar\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/informe/principal.py\", line 2, in <module>\n    from .formato import miles, moneda\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/informe/formato.py\", line 1\n    def miles(n: int) -> str\n                            ^\nSyntaxError: expected ':'\n\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=1)\n",
+            ),
+            (
+                "python3 -m unittest discover -s tests -t . 2>&1 | tail -30",
+                "comprobación falló (exit enmascarado por pipe).\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/tests/test_informe.py\", line 10, in test_informe\n    texto = generar(ventas, date(2026, 11, 1), date(2026, 12, 30))\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/informe/principal.py\", line 9, in generar\n    f\"Informe {periodo(desde, hasta)}\",\n               ~~~~~~~^^^^^^^^^^^^^^\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/informe/fechas.py\", line 14, in periodo\n    return f\"{desde.day} de {nombre_mes(desde)} al {hasta.day} de {nombre_mes(hasta)} de {hasta.year}\"\n                                                                   ~~~~~~~~~~^^^^^^^\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/informe/fechas.py\", line 8, in nombre_mes\n    return MESES[d.month]\n           ~~~~~^^^^^^^^^\nIndexError: list index out of range\n\n======================================================================\nERROR: test_sin_ventas (tests.test_informe.Informe.test_sin_ventas)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/tests/test_informe.py\", line 19, in test_sin_ventas\n    texto = generar([], date(2026, 1, 1), date(2026, 1, 31))\n  File \"/root/.cache/harness-vivo/ab_largas/mundo/ws_L2_informe_en_cascada_r9/informe/principal.py\", line 12, in generar\n    f\"Total: {moneda(totl)}\",\n                     ^^^^\nNameError: name 'totl' is not defined. Did you mean: 'total'?\n\n----------------------------------------------------------------------\nRan 3 tests in 0.002s\n\nFAILED (errors=2)\n",
+            ),
+            (
+                "python3 -m unittest discover -s tests -t . 2>&1 | tail -30",
+                "...\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+            ),
+            (
+                "python3 -m unittest discover -s tests -t .",
+                "\nstderr:\n...\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n",
+            ),
+            (
+                "python3 -m unittest tests.test_informe.Informe.test_sin_ventas",
+                "\nstderr:\n.\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+            ),
+        ];
+        for (i, (cmd, salida)) in corridas.iter().enumerate() {
+            if i > 0 {
+                m.observar(&editar("informe/principal.py"), &p);
+            }
+            m.observar(&pruebas(cmd, salida), &p);
+        }
+        let aviso = m.aviso().unwrap_or_default();
+        assert!(!aviso.contains("Sigue con"), "{aviso}");
+        assert!(
+            m.casos.values().all(|k| !k.falla),
+            "{:?}",
+            m.casos.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn una_prueba_de_unittest_corrida_sola_borra_su_falla() {
+        let p = priors();
+        let mut m = MemoriaMundo::default();
+        let falla = "ERROR: test_sin_ventas (tests.test_informe.Informe.test_sin_ventas)\n\
+                     ----------------------------------------------------------------------\n\
+                     NameError: name 'totl' is not defined\n\n\
+                     ----------------------------------------------------------------------\n\
+                     Ran 3 tests in 0.002s\n\nFAILED (errors=1)";
+        m.observar(
+            &pruebas("python3 -m unittest discover -s tests -t .", falla),
+            &p,
+        );
+        assert!(m.casos["test_sin_ventas"].falla);
+        m.observar(&editar("informe/principal.py"), &p);
+        let ok = ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK";
+        m.observar(
+            &pruebas(
+                "python3 -m unittest tests.test_informe.Informe.test_sin_ventas",
+                ok,
+            ),
+            &p,
+        );
+        assert!(!m.casos["test_sin_ventas"].falla);
+        assert!(!en_alcance(
+            "test_con_ventas",
+            &["tests.test_informe.Informe.test_sin_ventas".into()]
+        ));
     }
 }
