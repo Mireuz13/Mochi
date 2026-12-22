@@ -362,9 +362,16 @@ fn llamadas_universales(
         return Some((String::new(), llamadas));
     }
     let sin_cierre = t.strip_suffix("```")?;
-    let apertura = sin_cierre.rfind("```")?;
-    let prosa = t[..apertura].trim().to_owned();
-    let bloque = &sin_cierre[apertura + 3..];
+    // Desde la primera cerca que deje todo el resto como llamadas: con la última se perdía la llamada cuyo texto trae
+    // cercas adentro (escribir un README), y con la primera a secas, la que viene después de un ejemplo en la prosa.
+    sin_cierre.match_indices("```").find_map(|(apertura, _)| {
+        let llamadas = llamadas_en_bloque(&sin_cierre[apertura + 3..], herramientas)?;
+        Some((t[..apertura].trim().to_owned(), llamadas))
+    })
+}
+
+/// Las llamadas de un bloque cercado (`lengua\ncuerpo`), solo si todo el cuerpo son llamadas legibles.
+fn llamadas_en_bloque(bloque: &str, herramientas: &[HerramientaNativa]) -> Option<Vec<Value>> {
     let (lengua, cuerpo) = bloque.split_once('\n').unwrap_or(("", bloque));
     let lengua = lengua.trim().to_ascii_lowercase();
     let cuerpo = cuerpo.trim();
@@ -386,7 +393,7 @@ fn llamadas_universales(
         }
         _ => return None,
     }
-    (!llamadas.is_empty()).then_some((prosa, llamadas))
+    (!llamadas.is_empty()).then_some(llamadas)
 }
 
 /// Dos o más bloques `<tool_call>…</tool_call>` que llegan hasta el final del texto, todos legibles.
@@ -484,14 +491,7 @@ fn llamada_python(linea: &str) -> Option<(String, Value)> {
                 loop {
                     let x = *c.get(i)?;
                     if x == '\\' {
-                        let e = *c.get(i + 1)?;
-                        texto.push(match e {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            otro => otro,
-                        });
-                        i += 2;
+                        i += escape_python(&c[i + 1..], &mut texto)? + 1;
                         continue;
                     }
                     if x == q && (!triple || (c.get(i + 1) == Some(&q) && c.get(i + 2) == Some(&q)))
@@ -531,6 +531,56 @@ fn llamada_python(linea: &str) -> Option<(String, Value)> {
     Some((nombre.to_owned(), Value::Object(args)))
 }
 
+/// Un escape de texto de Python (`resto` empieza después de la barra): lo agrega a `texto` y devuelve cuántos caracteres
+/// ocupa. Uno que Python no conoce queda tal cual, con su barra (`\\d+` en un patrón); `None` si el texto se acaba ahí.
+fn escape_python(resto: &[char], texto: &mut String) -> Option<usize> {
+    let hex = |desde: usize, n: usize| -> Option<u32> {
+        let s: String = resto.get(desde..desde + n)?.iter().collect();
+        s.chars()
+            .all(|x| x.is_ascii_hexdigit())
+            .then(|| u32::from_str_radix(&s, 16).ok())?
+    };
+    let e = *resto.first()?;
+    let simple = match e {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'r' => Some('\r'),
+        '\\' | '\'' | '"' => Some(e),
+        _ => None,
+    };
+    if let Some(x) = simple {
+        texto.push(x);
+        return Some(1);
+    }
+    let digitos = match e {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => 0,
+    };
+    if digitos > 0
+        && let Some(n) = hex(1, digitos)
+    {
+        if let Some(x) = char::from_u32(n) {
+            texto.push(x);
+            return Some(1 + digitos);
+        }
+        // Par sustituto, como lo escribe JSON: `\\ud83d\\ude00`.
+        if (0xd800..0xdc00).contains(&n)
+            && resto.get(5) == Some(&'\\')
+            && resto.get(6) == Some(&'u')
+            && let Some(b) = hex(7, 4).filter(|b| (0xdc00..0xe000).contains(b))
+            && let Some(x) = char::from_u32(0x10000 + ((n - 0xd800) << 10) + (b - 0xdc00))
+        {
+            texto.push(x);
+            return Some(11);
+        }
+    }
+    texto.push('\\');
+    texto.push(e);
+    Some(1)
+}
+
 /// Formato harmony de gpt-oss cuando el servidor no lo separa: `<|channel|>analysis<|message|>…` es razonamiento,
 /// `<|channel|>final<|message|>…` la respuesta y `<|channel|>commentary to=functions.NOMBRE …<|message|>{json}<|call|>`
 /// una llamada.
@@ -541,7 +591,7 @@ fn normalizar_harmony(m: &mut Value, herramientas: &[HerramientaNativa]) {
     if !contenido.contains("<|channel|>") || !contenido.contains("<|message|>") {
         return;
     }
-    let (mut analisis, mut final_, mut llamadas) = (Vec::new(), None, Vec::new());
+    let (mut analisis, mut finales, mut llamadas) = (Vec::new(), Vec::new(), Vec::new());
     for tramo in contenido.split("<|channel|>").skip(1) {
         let Some((cabecera, cuerpo)) = tramo.split_once("<|message|>") else {
             return;
@@ -572,7 +622,7 @@ fn normalizar_harmony(m: &mut Value, herramientas: &[HerramientaNativa]) {
         } else if canal == "analysis" {
             analisis.push(cuerpo.to_owned());
         } else if canal == "final" {
-            final_ = Some(cuerpo.to_owned());
+            finales.push(cuerpo.to_owned());
         } else {
             return;
         }
@@ -583,7 +633,11 @@ fn normalizar_harmony(m: &mut Value, herramientas: &[HerramientaNativa]) {
     if !ya_hay && !analisis.is_empty() {
         m["reasoning_content"] = Value::String(analisis.join("\n"));
     }
-    m["content"] = final_.map_or(Value::Null, Value::String);
+    m["content"] = if finales.is_empty() {
+        Value::Null
+    } else {
+        Value::String(finales.join("\n"))
+    };
     if !llamadas.is_empty() && !m["tool_calls"].as_array().is_some_and(|a| !a.is_empty()) {
         m["tool_calls"] = Value::Array(llamadas);
     }
@@ -660,6 +714,49 @@ mod pruebas {
                 f.nombre
             );
         }
+    }
+
+    // Hallazgos de la auditoría hecha con Glimmer (2026-12-21), arreglados el 2026-12-22.
+
+    #[test]
+    fn harmony_conserva_todos_los_canales_final() {
+        let mut g = con(
+            "<|channel|>final<|message|>Primera parte.<|end|><|channel|>final<|message|>Segunda parte.<|return|>",
+        );
+        normalizar_harmony(&mut g["choices"][0]["message"], &catalogo());
+        assert_eq!(
+            g["choices"][0]["message"]["content"],
+            "Primera parte.\nSegunda parte."
+        );
+    }
+
+    #[test]
+    fn llamada_python_lee_los_escapes_como_python() {
+        let texto = |s: &str| {
+            llamada_python(s).map(|(_, a)| a["x"].as_str().unwrap_or_default().to_owned())
+        };
+        assert_eq!(texto(r#"f(x="a\u00e9b")"#).as_deref(), Some("aéb"));
+        assert_eq!(texto(r#"f(x="\x41\U0001F600")"#).as_deref(), Some("A😀"));
+        assert_eq!(texto(r#"f(x="\ud83d\ude00")"#).as_deref(), Some("😀"));
+        // Python deja la barra en un escape que no conoce: sin ella, `\d+` buscaba la letra d.
+        assert_eq!(
+            texto(r#"f(x="grep '\d+' a")"#).as_deref(),
+            Some(r"grep '\d+' a")
+        );
+        assert_eq!(texto(r#"f(x="C:\users")"#).as_deref(), Some(r"C:\users"));
+        assert_eq!(texto(r#"f(x="a\\b\"c\n")"#).as_deref(), Some("a\\b\"c\n"));
+    }
+
+    #[test]
+    fn bloque_cercado_con_otra_cerca_dentro_o_antes() {
+        let dentro = "Lo escribo.\n```json\n{\"name\": \"bash\", \"arguments\": {\"comando\": \"cat <<'E' > a.md\\n```sh\\nls\\n```\\nE\"}}\n```";
+        let (prosa, l) = llamadas_universales(dentro, &catalogo()).expect("cerca dentro del JSON");
+        assert_eq!((prosa.as_str(), l.len()), ("Lo escribo.", 1));
+        let antes = "Así:\n```python\nprint(1)\n```\nAhora:\n```json\n{\"name\": \"bash\", \"arguments\": {\"comando\": \"ls\"}}\n```";
+        let (prosa, l) = llamadas_universales(antes, &catalogo()).expect("cerca antes");
+        assert_eq!(l.len(), 1);
+        assert!(prosa.ends_with("Ahora:") && prosa.contains("print(1)"));
+        assert!(llamadas_universales("Ejemplo:\n```python\nprint(1)\n```", &catalogo()).is_none());
     }
 
     #[test]

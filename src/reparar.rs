@@ -239,7 +239,7 @@ fn py_strip_espacios(s: &str) -> &str {
     s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
-/// `json.loads` de Python: además de JSON, NaN, Infinity y -Infinity (salen como cadena aparte para no perderlos).
+/// JSON estricto. No acepta `NaN` ni `Infinity`, que `json.loads` de Python sí: ninguna herramienta recibe decimales.
 fn json_py(s: &str) -> Option<Value> {
     serde_json::from_str::<Value>(s).ok()
 }
@@ -386,9 +386,12 @@ fn despachar_editor(
         && let Some([a, b]) = rango.as_array().map(Vec::as_slice)
         && let Some(a) = a.as_i64().filter(|a| *a >= 1)
     {
-        o.insert("desde".into(), Value::from(a));
-        if let Some(b) = b.as_i64().filter(|b| *b >= a) {
-            o.insert("lineas".into(), Value::from(b - a + 1));
+        // Un rango al revés se ordena; `-1` (hasta el final) deja solo `desde`.
+        let b = b.as_i64().filter(|b| *b >= 1);
+        let desde = b.map_or(a, |b| a.min(b));
+        o.insert("desde".into(), Value::from(desde));
+        if let Some(b) = b {
+            o.insert("lineas".into(), Value::from(a.max(b) - desde + 1));
         }
     }
     if let Some(texto) = o.remove("file_text") {
@@ -636,6 +639,23 @@ mod pruebas {
             (r.nombre.as_str(), r.nota.as_str()),
             ("bash", "nombre con delimitadores sobrantes")
         );
+    }
+
+    #[test]
+    fn rango_invertido_del_editor_se_ordena() {
+        let cat = vec![Herramienta {
+            nombre: "leer_archivo".into(),
+            props: vec![("ruta".into(), "string".into())],
+        }];
+        let rango = |r: Value| {
+            let a = serde_json::json!({"command": "view", "path": "a", "view_range": r});
+            let (_, o) = despachar_editor("str_replace_editor", &a, true, &cat).unwrap();
+            (o["desde"].as_i64(), o["lineas"].as_i64())
+        };
+        assert_eq!(rango(serde_json::json!([3, 5])), (Some(3), Some(3)));
+        assert_eq!(rango(serde_json::json!([5, 3])), (Some(3), Some(3)));
+        // `-1` es «hasta el final» en el editor de origen.
+        assert_eq!(rango(serde_json::json!([5, -1])), (Some(5), None));
     }
 
     #[test]
