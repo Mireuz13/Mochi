@@ -1,0 +1,3 @@
+func f(x) { si (x) retornar; retornar "no"; }
+imprimir f(verdadero); // imprime: nulo
+imprimir f(falso); // imprime: no

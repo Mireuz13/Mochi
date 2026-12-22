@@ -1,0 +1,9 @@
+clase Base {
+  iniciar(n) { este.n = n; }
+  describir() { retornar "n=" + texto(este.n); }
+}
+clase Hija < Base {
+  iniciar(n) { super.iniciar(n * 2); }
+  describir() { retornar "hija " + super.describir(); }
+}
+imprimir Hija(4).describir(); // imprime: hija n=8

@@ -1,0 +1,6 @@
+{
+  var interna = 1;
+}
+imprimir interna;
+// error: [línea 4] Error: variable 'interna' no definida
+// código: 70

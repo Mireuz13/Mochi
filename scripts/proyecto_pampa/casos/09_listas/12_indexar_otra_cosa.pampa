@@ -1,0 +1,4 @@
+var n = 5;
+imprimir n[0];
+// error: [línea 2] Error: solo se pueden indexar listas, diccionarios y textos
+// código: 70

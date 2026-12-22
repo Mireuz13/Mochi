@@ -1,0 +1,17 @@
+para (var i = 0; i < 6; i = i + 1) {
+  si (i == 1) continuar;
+  si (i == 4) romper;
+  imprimir i;
+}
+// imprime: 0
+// imprime: 2
+// imprime: 3
+var k = 0;
+mientras (k < 5) {
+  k = k + 1;
+  si (k % 2 == 0) continuar;
+  imprimir k;
+}
+// imprime: 1
+// imprime: 3
+// imprime: 5

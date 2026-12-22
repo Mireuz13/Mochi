@@ -1,0 +1,7 @@
+imprimir 1 < 2; // imprime: verdadero
+imprimir 2 <= 2; // imprime: verdadero
+imprimir 3 > 4; // imprime: falso
+imprimir 4 >= 5; // imprime: falso
+imprimir "abc" < "abd"; // imprime: verdadero
+imprimir "b" > "abc"; // imprime: verdadero
+imprimir "Z" < "a"; // imprime: verdadero

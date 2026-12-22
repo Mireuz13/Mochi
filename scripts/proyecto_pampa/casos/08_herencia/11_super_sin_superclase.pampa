@@ -1,0 +1,5 @@
+clase A {
+  m() { retornar super.m(); }
+}
+// error: [línea 2] Error: no se puede usar 'super' en una clase sin superclase
+// código: 65

@@ -1,0 +1,31 @@
+func reinas(n) {
+  var col = [];
+  var cuenta = 0;
+  var primera = nulo;
+  func valida(f, c) {
+    para (var i = 0; i < f; i = i + 1) {
+      var d = col[i] - c;
+      si (d == 0 o d == f - i o d == i - f) retornar falso;
+    }
+    retornar verdadero;
+  }
+  func poner(f) {
+    si (f == n) {
+      cuenta = cuenta + 1;
+      si (primera == nulo) { primera = []; para (var i = 0; i < n; i = i + 1) primera.agregar(col[i]); }
+      retornar;
+    }
+    para (var c = 0; c < n; c = c + 1) {
+      si (valida(f, c)) { col.agregar(c); poner(f + 1); col.sacar(); }
+    }
+  }
+  poner(0);
+  retornar [cuenta, primera];
+}
+imprimir reinas(4);
+imprimir reinas(6);
+imprimir reinas(8)[0];
+
+// imprime: [2, [1, 3, 0, 2]]
+// imprime: [4, [1, 3, 5, 0, 2, 4]]
+// imprime: 92

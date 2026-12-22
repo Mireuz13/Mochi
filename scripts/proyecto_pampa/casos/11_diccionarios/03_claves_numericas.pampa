@@ -1,0 +1,6 @@
+var d = {};
+d[1] = "a";
+d[1.0] = "b";
+d[2.5] = "c";
+imprimir d; // imprime: {1: "b", 2.5: "c"}
+imprimir d[1]; // imprime: b

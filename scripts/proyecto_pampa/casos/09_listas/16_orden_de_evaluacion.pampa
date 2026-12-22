@@ -1,0 +1,9 @@
+func v(x) { imprimir x; retornar x; }
+var l = [v(1), v(2)];
+l[v(0)] = v(9);
+imprimir l;
+// imprime: 1
+// imprime: 2
+// imprime: 0
+// imprime: 9
+// imprime: [9, 2]

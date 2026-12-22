@@ -1,0 +1,6 @@
+var a = 1;
+var b;
+imprimir a; // imprime: 1
+imprimir b; // imprime: nulo
+var c = a + 2;
+imprimir c; // imprime: 3

@@ -1,0 +1,5 @@
+si (verdadero) {
+  continuar;
+}
+// error: [línea 2] Error: 'continuar' fuera de un ciclo
+// código: 65

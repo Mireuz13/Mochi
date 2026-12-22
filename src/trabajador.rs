@@ -829,6 +829,15 @@ impl Trabajador {
                         ajuste.max_salida_tokens = cabe;
                     }
                 }
+                // Tras una respuesta cortada, lo que se pide es una acción corta: con el tope entero cada corte seguido
+                // gastaba unos 3 minutos (2026-12-16: cuatro cortes y un timeout se comieron 16 minutos de un turno).
+                if let Some(ajuste) = &mut contexto.ajuste_modelo
+                    && db.cortes_seguidos(&t.id)? > 0
+                {
+                    let razonar = u32::try_from(contexto.tope_razonamiento.max(0)).unwrap_or(0);
+                    ajuste.max_salida_tokens =
+                        ajuste.max_salida_tokens.min(TOPE_TRAS_CORTE + razonar);
+                }
                 let solicitud = Solicitud {
                     prompt: &contexto.prompt,
                     proyecto: &contexto.proyecto,
@@ -1274,8 +1283,11 @@ impl Trabajador {
                             let cmd = v["argumentos"]["comando"].as_str();
                             let comprobacion = nom == "bash"
                                 && cmd.is_some_and(crate::contexto::es_comprobacion_pub);
+                            // Con `| tail` o `| grep` el comando termina bien aunque fallen pruebas: sin una señal de que
+                            // pasó, no se rechaza repetirla como si «ya hubiera pasado».
                             let verde = e.tipo == "herramienta"
-                                && !crate::contexto::salida_fallo_comprobacion_pub(
+                                && crate::contexto::comprobacion_paso(
+                                    cmd.unwrap_or_default(),
                                     v["salida"].as_str().unwrap_or_default(),
                                 );
                             Some(PasoComprobacion {
@@ -3953,6 +3965,10 @@ async fn esperar_cancelacion(db: &Almacen, id: &str) {
 }
 
 /// Tokens de salida que caben en `plazo` a `velocidad` tok/s, con margen para el prefill y la variación.
+/// Tokens de salida (sin contar el razonamiento) para el paso que sigue a una respuesta cortada: alcanzan para una
+/// llamada corta o unas 100 líneas de `escribir_archivo`, que es lo que pide la guía del corte.
+const TOPE_TRAS_CORTE: u32 = 4096;
+
 fn tope_por_plazo(velocidad: f64, plazo: Duration) -> u32 {
     let segundos = plazo.as_secs_f64() - 20.0;
     (velocidad * segundos * 0.85).clamp(512.0, f64::from(u32::MAX)) as u32
@@ -4130,9 +4146,19 @@ pub(crate) fn esqueleto_comprobacion(cmd: &str) -> String {
                     | "--"
             )
         })
+        // Un argumento que es solo un número elige qué se prueba (`correr.py 05` y `correr.py 08` son etapas distintas):
+        // se conserva. En la corrida del 16-12 se rechazó recorrer las etapas una por una como si fueran la misma
+        // comprobación con otra ruta temporal.
+        .map(|tok| {
+            if tok.bytes().all(|b| b.is_ascii_digit()) {
+                tok.to_owned()
+            } else {
+                normalizar_comprobacion_sin_digitos(tok)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
-    normalizar_comprobacion_sin_digitos(&limpio)
+    limpio
 }
 
 #[cfg(test)]
@@ -4322,6 +4348,14 @@ mod pruebas_comprobacion_equivalente {
             verde("run tmp/base1.sqlite"),
         ];
         assert_eq!(c(&p4, cmd), 1);
+        // un número suelto elige qué se prueba: recorrer etapas no es repetir la misma comprobación
+        let etapas = vec![
+            verde("python3 tests/correr.py 07 2>&1 | tail -5"),
+            verde("python3 tests/correr.py 06 2>&1 | tail -5"),
+            verde("python3 tests/correr.py 05 2>&1 | tail -5"),
+        ];
+        assert_eq!(c(&etapas, "python3 tests/correr.py 08 2>&1 | tail -5"), 0);
+        assert_eq!(c(&etapas, "python3 tests/correr.py 07 2>&1 | tail -5"), 1);
         // comprobación distinta (otro esqueleto) corta la racha
         let p5 = vec![
             verde("run tmp/base3.sqlite"),

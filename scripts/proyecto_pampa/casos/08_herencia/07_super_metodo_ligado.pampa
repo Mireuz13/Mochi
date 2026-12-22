@@ -1,0 +1,7 @@
+clase A { quien() { retornar este.nombre; } }
+clase B < A {
+  iniciar() { este.nombre = "be"; }
+  obtener() { retornar super.quien; }
+}
+var f = B().obtener();
+imprimir f(); // imprime: be

@@ -1,0 +1,5 @@
+var a = {};
+var b = a;
+b["x"] = 1;
+imprimir a; // imprime: {"x": 1}
+imprimir {} == {}; // imprime: falso

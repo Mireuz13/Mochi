@@ -1,0 +1,7 @@
+var t = "abracadabra";
+var c = {};
+para (var i = 0; i < largo(t); i = i + 1) {
+  var l = t[i];
+  si (c.tiene(l)) c[l] = c[l] + 1; sino c[l] = 1;
+}
+imprimir c; // imprime: {"a": 5, "b": 2, "r": 2, "c": 1, "d": 1}

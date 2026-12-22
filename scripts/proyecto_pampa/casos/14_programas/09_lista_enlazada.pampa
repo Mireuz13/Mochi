@@ -1,0 +1,34 @@
+clase Nodo { iniciar(v, sig) { este.v = v; este.sig = sig; } }
+clase Lista {
+  iniciar() { este.cabeza = nulo; este.n = 0; }
+  agregar(v) { este.cabeza = Nodo(v, este.cabeza); este.n = este.n + 1; retornar este; }
+  invertir() {
+    var prev = nulo;
+    var act = este.cabeza;
+    mientras (act != nulo) { var s = act.sig; act.sig = prev; prev = act; act = s; }
+    este.cabeza = prev;
+    retornar este;
+  }
+  mapear(f) {
+    var r = Lista();
+    var act = este.cabeza;
+    mientras (act != nulo) { r.agregar(f(act.v)); act = act.sig; }
+    retornar r.invertir();
+  }
+  a_lista() {
+    var r = [];
+    var act = este.cabeza;
+    mientras (act != nulo) { r.agregar(act.v); act = act.sig; }
+    retornar r;
+  }
+}
+var l = Lista().agregar(1).agregar(2).agregar(3);
+imprimir l.a_lista();
+imprimir l.invertir().a_lista();
+imprimir l.mapear(func (x) { retornar x * x; }).a_lista();
+imprimir l.n;
+
+// imprime: [3, 2, 1]
+// imprime: [1, 2, 3]
+// imprime: [1, 4, 9]
+// imprime: 3

@@ -1,0 +1,4 @@
+clase Mat {
+  fib(n) { si (n < 2) retornar n; retornar este.fib(n - 1) + este.fib(n - 2); }
+}
+imprimir Mat().fib(12); // imprime: 144

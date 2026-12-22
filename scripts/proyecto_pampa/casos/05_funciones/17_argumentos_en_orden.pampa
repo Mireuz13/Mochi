@@ -1,0 +1,7 @@
+func muestra(x) { imprimir x; retornar x; }
+func tres(a, b, c) { retornar a - b - c; }
+imprimir tres(muestra(10), muestra(3), muestra(2));
+// imprime: 10
+// imprime: 3
+// imprime: 2
+// imprime: 5

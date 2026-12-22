@@ -1,0 +1,5 @@
+var t = "pampa";
+imprimir t[0]; // imprime: p
+imprimir t[-1]; // imprime: a
+imprimir largo(t); // imprime: 5
+imprimir "ñandú"[4]; // imprime: ú

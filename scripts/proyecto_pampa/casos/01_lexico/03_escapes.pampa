@@ -1,0 +1,5 @@
+imprimir "a\tb"; // imprime: a	b
+imprimir "comillas \"dentro\""; // imprime: comillas "dentro"
+imprimir "barra \\ fin"; // imprime: barra \ fin
+imprimir "uno\ndos"; // imprime: uno
+// imprime: dos

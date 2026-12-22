@@ -1,0 +1,4 @@
+imprimir "antes"; // imprime: antes
+lanzar "ups";
+// error: [línea 2] Error: excepción no capturada: ups
+// código: 70

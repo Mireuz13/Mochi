@@ -1,0 +1,4 @@
+func f() {}
+f() = 3;
+// error-línea: 2
+// código: 65

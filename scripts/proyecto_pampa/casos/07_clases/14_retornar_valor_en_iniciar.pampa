@@ -1,0 +1,5 @@
+clase A {
+  iniciar() { retornar 3; }
+}
+// error: [línea 2] Error: no se puede retornar un valor desde 'iniciar'
+// código: 65

@@ -1,0 +1,5 @@
+var i = 0;
+mientras (verdadero) {
+  intentar { i = i + 1; si (i == 3) romper; } capturar (e) { imprimir "no"; }
+}
+imprimir i; // imprime: 3

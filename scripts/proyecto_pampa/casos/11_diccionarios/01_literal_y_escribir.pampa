@@ -1,0 +1,4 @@
+imprimir {"a": 1, 2: "dos"}; // imprime: {"a": 1, 2: "dos"}
+imprimir {}; // imprime: {}
+imprimir {"l": [1, {"x": nulo}]}; // imprime: {"l": [1, {"x": nulo}]}
+imprimir tipo({}); // imprime: diccionario

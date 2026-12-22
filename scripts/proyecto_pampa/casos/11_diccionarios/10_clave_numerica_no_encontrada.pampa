@@ -1,0 +1,4 @@
+var d = {};
+d.quitar(3);
+// error: [línea 2] Error: clave no encontrada: 3
+// código: 70

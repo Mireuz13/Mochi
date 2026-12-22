@@ -1,0 +1,8 @@
+imprimir "Hola".mayusculas(); // imprime: HOLA
+imprimir "ÁRBOL".minusculas(); // imprime: árbol
+imprimir "a,b,,c".partir(","); // imprime: ["a", "b", "", "c"]
+imprimir "uno dos".partir(" ")[1]; // imprime: dos
+imprimir "banana".contiene("nan"); // imprime: verdadero
+imprimir "banana".contiene("x"); // imprime: falso
+imprimir "banana".reemplazar("a", "o"); // imprime: bonono
+imprimir "aaa".reemplazar("aa", "b"); // imprime: ba

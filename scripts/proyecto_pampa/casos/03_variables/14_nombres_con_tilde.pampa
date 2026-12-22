@@ -1,0 +1,5 @@
+var año = 2026;
+var número_mágico = 7;
+var Ñandú = "ave";
+imprimir año + número_mágico; // imprime: 2033
+imprimir Ñandú; // imprime: ave

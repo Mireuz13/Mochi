@@ -1,0 +1,3 @@
+func f() { retornar este; }
+// error: [línea 1] Error: no se puede usar 'este' fuera de una clase
+// código: 65

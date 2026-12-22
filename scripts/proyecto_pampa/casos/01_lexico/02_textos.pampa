@@ -1,0 +1,3 @@
+imprimir "hola"; // imprime: hola
+imprimir ""; // imprime:
+imprimir "con espacios  dobles"; // imprime: con espacios  dobles

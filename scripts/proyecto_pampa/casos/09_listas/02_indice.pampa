@@ -1,0 +1,7 @@
+var l = [10, 20, 30];
+imprimir l[0]; // imprime: 10
+imprimir l[-1]; // imprime: 30
+imprimir l[-3]; // imprime: 10
+l[1] = "x";
+imprimir l; // imprime: [10, "x", 30]
+imprimir l[2] = 5; // imprime: 5

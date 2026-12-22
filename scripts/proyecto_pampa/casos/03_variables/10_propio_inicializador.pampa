@@ -1,0 +1,6 @@
+var a = "global";
+{
+  var a = a;
+}
+// error: [línea 3] Error: no se puede leer 'a' en su propio inicializador
+// código: 65

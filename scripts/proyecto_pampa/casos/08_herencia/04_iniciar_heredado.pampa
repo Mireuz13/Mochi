@@ -1,0 +1,3 @@
+clase A { iniciar(x) { este.x = x; } }
+clase B < A {}
+imprimir B(7).x; // imprime: 7

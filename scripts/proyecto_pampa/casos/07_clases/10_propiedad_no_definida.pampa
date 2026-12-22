@@ -1,0 +1,6 @@
+clase A {}
+var a = A();
+imprimir "antes"; // imprime: antes
+imprimir a.nada;
+// error: [línea 4] Error: propiedad 'nada' no definida
+// código: 70

@@ -1,0 +1,5 @@
+var d = {"a" 1};
+var l = [1, 2;
+// error-línea: 1
+// error-línea: 2
+// código: 65

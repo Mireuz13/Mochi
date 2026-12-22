@@ -1,0 +1,9 @@
+var f0;
+var f2;
+para (var i = 0; i < 3; i = i + 1) {
+  var j = i;
+  si (i == 0) f0 = func () { retornar j; };
+  si (i == 2) f2 = func () { retornar j; };
+}
+imprimir f0(); // imprime: 0
+imprimir f2(); // imprime: 2

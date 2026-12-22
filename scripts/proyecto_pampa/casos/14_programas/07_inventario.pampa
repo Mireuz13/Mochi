@@ -1,0 +1,44 @@
+// Inventario con pedidos, errores de stock y reporte final.
+clase SinStock { iniciar(prod, pedido, hay) { este.prod = prod; este.pedido = pedido; este.hay = hay; } }
+clase Inventario {
+  iniciar() { este.stock = {}; este.precios = {}; este.ventas = 0; }
+  agregar(prod, cant, precio) {
+    si (!este.stock.tiene(prod)) { este.stock[prod] = 0; este.precios[prod] = precio; }
+    este.stock[prod] = este.stock[prod] + cant;
+  }
+  vender(prod, cant) {
+    si (!este.stock.tiene(prod)) lanzar "producto desconocido: " + prod;
+    var hay = este.stock[prod];
+    si (cant > hay) lanzar SinStock(prod, cant, hay);
+    este.stock[prod] = hay - cant;
+    este.ventas = este.ventas + cant * este.precios[prod];
+    si (este.stock[prod] == 0) este.stock.quitar(prod);
+  }
+}
+var inv = Inventario();
+inv.agregar("té", 10, 2.5);
+inv.agregar("yerba", 5, 4);
+inv.agregar("té", 5, 99);
+var pedidos = [["té", 12], ["yerba", 6], ["café", 1], ["yerba", 5], ["té", 3]];
+para (var i = 0; i < largo(pedidos); i = i + 1) {
+  var p = pedidos[i];
+  intentar {
+    inv.vender(p[0], p[1]);
+    imprimir "vendido " + texto(p[1]) + " de " + p[0];
+  } capturar (e) {
+    si (tipo(e) == "texto") imprimir e;
+    sino imprimir "faltan " + texto(e.pedido - e.hay) + " de " + e.prod;
+  }
+}
+imprimir inv.stock;
+imprimir inv.ventas;
+imprimir claves(inv.precios);
+
+// imprime: vendido 12 de té
+// imprime: faltan 1 de yerba
+// imprime: producto desconocido: café
+// imprime: vendido 5 de yerba
+// imprime: vendido 3 de té
+// imprime: {}
+// imprime: 57.5
+// imprime: ["té", "yerba"]

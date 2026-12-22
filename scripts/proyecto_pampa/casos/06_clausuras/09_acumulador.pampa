@@ -1,0 +1,9 @@
+func acumulador(inicio) {
+  var total = inicio;
+  retornar func (n) { total = total + n; retornar total; };
+}
+var a = acumulador(10);
+var b = acumulador(100);
+a(1); b(5);
+imprimir a(2); // imprime: 13
+imprimir b(5); // imprime: 110

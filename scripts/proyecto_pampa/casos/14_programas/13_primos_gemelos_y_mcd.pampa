@@ -1,0 +1,23 @@
+func mcd(a, b) { mientras (b != 0) { var t = a % b; a = b; b = t; } retornar a; }
+func mcm(a, b) { retornar a / mcd(a, b) * b; }
+var m = 1;
+para (var i = 1; i <= 20; i = i + 1) m = mcm(m, i);
+imprimir m;
+imprimir mcd(1071, 462);
+func es_primo(n) {
+  si (n < 2) retornar falso;
+  para (var d = 2; d * d <= n; d = d + 1) si (n % d == 0) retornar falso;
+  retornar verdadero;
+}
+var gemelos = [];
+para (var n = 3; n < 100; n = n + 2) si (es_primo(n) y es_primo(n + 2)) gemelos.agregar([n, n + 2]);
+imprimir largo(gemelos);
+imprimir gemelos[-1];
+func binario(n) { si (n < 2) retornar texto(n); retornar binario((n - n % 2) / 2) + texto(n % 2); }
+imprimir binario(2026);
+
+// imprime: 232792560
+// imprime: 21
+// imprime: 8
+// imprime: [71, 73]
+// imprime: 11111101010

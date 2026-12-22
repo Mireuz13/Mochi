@@ -1,0 +1,5 @@
+clase A {}
+clase B < A { m() { retornar super.nada(); } }
+B().m();
+// error: [línea 2] Error: propiedad 'nada' no definida
+// código: 70

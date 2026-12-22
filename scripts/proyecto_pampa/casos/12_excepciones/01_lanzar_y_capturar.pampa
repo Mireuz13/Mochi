@@ -1,0 +1,10 @@
+intentar {
+  imprimir "a";
+  lanzar "falló";
+  imprimir "no";
+} capturar (e) {
+  imprimir "capturado: " + e;
+}
+// imprime: a
+// imprime: capturado: falló
+imprimir "sigue"; // imprime: sigue

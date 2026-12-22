@@ -1,0 +1,5 @@
+var t = "abc";
+imprimir
+  t.largo;
+// error: [línea 3] Error: propiedad 'largo' no definida
+// código: 70

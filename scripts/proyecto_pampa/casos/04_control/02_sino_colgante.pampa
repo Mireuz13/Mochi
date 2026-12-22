@@ -1,0 +1,4 @@
+si (verdadero) si (falso) imprimir "x"; sino imprimir "interno";
+// imprime: interno
+si (falso) si (verdadero) imprimir "y"; sino imprimir "z";
+imprimir "fin"; // imprime: fin

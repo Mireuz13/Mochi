@@ -1,0 +1,5 @@
+func sinfin(n) { retornar sinfin(n + 1); }
+imprimir "antes"; // imprime: antes
+sinfin(0);
+// error: [línea 1] Error: desbordamiento de pila
+// código: 70

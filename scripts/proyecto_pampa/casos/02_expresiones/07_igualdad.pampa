@@ -1,0 +1,9 @@
+imprimir 1 == 1; // imprime: verdadero
+imprimir 1 == 1.0; // imprime: verdadero
+imprimir 1 == "1"; // imprime: falso
+imprimir nulo == nulo; // imprime: verdadero
+imprimir nulo == falso; // imprime: falso
+imprimir verdadero == 1; // imprime: falso
+imprimir "a" != "a"; // imprime: falso
+imprimir 0 == -0; // imprime: verdadero
+imprimir 1 < 2 == 2 > 1; // imprime: verdadero

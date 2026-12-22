@@ -1,0 +1,4 @@
+var l = [1, 2];
+l[-3] = 0;
+// error: [línea 2] Error: índice fuera de rango
+// código: 70

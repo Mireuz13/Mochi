@@ -1,0 +1,43 @@
+clase Arbol {
+  iniciar() { este.raiz = nulo; }
+  insertar(v) { este.raiz = este._insertar(este.raiz, v); }
+  _insertar(n, v) {
+    si (n == nulo) retornar {"v": v, "izq": nulo, "der": nulo};
+    si (v < n["v"]) n["izq"] = este._insertar(n["izq"], v);
+    sino si (v > n["v"]) n["der"] = este._insertar(n["der"], v);
+    retornar n;
+  }
+  en_orden() { var r = []; este._recorrer(este.raiz, r); retornar r; }
+  _recorrer(n, r) {
+    si (n == nulo) retornar;
+    este._recorrer(n["izq"], r); r.agregar(n["v"]); este._recorrer(n["der"], r);
+  }
+  altura() { retornar este._altura(este.raiz); }
+  _altura(n) {
+    si (n == nulo) retornar 0;
+    var a = este._altura(n["izq"]);
+    var b = este._altura(n["der"]);
+    si (a > b) retornar a + 1;
+    retornar b + 1;
+  }
+  contiene(v) {
+    var n = este.raiz;
+    mientras (n != nulo) {
+      si (v == n["v"]) retornar verdadero;
+      si (v < n["v"]) n = n["izq"]; sino n = n["der"];
+    }
+    retornar falso;
+  }
+}
+var a = Arbol();
+var vals = [50, 30, 70, 20, 40, 60, 80, 35, 45, 65, 30];
+para (var i = 0; i < largo(vals); i = i + 1) a.insertar(vals[i]);
+imprimir a.en_orden();
+imprimir a.altura();
+imprimir a.contiene(45);
+imprimir a.contiene(46);
+
+// imprime: [20, 30, 35, 40, 45, 50, 60, 65, 70, 80]
+// imprime: 4
+// imprime: verdadero
+// imprime: falso

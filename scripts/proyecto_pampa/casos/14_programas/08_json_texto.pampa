@@ -1,0 +1,33 @@
+// Serializa valores Pampa a un texto tipo JSON, a mano.
+func escapar(t) { retornar "\"" + t.reemplazar("\\", "\\\\").reemplazar("\"", "\\\"") + "\""; }
+func a_json(v) {
+  var t = tipo(v);
+  si (t == "nulo") retornar "null";
+  si (t == "lógico") { si (v) retornar "true"; retornar "false"; }
+  si (t == "número") retornar texto(v);
+  si (t == "texto") retornar escapar(v);
+  si (t == "lista") {
+    var partes = "";
+    para (var i = 0; i < largo(v); i = i + 1) { si (i > 0) partes = partes + ","; partes = partes + a_json(v[i]); }
+    retornar "[" + partes + "]";
+  }
+  si (t == "diccionario") {
+    var ks = claves(v);
+    var partes = "";
+    para (var i = 0; i < largo(ks); i = i + 1) {
+      si (i > 0) partes = partes + ",";
+      partes = partes + escapar(texto(ks[i])) + ":" + a_json(v[ks[i]]);
+    }
+    retornar "{" + partes + "}";
+  }
+  lanzar "no se puede serializar un valor de tipo " + t;
+}
+imprimir a_json({"nombre": "Pampa", "versión": 1.5, "etapas": [1, 2, 3], "listo": falso, "nada": nulo});
+imprimir a_json(["comillas \" y barra \\", {}, []]);
+imprimir a_json({1: {"a": [verdadero]}});
+intentar { a_json([func () {}]); } capturar (e) { imprimir e; }
+
+// imprime: {"nombre":"Pampa","versión":1.5,"etapas":[1,2,3],"listo":false,"nada":null}
+// imprime: ["comillas \" y barra \\",{},[]]
+// imprime: {"1":{"a":[true]}}
+// imprime: no se puede serializar un valor de tipo función

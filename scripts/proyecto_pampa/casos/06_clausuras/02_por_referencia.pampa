@@ -1,0 +1,10 @@
+var x = 1;
+func ver() { retornar x; }
+x = 2;
+imprimir ver(); // imprime: 2
+{
+  var w = "a";
+  func vy() { retornar w; }
+  w = "b";
+  imprimir vy(); // imprime: b
+}

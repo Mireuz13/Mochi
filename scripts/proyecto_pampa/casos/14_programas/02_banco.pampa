@@ -1,0 +1,51 @@
+clase FondosInsuficientes {
+  iniciar(cuenta, falta) { este.cuenta = cuenta; este.falta = falta; }
+  mensaje() { retornar este.cuenta.titular + " necesita " + texto(este.falta) + " más"; }
+}
+clase Cuenta {
+  iniciar(titular, saldo) { este.titular = titular; este.saldo = saldo; este.movs = []; }
+  depositar(m) {
+    si (m <= 0) lanzar "monto inválido";
+    este.saldo = este.saldo + m;
+    este.movs.agregar("+" + texto(m));
+  }
+  retirar(m) {
+    si (m > este.saldo) lanzar FondosInsuficientes(este, m - este.saldo);
+    este.saldo = este.saldo - m;
+    este.movs.agregar("-" + texto(m));
+  }
+}
+clase CuentaConInteres < Cuenta {
+  iniciar(titular, saldo, tasa) { super.iniciar(titular, saldo); este.tasa = tasa; }
+  fin_de_mes() { este.depositar(este.saldo * este.tasa); }
+}
+func transferir(de, a, m) {
+  intentar {
+    de.retirar(m);
+    a.depositar(m);
+    retornar "ok";
+  } capturar (e) {
+    si (tipo(e) == "instancia") retornar e.mensaje();
+    retornar e;
+  }
+}
+var ana = Cuenta("Ana", 100);
+var beto = CuentaConInteres("Beto", 50, 0.1);
+imprimir transferir(ana, beto, 30);
+imprimir transferir(ana, beto, 100);
+imprimir transferir(beto, ana, 0);
+beto.fin_de_mes();
+imprimir ana.saldo;
+imprimir beto.saldo;
+imprimir ana.movs;
+imprimir beto.movs;
+imprimir transferir(beto, ana, 0);
+
+// imprime: ok
+// imprime: Ana necesita 30 más
+// imprime: monto inválido
+// imprime: 70
+// imprime: 88
+// imprime: ["-30"]
+// imprime: ["+30", "-0", "+8"]
+// imprime: monto inválido

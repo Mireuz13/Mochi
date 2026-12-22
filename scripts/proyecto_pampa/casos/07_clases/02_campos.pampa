@@ -1,0 +1,6 @@
+clase Caja {}
+var c = Caja();
+c.valor = 3;
+c.valor = c.valor + 1;
+imprimir c.valor; // imprime: 4
+imprimir c.otro = "x"; // imprime: x

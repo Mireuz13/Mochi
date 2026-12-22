@@ -1,0 +1,4 @@
+si (verdadero) imprimir "a"; // imprime: a
+si (falso) imprimir "b"; sino imprimir "c"; // imprime: c
+si (0) imprimir "cero es verdadero"; // imprime: cero es verdadero
+si (nulo) imprimir "no"; sino { imprimir "nulo es falso"; } // imprime: nulo es falso

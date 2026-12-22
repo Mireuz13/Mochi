@@ -1,0 +1,10 @@
+func a() {
+  var x = "a";
+  func b() {
+    var w = "b";
+    func c() { retornar x + w + "c"; }
+    retornar c;
+  }
+  retornar b();
+}
+imprimir a()(); // imprime: abc

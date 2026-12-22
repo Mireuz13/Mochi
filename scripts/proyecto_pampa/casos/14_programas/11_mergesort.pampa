@@ -1,0 +1,26 @@
+func mezclar(a, b) {
+  var r = [];
+  var i = 0;
+  var j = 0;
+  mientras (i < largo(a) y j < largo(b)) {
+    si (a[i] <= b[j]) { r.agregar(a[i]); i = i + 1; } sino { r.agregar(b[j]); j = j + 1; }
+  }
+  mientras (i < largo(a)) { r.agregar(a[i]); i = i + 1; }
+  mientras (j < largo(b)) { r.agregar(b[j]); j = j + 1; }
+  retornar r;
+}
+func ordenar(l) {
+  si (largo(l) <= 1) retornar l;
+  var mitad = (largo(l) - largo(l) % 2) / 2;
+  var izq = [];
+  var der = [];
+  para (var i = 0; i < largo(l); i = i + 1) si (i < mitad) izq.agregar(l[i]); sino der.agregar(l[i]);
+  retornar mezclar(ordenar(izq), ordenar(der));
+}
+imprimir ordenar([38, 27, 43, 3, 9, 82, 10]);
+imprimir ordenar(["pera", "manzana", "uva", "kiwi"]);
+imprimir ordenar([]);
+
+// imprime: [3, 9, 10, 27, 38, 43, 82]
+// imprime: ["kiwi", "manzana", "pera", "uva"]
+// imprime: []

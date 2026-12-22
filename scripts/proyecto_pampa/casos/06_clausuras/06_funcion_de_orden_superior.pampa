@@ -1,0 +1,8 @@
+func aplicar(f, n, x) {
+  para (var i = 0; i < n; i = i + 1) x = f(x);
+  retornar x;
+}
+imprimir aplicar(func (v) { retornar v * 3; }, 4, 1); // imprime: 81
+func componer(f, g) { retornar func (x) { retornar f(g(x)); }; }
+var h = componer(func (x) { retornar x + 1; }, func (x) { retornar x * 10; });
+imprimir h(5); // imprime: 51

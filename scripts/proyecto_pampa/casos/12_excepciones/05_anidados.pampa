@@ -1,0 +1,7 @@
+intentar {
+  intentar { lanzar "interno"; } capturar (e) { imprimir "1:" + e; lanzar "re-" + e; }
+} capturar (e) {
+  imprimir "2:" + e;
+}
+// imprime: 1:interno
+// imprime: 2:re-interno

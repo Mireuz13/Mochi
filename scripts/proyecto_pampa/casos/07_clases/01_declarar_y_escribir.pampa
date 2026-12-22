@@ -1,0 +1,6 @@
+clase Punto {}
+imprimir Punto; // imprime: <clase Punto>
+var p = Punto();
+imprimir p; // imprime: <instancia de Punto>
+imprimir tipo(Punto); // imprime: clase
+imprimir tipo(p); // imprime: instancia

@@ -1,0 +1,2 @@
+var fact = func (n) { si (n < 2) retornar 1; retornar n * fact(n - 1); };
+imprimir fact(6); // imprime: 720

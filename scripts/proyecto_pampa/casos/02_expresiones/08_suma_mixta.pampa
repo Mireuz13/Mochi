@@ -1,0 +1,5 @@
+imprimir "uno";
+imprimir "a" + 1;
+// imprime: uno
+// error: [línea 2] Error: los operandos de + deben ser dos números o dos textos
+// código: 70

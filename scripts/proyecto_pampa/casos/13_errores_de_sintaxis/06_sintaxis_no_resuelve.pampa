@@ -1,0 +1,7 @@
+{
+  var a = 1;
+  var a = 2;
+}
+imprimir (;
+// error-línea: 5
+// código: 65
