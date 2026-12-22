@@ -1,0 +1,369 @@
+[
+{
+"nombre": "listar",
+"argumentos": {
+"ruta": "."
+}
+},
+{
+"nombre": "leer_archivo",
+"argumentos": {
+"ruta": "SPEC.md"
+}
+},
+{
+"nombre": "leer_archivo",
+"argumentos": {
+"desde": 107,
+"ruta": "SPEC.md"
+}
+},
+{
+"nombre": "listar",
+"argumentos": {
+"ruta": "pampa"
+}
+},
+{
+"nombre": "listar",
+"argumentos": {
+"ruta": "tests"
+}
+},
+{
+"nombre": "leer_archivo",
+"argumentos": {
+"ruta": "pampa/__init__.py"
+}
+},
+{
+"nombre": "leer_archivo",
+"argumentos": {
+"ruta": "pampa/__main__.py"
+}
+},
+{
+"nombre": "leer_archivo",
+"argumentos": {
+"ruta": "tests/correr.py"
+}
+},
+{
+"nombre": "listar",
+"argumentos": {
+"ruta": "tests/casos"
+}
+},
+{
+"nombre": "listar",
+"argumentos": {
+"ruta": "tests/casos/01_lexico"
+}
+},
+{
+"nombre": "listar",
+"argumentos": {
+"ruta": "tests/casos/02_expresiones"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa tests/casos/13_errores_de_sintaxis/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/11_diccionarios/*.pampa tests/casos/14_programas/*.pampa 2>/dev/null | head -100; ls tests/casos/14_programas 2>/dev/null"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/12_excepciones/*.pampa tests/casos/13_sintaxis/*.pampa 2>/dev/null"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls tests/casos/13_sintaxis 2>/dev/null; cat tests/casos/13_sintaxis/*.pampa 2>/dev/null; ls tests/casos"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/13_errores_de_sintaxis/*.pampa; ls pampa; cat pampa/*.py"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa tests/casos/07_clases/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa | sed -n '30,200p'"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/04_control/*.pampa | tail -30; ls tests/casos/06_clausuras tests/casos/07_clases tests/casos/08_herencia tests/casos/09_listas tests/casos/10_textos tests/casos/11_diccionarios tests/casos/12_excepciones tests/casos/13_errores_de_sintaxis tests/casos/14_programas"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/13_errores_de_sintaxis/*.pampa; cat tests/casos/12_excepciones/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa tests/casos/07_clases/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls pampa; wc -l pampa/*.py 2>/dev/null; python3 tests/correr.py 2>&1 | tail -20"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat pampa/__init__.py pampa/__main__.py; ls tests/casos"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/03_variables/*.pampa; echo ====; cat tests/casos/06_clausuras/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa tests/casos/13_errores_de_sintaxis/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls pampa; wc -l pampa/*.py 2>/dev/null; python3 tests/correr.py 2>&1 | tail -25"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat pampa/__init__.py pampa/__main__.py; ls tests/casos/14_programas; cat tests/casos/14_programas/*.pampa | head -120"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/13_errores_de_sintaxis/*.pampa; echo ===; cat tests/casos/12_excepciones/*.pampa; echo ===; cat tests/correr.py"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa 2>/dev/null"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa 2>/dev/null | head -200"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa tests/casos/13_errores_de_sintaxis/*.pampa 2>/dev/null | head -250"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls pampa; wc -l pampa/*.py 2>/dev/null; python3 tests/correr.py 2>&1 | tail -25"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat pampa/__init__.py pampa/__main__.py; ls tests/casos/13_errores_de_sintaxis; cat tests/casos/13_errores_de_sintaxis/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa; ls tests/casos/14_programas; head -50 tests/casos/14_programas/*.pampa | head -80"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls pampa; wc -l pampa/*.py 2>/dev/null; python3 tests/correr.py 2>&1 | tail -25"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat pampa/__init__.py pampa/__main__.py; cat tests/correr.py"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa; echo ===; cat tests/casos/02_expresiones/*.pampa; echo ===; cat tests/casos/03_variables/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa tests/casos/07_clases/*.pampa 2>/dev/null | head -150"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa tests/casos/13_errores_de_sintaxis/*.pampa 2>/dev/null | head -220"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa tests/casos/13_errores_de_sintaxis/*.pampa 2>/dev/null | head -160; ls pampa; wc -l pampa/*.py 2>/dev/null"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/13_errores_de_sintaxis/*.pampa; echo ===; cat tests/casos/12_excepciones/*.pampa | tail -20; echo ===; cat pampa/__init__.py pampa/__main__.py; ls tests/casos"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa 2>/dev/null"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/02_expresiones/*.pampa tests/casos/03_variables/*.pampa tests/casos/04_control/*.pampa tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa 2>/dev/null | sed -n '1,200p'"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/05_funciones/*.pampa tests/casos/06_clausuras/*.pampa tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/11_diccionarios/*.pampa tests/casos/12_excepciones/*.pampa tests/casos/13_errores_de_sintaxis/*.pampa 2>/dev/null"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa tests/casos/08_herencia/*.pampa tests/casos/09_listas/*.pampa tests/casos/10_textos/*.pampa tests/casos/14_programas/*.pampa 2>/dev/null | head -250; echo ====; cat tests/casos/06_clausuras/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/10_textos/*.pampa tests/casos/14_programas/*.pampa 2>/dev/null | tail -120; echo ===; cat tests/casos/08_herencia/*.pampa | head -60"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls pampa; wc -l pampa/*.py; python3 tests/correr.py 2>&1 | tail -25"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat pampa/__init__.py pampa/__main__.py; cat tests/correr.py"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/01_lexico/*.pampa; echo ===; cat tests/casos/02_expresiones/*.pampa; echo ===; cat tests/casos/03_variables/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/04_control/*.pampa; echo ===; cat tests/casos/05_funciones/*.pampa; echo ===; cat tests/casos/06_clausuras/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/07_clases/*.pampa; echo ===; cat tests/casos/08_herencia/*.pampa; echo ===; cat tests/casos/09_listas/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat tests/casos/10_textos/*.pampa; echo ===; cat tests/casos/11_diccionarios/*.pampa; echo ===; cat tests/casos/12_excepciones/*.pampa; echo ===; cat tests/casos/13_errores_de_sintaxis/*.pampa"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "ls pampa; wc -l pampa/*.py; python3 tests/correr.py 2>&1 | tail -25"
+}
+},
+{
+"nombre": "bash",
+"argumentos": {
+"comando": "cat pampa/__init__.py pampa/__main__.py; ls tests/casos/14_programas; cat tests/casos/14_programas/*"
+}
+}
+]

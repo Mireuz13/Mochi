@@ -1,6 +1,7 @@
 """Pruebas del proyecto continuo: los 203 casos se pueden resolver, el esqueleto no resuelve ninguno, el evaluador no
 se deja engañar y el brazo se reanuda con su espacio de trabajo."""
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,40 @@ class Proyecto(unittest.TestCase):
         self.assertNotIn("Restauré", m)
         self.assertTrue(P.mensaje_siguiente(ev, ["casos/05_funciones/01.pampa"]).startswith("Restauré tests/"))
 
+    def test_el_mensaje_empieza_por_los_casos_que_ya_pasaban_y_se_rompieron(self):
+        todos = sorted(P.nombres_que_pasan({"fallan": []}))
+        antes_ev = {"fallan": [[c, "x"] for c in todos[20:]]}     # pasaban los 20 primeros
+        ahora = {"pasan": 15, "total": len(todos), "primera_que_falla": "01",
+                 "por_etapa": {"01_lexico": [7, 12]},
+                 "fallan": [[c, "se cayó en pampa/i.py:3 en f: KeyError: 'a'"] for c in todos[15:]]}
+        antes = P.nombres_que_pasan(antes_ev)
+        self.assertEqual(len(antes), 20)
+        m = P.mensaje_siguiente(ahora, None, antes, mejor=20)
+        self.assertTrue(m.startswith("Ojo: 5 casos que ya pasaban"), m[:80])
+        self.assertIn("el mejor resultado fue 20 de", m)
+        self.assertIn(todos[15], m.split("\n\n")[0])
+        self.assertIn("Antes de terminar el turno corre todas", m)
+        # Sin casos rotos, o con un progreso viejo que no guardaba cuáles fallaban, no hay aviso.
+        self.assertFalse(P.mensaje_siguiente(ahora, None, set(todos[:15]), 15).startswith("Ojo"))
+        self.assertEqual(P.nombres_que_pasan({"pasan": 3}), set())
+        con_copia = P.mensaje_siguiente(ahora, None, antes, mejor=20, copia_mejor=True)
+        self.assertIn("Guardé la versión con 20 casos en `.mejor/pampa/`", con_copia.split("\n\n")[0])
+        self.assertNotIn("Guardé", P.mensaje_siguiente(ahora, None, antes, mejor=20))
+
+    def test_guardar_mejor_copia_el_paquete(self):
+        (self.ws / "pampa" / "x.py").write_text("v1\n", encoding="utf-8")
+        P.guardar_mejor(self.ws)
+        (self.ws / "pampa" / "x.py").write_text("v2\n", encoding="utf-8")
+        self.assertEqual((self.ws / ".mejor" / "pampa" / "x.py").read_text(encoding="utf-8"), "v1\n")
+        P.guardar_mejor(self.ws)
+        self.assertEqual((self.ws / ".mejor" / "pampa" / "x.py").read_text(encoding="utf-8"), "v2\n")
+        # La copia no cambia la medida: se mide `pampa/`, con o sin `.mejor/` al lado.
+        P.usar_referencia(self.ws)
+        con = P.evaluar(self.ws)["pasan"]
+        shutil.rmtree(self.ws / ".mejor")
+        self.assertEqual(con, P.evaluar(self.ws)["pasan"])
+        self.assertEqual(con, 203)
+
     def test_evaluar_nombra_los_casos_que_fallan(self):
         ev = P.evaluar(self.ws)
         self.assertEqual(len(ev["fallan"]), ev["total"] - ev["pasan"])
@@ -124,6 +159,37 @@ class Proyecto(unittest.TestCase):
         self.assertIn("'romper' fuera de un ciclo", caso.read_text(encoding="utf-8"))
         self.assertFalse((self.ws / "tests" / "mio.py").exists())
         self.assertEqual(P.pruebas_cambiadas(self.ws), [])
+
+
+class Actividad(unittest.TestCase):
+    def test_cuenta_lecturas_primera_escritura_y_razonamientos_al_tope(self):
+        import sqlite3  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "estado.sqlite"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE eventos(id INTEGER PRIMARY KEY, tarea TEXT, tipo TEXT, contenido TEXT)")
+            filas = [
+                ("decision", {"razonamiento_paso": "voy a leer"}),
+                ("herramienta", {"nombre": "leer_archivo", "argumentos": {"ruta": "SPEC.md"}, "salida": "x"}),
+                ("decision", {"razonamiento_paso": "class Parser: ...\n\n" + EC.FRASE_DE_CORTE}),
+                ("herramienta", {"nombre": "bash", "argumentos": {"comando": "cat tests/a.pampa"}, "salida": "y"}),
+                ("herramienta", {"nombre": "escribir_archivo", "argumentos": {"ruta": "a.py"}, "salida": "creado"}),
+            ]
+            for tipo, c in filas:
+                con.execute("INSERT INTO eventos(tarea,tipo,contenido) VALUES ('t',?,?)", (tipo, json.dumps(c)))
+            con.commit()
+            con.close()
+            a = EC.actividad_lecturas(db, "t")
+        self.assertEqual(a, {"lecturas": 2, "relecturas_cortadas": 0, "primera_escritura": 3,
+                             "cortes_razonamiento": 1})
+
+    def test_una_edicion_por_bash_cuenta_como_escritura(self):
+        for c in ["sed -i 's/a/b/' pampa/interprete.py", "cat > pampa/interprete.py <<'EOF'\nx\nEOF",
+                  "python3 - <<'EOF'\nopen('pampa/interprete.py','w').write(s)\nEOF", "perl -pi -e 's/a/b/' x.py"]:
+            self.assertTrue(EC.es_edicion_bash(c), c)
+        for c in ["sed -n '1,20p' pampa/interprete.py", "python3 tests/correr.py 03 2>&1 | tail -5",
+                  "cat > /tmp/prueba.py <<'EOF'\nx\nEOF", "grep -n def pampa/interprete.py > /tmp/x.txt"]:
+            self.assertFalse(EC.es_edicion_bash(c), c)
 
 
 class Reanudar(unittest.TestCase):
@@ -253,6 +319,13 @@ class Bucle(unittest.TestCase):
         self.assertGreater(r["turnos"], 9)
         self.assertAlmostEqual(r["curva"][-1][0] - r["curva"][8][0], 3.0, delta=0.5)
 
+    def test_la_corrida_corta_no_suma_un_turno_de_un_minuto_al_final(self):
+        # Ensayo del 19-12 con el motor falso: 1634 s + 165 s dejaban 0,7 s y se corría otro turno de 60 s.
+        self.casos = [0]
+        self.duraciones = [1634, 165.3, 60]
+        r = self.correr(horas=0.5)
+        self.assertEqual((r["fin"], r["turnos"]), ("tiempo", 2))
+
     def test_se_acaban_las_horas(self):
         self.casos = list(range(1, 100))
         self.duraciones = [1800]
@@ -281,6 +354,69 @@ class Bucle(unittest.TestCase):
         r = self.correr()
         self.assertEqual(r["fin"], "sin_respuesta")
         self.assertEqual(r["turnos"], 6)
+
+
+class CorrerPruebas(unittest.TestCase):
+    """`tests/correr.py` del proyecto: su informe tiene que llegar antes de que el harness corte el comando."""
+
+    def setUp(self):
+        import contextlib, io
+        self.C = P.correr
+        self.salida = io.StringIO()
+        self.redir = contextlib.redirect_stdout(self.salida)
+
+    def correr(self, resultados):
+        viejo, viejos_casos = self.C.correr_caso, self.C.CASOS
+        it = iter(resultados)
+        self.C.correr_caso = lambda c: next(it)
+        self.C.CASOS = Path(self.C.__file__).resolve().parent.parent / "casos"   # en el repositorio, junto a pruebas/
+        try:
+            with self.redir:
+                codigo = self.C.main(["01"])
+        finally:
+            self.C.correr_caso, self.C.CASOS = viejo, viejos_casos
+        return codigo, self.salida.getvalue()
+
+    def test_dos_casos_colgados_saltan_el_resto_de_su_etapa(self):
+        colgado = (False, f"tardó más de {self.C.LIMITE_S} s")
+        codigo, texto = self.correr([(True, ""), colgado, colgado] + [(True, "")] * 50)
+        self.assertEqual(codigo, 1)
+        self.assertIn("Etapa 01_lexico: 2 casos tardaron más de 5 s y salté los 9 que faltaban", texto)
+        self.assertIn("1 de 12 casos pasan (3 corridos)", texto)
+
+    def test_si_se_cuelga_con_todo_para_pronto(self):
+        colgado = (False, f"tardó más de {self.C.LIMITE_S} s")
+        viejo, viejos_casos = self.C.correr_caso, self.C.CASOS
+        self.C.correr_caso = lambda c: colgado
+        self.C.CASOS = Path(self.C.__file__).resolve().parent.parent / "casos"
+        try:
+            with self.redir:
+                codigo = self.C.main([])
+        finally:
+            self.C.correr_caso, self.C.CASOS = viejo, viejos_casos
+        texto = self.salida.getvalue()
+        self.assertEqual(codigo, 1)
+        self.assertIn("Paré: 4 casos seguidos", texto)
+        self.assertIn("(4 corridos)", texto)
+
+    def test_un_traceback_queda_en_una_linea_con_el_lugar_y_la_excepcion(self):
+        raiz = Path("/tmp/proyecto")
+        err = ["Traceback (most recent call last):",
+               '  File "<frozen runpy>", line 203, in _run_module_as_main',
+               '  File "/tmp/proyecto/pampa/__main__.py", line 5, in <module>',
+               "    sys.exit(principal(sys.argv[1:]))",
+               '  File "/tmp/proyecto/pampa/interprete.py", line 632, in expr',
+               "    self.expr(e[2])",
+               "              ~^^^",
+               "IndexError: tuple index out of range",
+               "[línea 3] Error: algo"]
+        self.assertEqual(self.C.resumir_errores(err, raiz),
+                         ["se cayó en pampa/interprete.py:632 en expr: IndexError: tuple index out of range",
+                          "[línea 3] Error: algo"])
+
+    def test_sin_colgados_corre_todo(self):
+        codigo, texto = self.correr([(True, "")] * 12)
+        self.assertEqual((codigo, texto.strip()), (0, "12 de 12 casos pasan"))
 
 
 if __name__ == "__main__":

@@ -1373,6 +1373,27 @@ impl Almacen {
     /// ordenadas por `id`. Permite reconstruir lotes multi-llamada en un solo mensaje `assistant`,
     /// reenviar `reasoning_content` y el aviso del turno anterior sin duplicar datos en los eventos
     /// `herramienta` ni migrar el esquema SQLite (`user_version = 12`).
+    /// Los razonamientos de los últimos `tope` pasos de la sesión, del más viejo al más nuevo (vacíos incluidos). El
+    /// tope adaptativo los usa desde el primer paso de cada turno: en el proyecto continuo cada turno es una tarea nueva,
+    /// y con solo los del tramo el tope de siempre regía justo en los primeros pasos, donde se concentraban los cortes.
+    pub(crate) fn razonamientos_de_sesion(&self, sesion: &str, tope: usize) -> Result<Vec<String>> {
+        let mut v: Vec<String> = self
+            .db
+            .prepare(
+                "SELECT CASE WHEN json_valid(contenido) THEN json_extract(contenido, '$.razonamiento_paso') END
+                 FROM eventos WHERE sesion=?1 AND tipo='decision' ORDER BY id DESC LIMIT ?2",
+            )?
+            .query_map(rusqlite::params![sesion, tope], |f| {
+                f.get::<_, Option<String>>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .map(Option::unwrap_or_default)
+            .collect();
+        v.reverse();
+        Ok(v)
+    }
+
     pub(crate) fn decisiones_del_tramo(
         &self,
         tarea: &str,
@@ -2621,7 +2642,12 @@ pub(crate) fn acotar_evento(contenido: &str, max: usize) -> std::borrow::Cow<'_,
         }
         break;
     }
-    std::borrow::Cow::Owned(cortar(&v.to_string(), max).to_owned())
+    // Sin un texto largo que recortar (muchos textos cortos, como la foto de `mundo` con 203 casos), cortar el JSON
+    // crudo dejaba un evento inválido, y `json_extract` sobre él tumbaba cada turno siguiente (21-12, brazo «mundo»).
+    // Queda un evento válido que dice cuánto se perdió.
+    std::borrow::Cow::Owned(
+        serde_json::json!({"recortado_por_el_harness": contenido.len()}).to_string(),
+    )
 }
 
 fn asegurar_uno(n: usize) -> Result<()> {
@@ -2720,6 +2746,18 @@ mod pruebas_acotar_evento {
             serde_json::json!({"a":"x".repeat(30_000),"b":"y".repeat(30_000),"c":"z"}).to_string();
         let v: serde_json::Value = serde_json::from_str(&acotar_evento(&ev, 32_768)).unwrap();
         assert_eq!(v["c"], "z");
+    }
+
+    #[test]
+    fn muchos_textos_cortos_quedan_como_json_valido() {
+        let casos: serde_json::Map<String, serde_json::Value> = (0..400)
+            .map(|i| (format!("caso_{i:03}"), serde_json::json!("m".repeat(150))))
+            .collect();
+        let ev = serde_json::json!({"proyecto": "pampa", "memoria": {"casos": casos}}).to_string();
+        let r = acotar_evento(&ev, 32_768);
+        assert!(r.len() <= 32_768);
+        let v: serde_json::Value = serde_json::from_str(&r).expect("JSON válido");
+        assert_eq!(v["recortado_por_el_harness"], ev.len());
     }
 }
 

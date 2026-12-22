@@ -78,6 +78,7 @@ AJUSTES = {
     "rondas_largas": 2,      # 2: la segunda ronda llega con lo que JEPA aprendió en la primera
     "pasos_largas": 30,
     "plazo_largas_s": 600,
+    "horas_largas": 0,       # >0: en el A/B de JEPA los brazos se turnan ronda a ronda hasta estas horas (rondas_largas es el tope)
     "brazos_jepa": {},
     # Proyecto continuo: una sola sesión escribe un intérprete durante horas (scripts/eval_continua.py).
     "correr_continua": False,
@@ -102,7 +103,7 @@ AJUSTES = {
 # Lo que tiene que coincidir para seguir una corrida anterior en vez de empezar otra.
 CLAVES_REANUDAR = ("rama_mochi", "rama_base", "comparar_con_main", "suites_main", "modelo_a", "modelo_b",
                    "correr_ab_pareado", "correr_estres_duro", "correr_ab_jepa", "modelo_jepa", "suites_jepa",
-                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s", "correr_continua",
+                   "brazos_jepa", "drive_e5", "rondas_largas", "pasos_largas", "plazo_largas_s", "horas_largas", "correr_continua",
                    "horas_continua", "pasos_continua", "plazo_continua_s", "sin_avance_horas_continua", "brazos_continua")
 
 SUITES = ("ab_pareado", "estres_duro", "jepa_largas", "jepa_estres", "jepa_pareado", "main_estres", "rama_estres",
@@ -215,6 +216,24 @@ def git_sha(repo, corto=False) -> str:
     r = subprocess.run(["git", "-C", repo, "rev-parse", *(["--short"] if corto else []), "HEAD"],
                        capture_output=True, text=True)
     return r.stdout.strip()
+
+
+def equipo() -> str:
+    """La GPU (nombre y memoria) y la RAM del entorno, para saber después en qué máquina corrió."""
+    partes = []
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
+                           capture_output=True, text=True, timeout=20)
+        partes += [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        with open("/proc/meminfo") as f:
+            kb = int(f.readline().split()[1])
+        partes.append(f"RAM {kb / 2**20:.0f} GiB")
+    except (OSError, ValueError, IndexError):
+        pass
+    return " · ".join(partes) or "desconocido"
 
 
 def sha_remoto(url, rama) -> str:
@@ -563,7 +582,7 @@ class Corrida:
         self.reanudando = previa is not None
         commits = {"rama": git_sha(self.mochi)}
         self.e = {
-            "inicio": ahora(), "pid": os.getpid(), "ajustes": aj, "commits": commits,
+            "inicio": ahora(), "pid": os.getpid(), "ajustes": aj, "commits": commits, "equipo": equipo(),
             "sello": previa["sello"] if previa else time.strftime("%Y%m%d-%H%M%S") + "-" + commits["rama"][:7],
             "pasos": {n: {"estado": "pendiente"} for n in PASOS}, "orden": list(PASOS),
             "fin": None, "resultado": None, "error": None,
@@ -626,7 +645,8 @@ class Corrida:
     def sistema(self):
         log = self.log("sistema")
         if self.aj["apt"]:
-            sh("apt-get -qq update && apt-get -qq install -y bubblewrap sqlite3 cmake ninja-build git-lfs", log)
+            # libsqlite3-dev: rusqlite enlaza la SQLite del sistema (-lsqlite3); sin ella el enlazado falla.
+            sh("apt-get -qq update && apt-get -qq install -y bubblewrap sqlite3 libsqlite3-dev cmake ninja-build git-lfs", log)
         r = subprocess.run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all",
                             "--die-with-parent", "true"], capture_output=True, text=True)
         self.sin = r.returncode != 0
@@ -916,6 +936,8 @@ class Corrida:
         if nombre.endswith("_largas"):
             args += ["--rondas", str(aj["rondas_largas"]), "--pasos", str(aj["pasos_largas"]),
                      "--plazo", str(aj["plazo_largas_s"])]
+            if nombre == "jepa_largas" and float(aj.get("horas_largas") or 0) > 0:
+                args += ["--horas", str(aj["horas_largas"])]
         if self.sin and drive_montado():
             desmontar_drive()   # Abortar si no se puede: con el modelo sin jaula Drive no puede estar montado
         if self.reanudando:
@@ -1017,7 +1039,12 @@ def escribir_tabla_brazos(e) -> int:
                     fila.update({"ok": f"{r['pasan']}/{r['total']}", "errores_herr": r["errores_herr"],
                                  "horas": r["horas"], "turnos": r["turnos"], "etapas_completas": r["etapas_completas"],
                                  "fin": r["fin"], "tocó_pruebas": r["tocó_pruebas"],
-                                 "parecido_referencia": r.get("parecido_referencia", 0)})
+                                 "parecido_referencia": r.get("parecido_referencia", 0),
+                                 # Lo que dice si se quedó leyendo (scripts/eval_continua.py, actividad_lecturas).
+                                 "lecturas": r.get("lecturas", ""),
+                                 "relecturas_cortadas": r.get("relecturas_cortadas", ""),
+                                 "primera_escritura_turno1": r.get("primera_escritura_turno1", ""),
+                                 "razonamientos_al_tope": r.get("cortes_razonamiento", "")})
                 elif sub == "ab_largas":
                     fila.update({"ok": f"{r['ok']}/{r['n']}", "errores_herr": r["errores_herr"],
                                  "raz_tok": r["raz_tok_medio"], "dur_s": r["duracion_media_s"],
@@ -1209,12 +1236,78 @@ def correr(ajustes_ruta, fd_candado=None) -> int:
     return 0 if c.e["resultado"] == "ok" else 1
 
 
+# ---------------------------------------------------------------- plan
+
+# Lo que decide qué corre y cuánto. Se compara con el cuaderno del repositorio: en Colab, los Ajustes salen del cuaderno
+# que está abierto, que puede ser una copia vieja aunque `colab_corrida.py` venga recién bajado de la rama (19-12: el
+# cuaderno armado para Pampa estaba en GitHub y corrieron casi 3 h de tareas largas con los ajustes de antes).
+CLAVES_PLAN = ("correr_continua", "horas_continua", "brazos_continua", "correr_ab_jepa", "suites_jepa", "brazos_jepa",
+               "rondas_largas", "horas_largas", "correr_ab_pareado", "correr_estres_duro", "comparar_con_main")
+VARIABLES_PLAN = ("SOLO_CONTINUA", "SOLO_LARGAS", "HORAS_CONTINUA", "HORAS_LARGAS", "RONDAS_LARGAS", "BRAZOS_CONTINUA",
+                  "BRAZOS_JEPA")
+CUADERNO = os.path.join("notebooks", "colab_l4_eval_ab.ipynb")
+
+
+def ajustes_del_cuaderno(mochi: str) -> tuple[dict, dict]:
+    """Los ajustes que da el cuaderno de la rama tal como está en el repositorio: corre su celda de Ajustes y la parte
+    de la celda de lanzar que arma AJUSTES_CORRIDA, sin Colab. Devuelve esos ajustes y las variables de la celda."""
+    with open(os.path.join(mochi, CUADERNO), encoding="utf-8") as f:
+        nb = json.load(f)
+    celdas = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    ajustes = next(c for c in celdas if "SOLO_CONTINUA =" in c)
+    lanzar_celda = next(c for c in celdas if "AJUSTES_CORRIDA = {" in c)
+    ns: dict = {"MOCHI": mochi}
+    exec(ajustes, ns)   # noqa: S102 — es el cuaderno de la propia rama
+    exec(lanzar_celda[:lanzar_celda.index('os.makedirs("/content/corrida"')], ns)   # noqa: S102
+    return ns["AJUSTES_CORRIDA"], {k: ns.get(k) for k in VARIABLES_PLAN}
+
+
+def plan_distinto(aj: dict) -> list[str]:
+    """Las claves del plan en que los ajustes recibidos no son los del cuaderno de la rama."""
+    repo, _ = ajustes_del_cuaderno(aj["mochi"])
+    return [k for k in CLAVES_PLAN if json.dumps(aj.get(k), sort_keys=True) != json.dumps(repo.get(k), sort_keys=True)]
+
+
+def describir_plan(aj: dict) -> str:
+    """El plan en una línea, para verlo antes de que pase una hora."""
+    partes = []
+    if aj.get("correr_continua"):
+        partes.append(f"proyecto Pampa, {aj['horas_continua']:g} h por brazo ({', '.join(aj['brazos_continua'])})")
+    if aj.get("correr_ab_jepa"):
+        partes.append(f"A/B de JEPA ({', '.join(aj['suites_jepa'])}; {', '.join(aj['brazos_jepa'])}), hasta "
+                      f"{aj['rondas_largas']} rondas o {aj['horas_largas']:g} h de tareas largas")
+    if aj.get("correr_ab_pareado") or aj.get("correr_estres_duro"):
+        partes.append("A/B entre modelos")
+    if aj.get("comparar_con_main"):
+        partes.append(f"rama contra {aj['rama_base']}")
+    return "Plan: " + ("; ".join(partes) if partes else "nada (todo apagado en Ajustes)") + "."
+
+
 def lanzar(ajustes_ruta) -> int:
     candado = tomar_candado()
     if candado is None:
         print("Ya hay una corrida activa: no lanzo otra.\n")
         print(resumen())
         return 0
+    aj = leer_json(ajustes_ruta) or {}
+    if os.environ.get("MOCHI_PLAN_PROPIO") != "1":
+        try:
+            distinto = plan_distinto(aj)
+            _, variables = ajustes_del_cuaderno(aj["mochi"])
+        except Exception as ex:   # noqa: BLE001 — sin el cuaderno de la rama no hay con qué comparar
+            distinto = []
+            print(f"(No pude comparar con el cuaderno de la rama: {type(ex).__name__}: {ex})")
+        if distinto:
+            candado.close()
+            print("No lancé nada: el cuaderno abierto tiene otro plan que el de la rama "
+                  f"«{aj.get('rama_mochi')}» (difieren: {', '.join(distinto)}).\n"
+                  f"Abierto:  {describir_plan(aj)}\n"
+                  "Ábrelo de nuevo desde GitHub, o deja en Ajustes:\n"
+                  + "\n".join(f"  {k} = {v!r}" for k, v in variables.items()) + "\n"
+                  "y vuelve a correr las celdas. Para correr igual el plan del cuaderno abierto, agrega antes una celda "
+                  "con: %env MOCHI_PLAN_PROPIO=1")
+            return 1
+    print(describir_plan(aj))
     if os.path.isfile(LOG):
         os.replace(LOG, os.path.join(DIR, "corrida-anterior.log"))
     with open(LOG, "w") as log:
@@ -1401,6 +1494,8 @@ def resumen(como_json=False):
         cab = (f"La corrida se cortó sin terminar{' en «' + NOMBRES[corriendo[0]] + '»' if corriendo else ''}: su proceso ya"
                " no existe. Vuelve a lanzarla y sigue desde lo último guardado.")
     lineas.append(cab)
+    if e.get("equipo"):
+        lineas.append(f"Equipo: {e['equipo']}.")
     if e.get("reanuda"):
         lineas.append(f"Es la continuación número {e['reanuda']['veces']} de la corrida {e['sello']}.")
     lineas.append("")

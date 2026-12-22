@@ -241,6 +241,12 @@ pub struct Contexto {
     /// Huella corta del primer mensaje: si cambia entre pasos, la caché KV se pierde desde ahí.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub huella_prompt: String,
+    /// Este paso va sin razonamiento porque el anterior llegó a su tope sin escribir nada.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sin_pensar: bool,
+    /// Tope de razonamiento adaptativo de este paso, si lo hubo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tope_adaptativo: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -266,6 +272,14 @@ impl Contexto {
     /// Los avisos que van al final de la conversación en modo nativo (documento de control incluido).
     pub fn aviso_final(&self) -> Option<&str> {
         self.conversacion_nativa.aviso_final.as_deref()
+    }
+
+    /// Mensajes `user` que van entre los pasos de la conversación nativa (el resumen de lo retirado incluido).
+    pub fn avisos_previos(&self) -> impl Iterator<Item = &str> {
+        self.conversacion_nativa
+            .pasos
+            .iter()
+            .filter_map(|p| p.aviso_previo.as_deref())
     }
 
     pub fn texto_completo(&self) -> String {
@@ -695,8 +709,16 @@ pub(crate) fn preparar_con_progreso(
     let mut pasos_nativos = Vec::new();
     let mut ids_pasos_nativos = HashSet::new();
     let mut pasos_retirados = Vec::new();
+    // Pasos del tramo que siguen en la ventana: la copia de lecturas deja fuera lo que se escribió en ellos.
+    let mut visibles_tramo: Vec<crate::tipos::Evento> = Vec::new();
     let mut ventana_inicio = 0;
     let mut fijados_retiro: Vec<i64> = Vec::new();
+    // Pasos fijados (la especificación) que encabezan la conversación nativa tras un retiro.
+    let mut n_fijados = 0usize;
+    // El paso anterior llegó al tope de razonamiento sin escribir nada: este va sin pensar (`sin_pensar_tras_corte`).
+    let mut sin_pensar = false;
+    // Tope de razonamiento según lo que el modelo suele pensar en este tramo (`tope_razonamiento_adaptativo`).
+    let mut tope_adaptativo = None;
     let mut atencion_jepa: Option<(&'static str, &'static str)> = None;
     if modo_nativo {
         // Los pasos del tramo salen del contexto por bloques y no de a uno: así el prefijo de la
@@ -791,6 +813,13 @@ pub(crate) fn preparar_con_progreso(
             HashSet::new()
         };
         let decisiones_tramo = db.decisiones_del_tramo(&tarea.id, ultimo_hito_id)?;
+        if crate::mejoras::activa("tope_razonamiento_adaptativo") {
+            // Los de la sesión y no solo los del tramo: cada turno del proyecto continuo es una tarea nueva.
+            let previos = db.razonamientos_de_sesion(&tarea.sesion, 256)?;
+            tope_adaptativo = crate::oop::razonamiento_historial::tope_adaptativo(
+                previos.iter().map(String::as_str),
+            );
+        }
         let vincular_decision = |paso: &mut PasoHerramienta| {
             vincular_decision_con(&decisiones_tramo, paso);
         };
@@ -808,11 +837,13 @@ pub(crate) fn preparar_con_progreso(
                 }
                 pasos_retirados.push(evento);
             } else if let Some(mut paso) = evento_a_paso_nativo(&evento) {
+                visibles_tramo.push(evento.clone());
                 vincular_decision(&mut paso);
                 ids_pasos_nativos.insert(id);
                 pasos_nativos.push(paso);
             }
         }
+        n_fijados = fijados_nativos.len();
         if !fijados_nativos.is_empty() {
             fijados_nativos.extend(pasos_nativos);
             pasos_nativos = fijados_nativos;
@@ -821,10 +852,13 @@ pub(crate) fn preparar_con_progreso(
         // Además, JEPA (+ FiLM) puede aportar una directiva breve de atención adaptativa para `aviso_final`.
         if crate::mejoras::activa("razonamiento_cortado_fuera") {
             use crate::oop::razonamiento_historial as historial;
+            crate::oop::jepa::aprender_en_tarea(db, tarea)?;
             let senal = crate::oop::jepa::evaluar_atencion(db, tarea)?;
             if crate::mejoras::activa("atencion_jepa") {
                 atencion_jepa = senal.etiqueta.zip(senal.directiva);
             }
+            sin_pensar = crate::mejoras::activa("sin_pensar_tras_corte")
+                && historial::ultimo_cortado_sin_escribir(&pasos_nativos);
             historial::filtrar(&mut pasos_nativos, &historial::cadena(), senal.frena_bucle);
         }
     }
@@ -1508,9 +1542,18 @@ pub(crate) fn preparar_con_progreso(
                     recientes_filtrados.push(ev.clone());
                 }
             }
+            // `recientes_sin_pasos_ajenos`: las herramientas de otra tarea no entran. En el proyecto continuo eran las
+            // últimas lecturas del turno anterior (código que ya cambió): ~4.000 tokens fijos en cada pedido del turno.
+            let sin_ajenos = crate::mejoras::activa("recientes_sin_pasos_ajenos");
             for ev in candidatos_recientes {
                 if recientes_filtrados.len() >= 12 {
                     break;
+                }
+                if sin_ajenos
+                    && ev.tarea != tarea.id
+                    && matches!(ev.tipo.as_str(), "herramienta" | "fallo_herramienta")
+                {
+                    continue;
                 }
                 if usados.insert(ev.id) {
                     recientes_filtrados.push(ev);
@@ -1546,11 +1589,21 @@ pub(crate) fn preparar_con_progreso(
         recientes_contexto = Some(ids_recientes_incluidos);
     }
     if !pasos_retirados.is_empty() {
-        prompt.agregar(
-            limite,
-            "Pasos anteriores retirados del contexto",
-            &resumen_pasos_retirados(&pasos_retirados),
-        );
+        let resumen = resumen_pasos_retirados(&pasos_retirados);
+        // El resumen cambia en cada retiro. En el primer mensaje obligaba a releer también la especificación fijada
+        // (~3.500 tokens en Pampa) en cada retiro; después de ella, esa parte sigue en la caché del motor.
+        let despues = (modo_nativo && crate::mejoras::activa("resumen_tras_fijados"))
+            .then(|| indice_tras_fijados(&pasos_nativos, n_fijados))
+            .flatten();
+        if let Some(i) = despues {
+            let paso = &mut pasos_nativos[i];
+            paso.aviso_previo = Some(match paso.aviso_previo.take() {
+                Some(aviso) => format!("{TITULO_RETIRADOS}:\n{resumen}\n\n{aviso}"),
+                None => format!("{TITULO_RETIRADOS}:\n{resumen}"),
+            });
+        } else {
+            prompt.agregar(limite, TITULO_RETIRADOS, &resumen);
+        }
     }
     for hallazgo in &archivo.hallazgos {
         let texto = format!(
@@ -1644,10 +1697,26 @@ pub(crate) fn preparar_con_progreso(
                 perfil_latente = lat;
             }
         }
+        // Memoria del mundo: qué casos pasan, cuáles se rompieron y con qué seguir. Solo tras una corrida nueva, y
+        // sin predicciones en el texto (PreVision, arXiv 2612.04946): el modelo recibe hechos y una acción.
+        if !cerrar
+            && let Some(estado) = crate::oop::mundo::aviso_del_paso(db, tarea, &actual.proyecto)?
+        {
+            avisos_nativos.push(estado);
+        }
         let bloqueos = if cerrar {
             0
         } else {
-            contar_bloqueos_seguidos(&db.ultimos_pasos(&tarea.id, 12)?)
+            let ultimos = db.ultimos_pasos(&tarea.id, 12)?;
+            match contar_bloqueos_seguidos(&ultimos) {
+                // `escape_tras_repeticion`: la llamada anterior repitió un resultado idéntico; el escape más suave ya.
+                0 if crate::mejoras::activa("escape_tras_repeticion")
+                    && ultimo_repitio(&ultimos) =>
+                {
+                    1
+                }
+                n => n,
+            }
         };
         ConversacionNativa {
             sistema: (!sistema.is_empty()).then(|| sistema.clone()),
@@ -1656,7 +1725,12 @@ pub(crate) fn preparar_con_progreso(
             aviso_final: (!avisos_nativos.is_empty()).then(|| avisos_nativos.join("\n\n")),
             latente: perfil_latente,
             escape_bucle: crate::motor::temperatura_escape_bucle(bloqueos),
-            esfuerzo_usuario: politica.esfuerzo_usuario.clone(),
+            // Un esfuerzo pedido por el usuario manda sobre `sin_pensar`.
+            esfuerzo_usuario: politica
+                .esfuerzo_usuario
+                .clone()
+                .or_else(|| sin_pensar.then(|| "none".to_owned())),
+            tope_adaptativo,
             cerrar,
         }
     } else {
@@ -1743,6 +1817,25 @@ pub(crate) fn preparar_con_progreso(
         prompt.len() <= limite,
         "objetivo e instrucciones obligatorias exceden el contexto"
     );
+    // «mundo»: lo que mostraron las lecturas retiradas vuelve una sola vez, con su propio tope y fuera del
+    // presupuesto de secciones. Depende solo de los pasos retirados, así que cambia únicamente al retirar un bloque.
+    if modo_nativo
+        && crate::mejoras::activa("mundo_jepa")
+        && crate::mejoras::activa("copia_lecturas")
+        && !pasos_retirados.is_empty()
+    {
+        let (copia, _, lecturas) =
+            crate::guardias::copia_de_lecturas(&pasos_retirados, &visibles_tramo);
+        if !copia.is_empty() {
+            let etiqueta = format!(
+                "Lo que mostraron {lecturas} lecturas de los pasos retirados, cada línea una vez (desde la última \
+                 escritura; si escribiste ese archivo después, vuelve a leerlo)"
+            );
+            let tope = prompt.len() + etiqueta.len() + copia.len() + 8;
+            // Opcional: si con la ventana del modelo no cabe, `ajustar` la retira antes de fallar el turno.
+            prompt.agregar_opcional(Prioridad::Lectura, tope, &etiqueta, &copia);
+        }
+    }
     let bytes = prompt.len();
     Ok(Contexto {
         prompt: prompt.texto,
@@ -1792,6 +1885,8 @@ pub(crate) fn preparar_con_progreso(
         ventana_inicio,
         fijados_retiro,
         huella_prompt: String::new(),
+        sin_pensar,
+        tope_adaptativo,
     })
 }
 
@@ -2283,15 +2378,8 @@ pub(crate) struct Comprobacion {
     pub cambios_despues: usize,
 }
 
-fn comando_recorta_salida(comando: &str) -> bool {
-    comando.split('|').skip(1).any(|etapa| {
-        let cmd = etapa.split_whitespace().next().unwrap_or_default();
-        matches!(cmd, "tail" | "head")
-    })
-}
-
 fn salida_parece_recortada(comando: &str, texto: &str) -> bool {
-    if comando_recorta_salida(comando) {
+    if crate::tuberia::canaliza_a(comando, crate::tuberia::RECORTAN) {
         return true;
     }
     if texto.contains("[salida recortada") {
@@ -2429,17 +2517,17 @@ pub(crate) fn leer_comprobacion_con_comando(comando: &str, texto: &str) -> Compr
             c.pasan += n.saturating_sub(malas);
             c.fallan += malas;
         }
-        if let Some((pasan, fallan)) = cuenta_de_node(l.trim_end()) {
+        if let Some((pasan, fallan)) = crate::lector_pruebas::cuenta_de_node(l.trim_end()) {
             c.corrio_pruebas = true;
             c.pasan += pasan;
             c.fallan += fallan;
         }
-        if let Some((pasan, total)) = cuenta_de_casos(l) {
+        if let Some((pasan, total)) = crate::lector_pruebas::cuenta_escrita(l) {
             c.corrio_pruebas = true;
             c.pasan += pasan;
             c.fallan += total - pasan;
         }
-        if let Some(nombre) = prueba_fallida(l.trim_end())
+        if let Some(nombre) = crate::lector_pruebas::prueba_fallida(l.trim_end())
             && !vistas.contains(&nombre)
         {
             vistas.push(nombre);
@@ -2953,6 +3041,20 @@ pub(crate) fn es_comprobacion_pub(comando: &str) -> bool {
 /// Bloqueos de repetición consecutivos al inicio de `pasos_desc` (orden DESC) que nunca
 /// ejecutaron la llamada. Ignora `decision`/`senal_jepa` y corta en el primer evento real
 /// (`herramienta`/`hito`/`fallo_herramienta` no-bloqueo).
+/// La última llamada ejecutada (en `pasos_desc`, orden DESC) dio exactamente el mismo resultado que otra anterior.
+fn ultimo_repitio(pasos_desc: &[crate::tipos::Evento]) -> bool {
+    pasos_desc
+        .iter()
+        .find(|e| e.tipo == "herramienta" || e.tipo == "fallo_herramienta")
+        .and_then(|e| serde_json::from_str::<serde_json::Value>(&e.contenido).ok())
+        .is_some_and(|v| {
+            [&v["salida"], &v["error"]].iter().any(|t| {
+                t.as_str()
+                    .is_some_and(|t| t.contains(crate::trabajador::MARCA_REPETICION))
+            })
+        })
+}
+
 pub(crate) fn contar_bloqueos_seguidos(pasos_desc: &[crate::tipos::Evento]) -> usize {
     let mut n = 0;
     for e in pasos_desc {
@@ -3161,7 +3263,11 @@ pub(crate) fn cierre_sin_comprobar(db: &Almacen, tarea: &str) -> Result<Option<S
         }
         let a = &v["argumentos"];
         match v["nombre"].as_str().unwrap_or_default() {
-            "bash" if es_comprobacion(a["comando"].as_str().unwrap_or_default()) => {
+            // Una comprobación que el harness rechazó (lleva `motivo`) no corrió: no dice nada del código.
+            "bash"
+                if es_comprobacion(a["comando"].as_str().unwrap_or_default())
+                    && v["motivo"].is_null() =>
+            {
                 let cmd = a["comando"].as_str().unwrap_or_default();
                 let salida = v["salida"].as_str().unwrap_or_default();
                 let fallo = e.tipo != "herramienta" || salida_fallo_comprobacion(salida);
@@ -4043,72 +4149,18 @@ fn salida_fallo_comprobacion(salida: &str) -> bool {
         l == "FAIL"
             || FALLA_EMPIEZA.iter().any(|p| l.starts_with(p))
             || FALLA_CONTIENE.iter().any(|p| l.contains(p))
-            || prueba_fallida(l).is_some()
-            || cuenta_de_node(l).is_some_and(|(_, fallan)| fallan > 0)
-            || cuenta_de_casos(l).is_some_and(|(pasan, total)| pasan < total)
+            || crate::lector_pruebas::prueba_fallida(l).is_some()
+            || crate::lector_pruebas::cuenta_de_node(l).is_some_and(|(_, fallan)| fallan > 0)
+            || crate::lector_pruebas::cuenta_escrita(l).is_some_and(|(pasan, total)| pasan < total)
             || error_de_go(l)
             || (se_cayo && l.starts_with("thread '") && l.contains(" panicked at "))
     })
 }
 
-/// El nombre de la prueba que falló, si la línea es de una: `test a::b ... FAILED` o `---- a::b stdout ----` de cargo, y
-/// `FAIL: test_b (a.B.test_b)` o `ERROR: setUpClass (a.B)` de unittest.
-fn prueba_fallida(l: &str) -> Option<&str> {
-    let cargo = l
-        .strip_prefix("test ")
-        .and_then(|r| r.strip_suffix(" ... FAILED"))
-        .or_else(|| l.strip_prefix("---- ")?.strip_suffix(" stdout ----"));
-    let propio = || {
-        let (nombre, _) = l.strip_prefix("FALLA ")?.split_once(':')?;
-        (!nombre.is_empty() && !nombre.contains(' ')).then_some(nombre)
-    };
-    cargo.or_else(propio).or_else(|| {
-        let r = l
-            .strip_prefix("FAIL: ")
-            .or_else(|| l.strip_prefix("ERROR: "))?;
-        let (nombre, _) = r.strip_suffix(')')?.split_once(" (")?;
-        ["test", "setUp", "tearDown"]
-            .iter()
-            .any(|p| nombre.starts_with(p))
-            .then_some(nombre)
-    })
-}
-
-/// Lo que cuenta `node --test`, en (pasan, fallan): `ℹ pass 3` y `ℹ fail 1`, con `#` en su otro formato.
-fn cuenta_de_node(l: &str) -> Option<(u32, u32)> {
-    let r = l.strip_prefix("ℹ ").or_else(|| l.strip_prefix("# "))?;
-    let n = |clave: &str| r.strip_prefix(clave)?.parse::<u32>().ok();
-    n("pass ")
-        .map(|n| (n, 0))
-        .or_else(|| n("fail ").map(|n| (0, n)))
-}
-
-/// Una cuenta escrita a mano por el ejecutor de pruebas de un proyecto, en (pasan, total): «86 de 203 casos pasan»,
-/// «pasan 14 de 14», «12 of 15 tests passed». El proyecto continuo de 10 horas (2026-12-16) solo dice eso y «FALLA …»:
-/// 226 de 247 rechazos por «ya pasó» cayeron sobre corridas que fallaban, y el aviso lo mandaba a cerrar el turno.
-fn cuenta_de_casos(l: &str) -> Option<(u32, u32)> {
-    let baja = l.to_lowercase();
-    if !["pasan", "pasaron", "passed", "pass "]
-        .iter()
-        .any(|p| baja.contains(p))
-    {
-        return None;
-    }
-    let t: Vec<&str> = baja
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '(' | ')'))
-        .filter(|x| !x.is_empty())
-        .collect();
-    t.windows(3).find_map(|w| {
-        let a = w[0].parse::<u32>().ok()?;
-        let b = w[2].parse::<u32>().ok()?;
-        (matches!(w[1], "de" | "of") && a <= b && b > 0).then_some((a, b))
-    })
-}
-
 /// ¿Se perdió el código de salida? Con una tubería (`| tail`, `| grep`) el comando termina bien aunque las pruebas fallen.
 fn salida_enmascarada(comando: &str) -> bool {
-    let c = lineas_fuera_heredoc(comando).replace("||", "");
-    c.contains('|') && !c.contains("pipefail")
+    let c = lineas_fuera_heredoc(comando);
+    crate::tuberia::tiene_pipe(&c) && !c.contains("pipefail")
 }
 
 /// ¿Esta comprobación pasó de verdad? Si la tubería esconde el código de salida, hace falta además una señal de que
@@ -4419,6 +4471,16 @@ pub(crate) fn inicio_ventana_nativa(total: usize) -> usize {
     }
 }
 
+const TITULO_RETIRADOS: &str = "Pasos anteriores retirados del contexto";
+
+/// Primer paso después de los fijados que abre su propio mensaje `assistant` (otro lote): ahí va el resumen de lo
+/// retirado, para que el prefijo con la especificación fijada no cambie al retirar. `None` sin fijados o sin pasos
+/// después de ellos.
+fn indice_tras_fijados(pasos: &[crate::motor::PasoHerramienta], n_fijados: usize) -> Option<usize> {
+    let ultimo = pasos.get(n_fijados.checked_sub(1)?)?.lote_id;
+    (n_fijados..pasos.len()).find(|&i| ultimo.is_none() || pasos[i].lote_id != ultimo)
+}
+
 /// Una línea por paso retirado: qué herramienta, sobre qué y si falló. Los archivos siguen en disco.
 fn resumen_pasos_retirados(pasos: &[Evento]) -> String {
     let mut texto = format!(
@@ -4451,8 +4513,27 @@ fn resumen_pasos_retirados(pasos: &[Evento]) -> String {
         } else {
             ""
         };
-        lineas.push(format!("#{} {nombre}{objeto}{detalle}{estado}", e.id));
+        // Llamadas idénticas seguidas van en una línea: en la repetición de Pampa del 19-12, 6 de 37 líneas eran el
+        // mismo `grep` (#911 a #926), y en las corridas reales los rechazos por repetición dejan tramos así.
+        let resto = format!("{nombre}{objeto}{detalle}{estado}");
+        match lineas.last_mut() {
+            Some((_, ultimo, igual, veces)) if *igual == resto => {
+                *ultimo = e.id;
+                *veces += 1;
+            }
+            _ => lineas.push((e.id, e.id, resto, 1usize)),
+        }
     }
+    let lineas: Vec<String> = lineas
+        .into_iter()
+        .map(|(primero, ultimo, resto, veces)| {
+            if veces == 1 {
+                format!("#{primero} {resto}")
+            } else {
+                format!("#{primero} a #{ultimo} {resto} ({veces} veces)")
+            }
+        })
+        .collect();
     // Si son muchos, quedan los últimos: son los más útiles para seguir.
     let mut cuerpo = String::new();
     for l in lineas.iter().rev() {
@@ -4541,7 +4622,11 @@ fn estado_de_pasos_retirados(pasos: &[Evento]) -> String {
                     archivos.push((ruta.to_owned(), e.id));
                 }
             }
-            "bash" if es_comprobacion(a["comando"].as_str().unwrap_or_default()) => {
+            // Una comprobación que el harness rechazó (lleva `motivo`) no corrió: no dice nada del código.
+            "bash"
+                if es_comprobacion(a["comando"].as_str().unwrap_or_default())
+                    && v["motivo"].is_null() =>
+            {
                 let salida = v["salida"].as_str().unwrap_or_default();
                 let paso = e.tipo == "herramienta" && !salida_fallo_comprobacion(salida);
                 if paso {
@@ -4573,8 +4658,16 @@ fn estado_de_pasos_retirados(pasos: &[Evento]) -> String {
             }
             _ => {}
         }
+        // Los rechazos del harness (repetición, ciclo, comprobación redundante, respuesta cortada) llevan `motivo`
+        // y no son errores del código: listarlos como «errores aún abiertos» mandaba a arreglar un rechazo.
+        // Tampoco lo son los fallos de uso de las herramientas de archivos (`texto_viejo no aparece`, leer fuera
+        // de rango): lo que sí cambió ya va en «Archivos que cambiaste».
         if e.tipo == "fallo_herramienta"
-            && v["motivo"].as_str() != Some("comprobacion_redundante")
+            && v["motivo"].is_null()
+            && !matches!(
+                nombre,
+                "leer_archivo" | "editar_archivo" | "escribir_archivo" | "listar" | "buscar"
+            )
             && let Some(err) = v["error"].as_str()
             && let Some(firma) = primera_linea_error_util(err)
         {
@@ -4672,11 +4765,19 @@ fn fusionar_rango(rangos: &mut Vec<(u64, u64)>, nuevo: (u64, u64)) {
 
 fn primera_linea_error_util(texto: &str) -> Option<String> {
     let limpia = crate::trabajador::sin_notas(texto);
+    // Una línea de código citada (`790\t…`, `→  4│ …`) no es el error, aunque diga `errores`.
+    let codigo_citado = |l: &str| {
+        l.contains('│')
+            || l
+                .split_once('\t')
+                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
     let elegida = limpia
         .lines()
         .map(str::trim)
         .find(|l| {
             !l.is_empty()
+                && !codigo_citado(l)
                 && !l.starts_with("exit status:")
                 && !l.starts_with("stdout:")
                 && !l.starts_with("stderr:")
@@ -4713,7 +4814,7 @@ pub(crate) fn vincular_decision_con(
     }
 }
 
-fn evento_a_paso_nativo(evento: &Evento) -> Option<PasoHerramienta> {
+pub(crate) fn evento_a_paso_nativo(evento: &Evento) -> Option<PasoHerramienta> {
     let v: serde_json::Value = serde_json::from_str(&evento.contenido).ok()?;
     let nombre = v.get("nombre")?.as_str()?.to_owned();
     let argumentos = v
@@ -5362,11 +5463,73 @@ pub(crate) const TIPOS_SOLO_TRAZA: &[&str] = &[
     "tramo",
     "revision",
     "anomalia_silenciosa",
+    // Volcados internos de JEPA y de la memoria del mundo: la memoria ya entra resumida en su
+    // propia sección; el JSON crudo solo ocupaba la ventana (~1,6 KB por pedido en «mundo»).
+    crate::oop::jepa::EVENTO_BLOQUES,
+    crate::oop::mundo::TIPO_EVENTO,
 ];
 
 #[cfg(test)]
 mod pruebas_guia {
     use super::{PASOS_NATIVOS_BLOQUE, PASOS_NATIVOS_MAX, inicio_ventana_nativa};
+
+    #[test]
+    fn el_resumen_de_pasos_retirados_junta_repeticiones_y_no_cuenta_rechazos_como_errores() {
+        let ev = |id: i64, tipo: &str, contenido: serde_json::Value| crate::tipos::Evento {
+            id,
+            sesion: "s".into(),
+            tarea: "t".into(),
+            tipo: tipo.into(),
+            contenido: contenido.to_string(),
+            fecha: 0,
+        };
+        let grep = serde_json::json!({"comando": "grep -n numero pampa/__init__.py"});
+        let prueba = serde_json::json!({"comando": "python3 tests/correr.py 05"});
+        let pasos = [
+            ev(
+                1,
+                "herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": prueba,
+                                   "salida": "18 de 18 casos pasan"}),
+            ),
+            ev(3, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(5, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(7, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(
+                9,
+                "fallo_herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": grep, "motivo": "repeticion_consecutiva",
+                                   "error": "Rechazo n.º 1: no ejecuté esta llamada porque es idéntica"}),
+            ),
+            ev(
+                11,
+                "fallo_herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": prueba, "motivo": "comprobacion_redundante",
+                                   "error": "No la corrí: es la misma comprobación que ya pasó"}),
+            ),
+        ];
+        let t = super::resumen_pasos_retirados(&pasos);
+        assert!(
+            t.contains("#3 a #7 bash grep -n numero pampa/__init__.py (3 veces)\n#9 bash"),
+            "{t}"
+        );
+        let estado = super::estado_de_pasos_retirados(&pasos);
+        assert!(!estado.contains("Rechazo"), "{estado}");
+        assert!(!estado.contains("Errores aún abiertos"), "{estado}");
+        let edicion = [ev(
+            13,
+            "fallo_herramienta",
+            serde_json::json!({"nombre": "editar_archivo", "argumentos": {"ruta": "pampa/__init__.py"},
+                               "error": "texto_viejo no aparece en el archivo\n   790\t    resolver(errores)"}),
+        )];
+        assert!(!super::estado_de_pasos_retirados(&edicion).contains("Errores"));
+        assert_eq!(
+            super::primera_linea_error_util("Traceback\n   790\t    resolver(errores)\nNameError: x").as_deref(),
+            Some("NameError: x")
+        );
+        // El rechazo de la comprobación redundante no la vuelve «falló»: la última que corrió pasó.
+        assert!(estado.contains("→ pasó (#1)"), "{estado}");
+    }
 
     #[test]
     fn el_resumen_de_pasos_retirados_dice_que_archivos_cambio_y_como_quedo_la_prueba() {
@@ -6458,6 +6621,53 @@ mod pruebas_e5_y_fijar_spec {
             !ctx.prompt.contains(&format!("#{spec_id} leer_archivo")),
             "el paso fijado no debe duplicarse en el resumen de pasos retirados"
         );
+        // El resumen va después de la especificación fijada, así un retiro no cambia el prefijo que la contiene.
+        assert!(
+            !ctx.prompt
+                .contains("Pasos anteriores retirados del contexto")
+        );
+        let tras = &ctx.conversacion_nativa.pasos[1];
+        assert!(
+            tras.aviso_previo
+                .as_deref()
+                .is_some_and(|a| a.starts_with("Pasos anteriores retirados del contexto:\n")),
+            "{:?}",
+            tras.aviso_previo
+        );
+        assert!(ctx.conversacion_nativa.pasos[0].aviso_previo.is_none());
+    }
+
+    #[test]
+    fn el_resumen_de_lo_retirado_va_despues_del_lote_fijado() {
+        use super::indice_tras_fijados;
+        let paso = |lote| crate::motor::PasoHerramienta {
+            id: 0,
+            nombre: "leer_archivo".into(),
+            argumentos: json!({}),
+            resultado: String::new(),
+            lote_id: lote,
+            razonamiento: None,
+            texto_asistente: None,
+            aviso_previo: None,
+            orden_argumentos: Vec::new(),
+        };
+        let pasos = vec![paso(Some(1)), paso(Some(1)), paso(Some(2)), paso(None)];
+        assert_eq!(
+            indice_tras_fijados(&pasos, 1),
+            Some(2),
+            "no parte el lote fijado"
+        );
+        assert_eq!(indice_tras_fijados(&pasos, 3), Some(3));
+        assert_eq!(
+            indice_tras_fijados(&pasos, 0),
+            None,
+            "sin fijados va en el primer mensaje"
+        );
+        assert_eq!(
+            indice_tras_fijados(&pasos, 4),
+            None,
+            "sin pasos después de los fijados"
+        );
     }
 
     #[test]
@@ -7246,5 +7456,45 @@ mod pruebas_contar_bloqueos_seguidos {
             ev("herramienta", json!({"huella": "h2"})),
         ];
         assert_eq!(super::contar_bloqueos_seguidos(&pasos), 2);
+    }
+}
+
+#[cfg(test)]
+mod pruebas_escape_tras_repeticion {
+    use crate::tipos::Evento;
+
+    fn ev(tipo: &str, contenido: serde_json::Value) -> Evento {
+        Evento {
+            id: 1,
+            sesion: "s".into(),
+            tarea: "t".into(),
+            tipo: tipo.into(),
+            contenido: contenido.to_string(),
+            fecha: 0,
+        }
+    }
+
+    #[test]
+    fn la_ultima_llamada_que_repitio_su_resultado_se_reconoce() {
+        let marca = format!(
+            "x{} exactamente este resultado en el evento #3",
+            crate::trabajador::MARCA_REPETICION
+        );
+        let repetida = ev(
+            "herramienta",
+            serde_json::json!({"nombre": "bash", "salida": marca}),
+        );
+        let normal = ev(
+            "herramienta",
+            serde_json::json!({"nombre": "bash", "salida": "ok"}),
+        );
+        let decision = ev("decision", serde_json::json!({}));
+        assert!(super::ultimo_repitio(&[
+            decision.clone(),
+            repetida.clone(),
+            normal.clone()
+        ]));
+        assert!(!super::ultimo_repitio(&[decision, normal, repetida]));
+        assert!(!super::ultimo_repitio(&[]));
     }
 }

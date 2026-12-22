@@ -505,6 +505,30 @@ impl Trabajador {
                     cortar(&e.to_string(), 300)
                 );
             }
+            // La caja de conductas aprende de las últimas tareas; sin esto solo se arma a mano con `conductas`.
+            if crate::mejoras::activa("conductas_vivas")
+                && let Err(e) = crate::oop::conductas::analizar_almacen_y_actualizar_caja(
+                    db,
+                    crate::oop::conductas::VENTANA_TAREAS_DEFECTO,
+                )
+            {
+                eprintln!(
+                    "harness-vivo: no pude rehacer la caja de conductas: {}",
+                    cortar(&e.to_string(), 300)
+                );
+            }
+            // Memoria del mundo: la foto del proyecto (qué pasa, qué se rompió) queda para la tarea siguiente.
+            if crate::mejoras::activa("mundo_jepa")
+                && let Err(e) = db
+                    .sesion(&t.sesion)
+                    .and_then(|s| db.perfil(&s.perfil))
+                    .and_then(|p| crate::oop::mundo::guardar_al_cerrar(db, &t, &p.proyecto))
+            {
+                eprintln!(
+                    "harness-vivo: no pude guardar la memoria del mundo: {}",
+                    cortar(&e.to_string(), 300)
+                );
+            }
             // Capa media del núcleo: anota las decisiones y reentrena cada 30 fallos o 5 tareas.
             match crate::nucleo::cerrar_tarea(db, &t.id) {
                 Ok(Some(informe))
@@ -699,6 +723,19 @@ impl Trabajador {
     /// El motor no atendió el paso: si solo está cargando se espera; si no, es un fallo con su reintento.
     fn fallo_de_motor(&self, db: &Almacen, r: &Reserva, e: &anyhow::Error) -> Result<()> {
         let causa = format!("{e:#}");
+        if plazo_agotado_en_motor(&causa, ahora(), r.tarea.limite) {
+            return db.fallo_explicado(
+                r,
+                "error_motor",
+                &causa,
+                &format!(
+                    "Se acabó el plazo de la tarea mientras el modelo respondía, en el paso {} de {}. El motor no \
+                     falló: el pedido se cortó al llegar al plazo.",
+                    r.tarea.paso + 1,
+                    r.tarea.max_pasos
+                ),
+            );
+        }
         let dice = match self.espera_motor.esperar(e) {
             Some((cada, tope)) if db.esperar_motor(r, &causa, cada, tope)? => return Ok(()),
             Some(_) => {
@@ -918,6 +955,27 @@ impl Trabajador {
                 };
                 (d, serde_json::to_string(&contexto)?)
             }
+        };
+        // `rescatar_corte`: un escribir_archivo cortado por el tope de salida guarda las líneas completas que alcanzó a
+        // escribir y el modelo sigue desde ahí, en vez de mandar todo otra vez.
+        let mut nota_corte: Option<String> = None;
+        let d = match d {
+            Decision::Herramienta { nombre, argumentos }
+                if nombre == crate::motor::RESPUESTA_CORTADA
+                    && crate::mejoras::activa("rescatar_corte") =>
+            {
+                match rescate_de_corte(&argumentos) {
+                    Some((nuevos, nota)) => {
+                        nota_corte = Some(nota);
+                        Decision::Herramienta {
+                            nombre: "escribir_archivo".into(),
+                            argumentos: nuevos,
+                        }
+                    }
+                    None => Decision::Herramienta { nombre, argumentos },
+                }
+            }
+            otra => otra,
         };
         let sesion = db.sesion(&t.sesion)?;
         let perfil = db.perfil(&sesion.perfil)?;
@@ -1307,6 +1365,7 @@ impl Trabajador {
                                 "motivo": "comprobacion_redundante",
                                 "error": rechazo_comprobacion(
                                     &recientes,
+                                    cmd,
                                     "es la misma comprobación que ya pasó y no cambiaste código desde entonces, así que \
                                      daría lo mismo",
                                 ),
@@ -1329,6 +1388,7 @@ impl Trabajador {
                                 "motivo": "comprobacion_redundante",
                                 "error": rechazo_comprobacion(
                                     &recientes,
+                                    cmd,
                                     "ya corriste esta comprobación varias veces cambiando solo números (rutas \
                                      temporales) sin editar código, así que daría lo mismo",
                                 ),
@@ -1635,7 +1695,7 @@ impl Trabajador {
                     match res {
                         Ok(s) if extension.is_none() && nombre == "bash" => {
                             let cmd = argumentos["comando"].as_str().unwrap_or_default();
-                            if tiene_pipe_simple(cmd)
+                            if crate::tuberia::tiene_pipe(cmd)
                                 && crate::contexto::es_comprobacion_pub(cmd)
                                 && crate::contexto::salida_fallo_comprobacion_pub(&s)
                             {
@@ -1715,6 +1775,10 @@ impl Trabajador {
                             if let Some(nota) = nota_alias.take() {
                                 acotada.push_str(&format!("{MARCA_NOTA}{nota}"));
                                 intervenciones.push("alias_argumentos");
+                            }
+                            if let Some(nota) = nota_corte.take() {
+                                acotada.push_str(&format!("{MARCA_NOTA}{nota}"));
+                                intervenciones.push("corte_rescatado");
                             }
                             // K9c: comprobar `test result: ok` sobre la salida completa `s` ANTES de acotarla a 8 KiB,
                             // porque salidas largas de `cargo test` truncaban el resumen final.
@@ -2889,17 +2953,65 @@ async fn ejecutar_herramienta(
             };
             let cwd = cwd.to_owned();
             let inicio = tokio::time::Instant::now();
-            let comando_ais = comando.clone();
-            let (argv, entorno) = timeout(
-                plazo,
-                tokio::task::spawn_blocking(move || aislamiento::comando(&comando_ais, &cwd, None)),
-            )
-            .await
-            .context("plazo preparando el aislamiento")??
-            .map_err(|(_, e)| anyhow::anyhow!("{e}"))?;
-            let mut argv = con_toolchains(argv);
-            if let Some(tmp) = TmpTarea::de(&principal.id) {
-                argv = tmp.montar(argv);
+            // «mundo»: si nada del proyecto cambió desde la última vez que corrió la misma prueba, se reutiliza su
+            // salida (`memo_pruebas`). Los resultados viven en el /tmp de la tarea.
+            let tmp = TmpTarea::de(&principal.id);
+            let memo = match (&tmp, extension) {
+                (Some(tmp), None)
+                    if crate::mejoras::activa("mundo_jepa")
+                        && crate::memo_pruebas::hay_prueba(&comando) =>
+                {
+                    let dir_host = tmp.ruta().join("memo");
+                    let dir_comando = if aislamiento::sin_aislamiento() {
+                        dir_host.to_string_lossy().into_owned()
+                    } else {
+                        "/tmp/memo".to_owned()
+                    };
+                    let (proyecto, comando_m, dir_m) =
+                        (perfil.proyecto.clone(), comando.clone(), dir_host.clone());
+                    tokio::task::spawn_blocking(move || {
+                        std::fs::DirBuilder::new()
+                            .recursive(true)
+                            .create(&dir_m)
+                            .ok()?;
+                        let huella = crate::memo_pruebas::huella_proyecto(&proyecto)?;
+                        crate::memo_pruebas::planear(&comando_m, &huella, &dir_m, &dir_comando)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|plan| (plan, dir_host))
+                }
+                _ => None,
+            };
+            let preparar = async |texto: &str| -> Result<(Vec<String>, Vec<(String, String)>)> {
+                let (texto, cwd) = (texto.to_owned(), cwd.clone());
+                let (argv, entorno) = timeout(
+                    plazo,
+                    tokio::task::spawn_blocking(move || aislamiento::comando(&texto, &cwd, None)),
+                )
+                .await
+                .context("plazo preparando el aislamiento")??
+                .map_err(|(_, e)| anyhow::anyhow!("{e}"))?;
+                let mut argv = con_toolchains(argv);
+                if let Some(tmp) = &tmp {
+                    argv = tmp.montar(argv);
+                }
+                Ok((argv, entorno))
+            };
+            let (mut argv, mut entorno) =
+                preparar(memo.as_ref().map_or(&comando, |(plan, _)| &plan.comando)).await?;
+            // Dentro de la jaula, la memoria solo se ve si el /tmp de la tarea quedó montado.
+            let memo = memo.filter(|(_, dir)| {
+                aislamiento::sin_aislamiento()
+                    || argv.windows(3).any(|w| {
+                        w[0] == "--bind"
+                            && Path::new(&w[1]) == dir.parent().unwrap_or(dir)
+                            && w[2] == "/tmp"
+                    })
+            });
+            if memo.is_none() && argv.iter().any(|a| a.contains("/tmp/memo/")) {
+                (argv, entorno) = preparar(&comando).await?;
             }
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..]).env_clear().envs(entorno);
@@ -2910,13 +3022,31 @@ async fn ejecutar_herramienta(
                     Ok(c) => anyhow::anyhow!(con_salidas(&c.motivo, &c.stdout, &c.stderr)),
                     Err(e) => e,
                 })?;
+            let nota_memo = match &memo {
+                Some((plan, dir)) => {
+                    let (plan_t, dir_t, proyecto) =
+                        (plan.clone(), dir.clone(), perfil.proyecto.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let huella = crate::memo_pruebas::huella_proyecto(&proyecto);
+                        crate::memo_pruebas::tras_correr(&plan_t, huella.as_deref(), &dir_t);
+                    })
+                    .await;
+                    // Con la marca de nota del harness, para que `sin_notas` la quite al comparar resultados.
+                    crate::memo_pruebas::nota(plan).map(|n| format!("{MARCA_NOTA}{n}"))
+                }
+                None => None,
+            }
+            .unwrap_or_default();
             if !out.estado.success() {
-                bail!(con_salidas(&out.estado, &out.stdout, &out.stderr));
+                bail!(
+                    "{}{nota_memo}",
+                    con_salidas(&out.estado, &out.stdout, &out.stderr)
+                );
             }
             Ok(if out.stderr.is_empty() {
-                out.stdout
+                format!("{}{nota_memo}", out.stdout)
             } else {
-                format!("{}\nstderr:\n{}", out.stdout, out.stderr)
+                format!("{}\nstderr:\n{}{nota_memo}", out.stdout, out.stderr)
             })
         }
         _ => bail!("herramienta no registrada: {tool}"),
@@ -2955,13 +3085,6 @@ fn con_salidas(fin: &dyn std::fmt::Display, stdout: &str, stderr: &str) -> Strin
         corta(stdout),
         corta(stderr)
     )
-}
-
-fn tiene_pipe_simple(cmd: &str) -> bool {
-    let b = cmd.as_bytes();
-    (0..b.len()).any(|i| {
-        b[i] == b'|' && (i == 0 || b[i - 1] != b'|') && (i + 1 == b.len() || b[i + 1] != b'|')
-    })
 }
 
 const MAX_SALIDA_HERRAMIENTA: usize = 8192;
@@ -3569,6 +3692,43 @@ fn paginar(s: &str, args: &Value) -> Result<String> {
 }
 
 /// Lo que el modelo necesita saber tras una respuesta cortada: dónde quedó y de qué tamaño hacer cada parte.
+/// Líneas mínimas para que valga la pena guardar lo escrito antes de un corte.
+const RESCATE_MIN_LINEAS: usize = 20;
+
+/// La llamada `escribir_archivo` que guarda las líneas completas de una respuesta cortada, y la nota para el modelo.
+/// Las APIs de modelos piden, ante un corte por tope de salida, subir el tope o continuar la respuesta (Anthropic,
+/// «Handling stop reasons»); aquí el tope lo pone el plazo del paso, así que se continúa desde lo ya escrito.
+/// En Pampa (19-12) «mundo» perdió dos archivos enteros cortados a ~8.000 tokens: unos 215 s de escritura.
+fn rescate_de_corte(argumentos: &Value) -> Option<(Value, String)> {
+    let ruta = argumentos["ruta"].as_str().filter(|r| !r.is_empty())?;
+    let parcial = argumentos["contenido_parcial"].as_str()?;
+    let completo = &parcial[..=parcial.rfind('\n')?];
+    let lineas = completo.lines().count();
+    if lineas < RESCATE_MIN_LINEAS {
+        return None;
+    }
+    let anexar = argumentos["anexar"].as_bool().unwrap_or(false);
+    let ultima = completo
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| cortar(l.trim(), 100))
+        .unwrap_or_default();
+    let tokens = argumentos["tokens"].as_u64().unwrap_or(0);
+    let parte = (lineas / 2).clamp(40, 200);
+    let nota = format!(
+        "Tu respuesta se cortó al llegar al tope de {tokens} tokens de salida. No se perdió: guardé en {ruta} las \
+         {lineas} líneas completas que alcanzaste a escribir{}; la última es «{ultima}». Sigue desde la línea \
+         siguiente con escribir_archivo y anexar:true, en partes de como máximo ~{parte} líneas, y no vuelvas a \
+         mandar lo que ya está.",
+        if anexar { " al final del archivo" } else { "" }
+    );
+    Some((
+        json!({"ruta": ruta, "contenido": completo, "anexar": anexar}),
+        nota,
+    ))
+}
+
 fn guia_corte(argumentos: &Value, seguidos: usize) -> String {
     guia_corte_con(
         argumentos,
@@ -3809,6 +3969,12 @@ pub(crate) fn ubicaciones_de_error(salida: &str) -> Vec<(String, usize)> {
         } else if let Some((loc, _)) = t.split_once(": error") {
             compilador.extend(separar(loc));
         }
+        // El resumen de un traceback de `tests/correr.py` (Pampa): «se cayó en ruta:línea en función: …».
+        for (i, _) in t.match_indices("se cayó en ") {
+            if let Some((loc, _)) = t[i + "se cayó en ".len()..].split_once(" en ") {
+                python.extend(separar(loc));
+            }
+        }
     }
     // Del traceback interesan los marcos más profundos (los últimos).
     let profundos = python.len().saturating_sub(3);
@@ -4031,7 +4197,17 @@ fn resultado_de_comprobacion(comando: &str, salida: &str) -> Option<String> {
 
 /// Texto con que se rechaza una comprobación que no aportaría nada: cuántas veces seguidas va y qué dio la última que sí
 /// corrió. Con el mismo texto el modelo repite la misma llamada (2026-12-12: 5 rechazos idénticos seguidos).
-fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], porque: &str) -> String {
+/// El pedido al motor se cortó porque llegó el plazo de la tarea: el plazo del pedido es el tiempo que le quedaba.
+/// En la corrida de Pampa del 19-12, el turno 2 de «mundo» terminó así y su resultado decía «El motor falló y no
+/// pude seguir. Vuelve a enviar el mensaje», texto que quedó en el resumen de cierre que ve el turno siguiente.
+fn plazo_agotado_en_motor(causa: &str, ahora: i64, limite: i64) -> bool {
+    let por_tiempo = ["timed out", "timeout", "deadline has elapsed"]
+        .iter()
+        .any(|t| causa.to_lowercase().contains(t));
+    por_tiempo && ahora + 2 >= limite
+}
+
+fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], cmd: &str, porque: &str) -> String {
     let eventos: Vec<(bool, Value)> = recientes
         .iter()
         .filter_map(|e| {
@@ -4045,11 +4221,19 @@ fn rechazo_comprobacion(recientes: &[crate::tipos::Evento], porque: &str) -> Str
         .iter()
         .take_while(|(_, v)| v["motivo"] == "comprobacion_redundante")
         .count();
-    let dio = eventos
+    // Se cita lo que dio esta misma comprobación: con otra más reciente en medio (una prueba suelta tras
+    // la suite), el rechazo de la suite decía «1 pruebas pasan» (tareas largas del 18-12).
+    let comprobaciones: Vec<(&str, &str)> = eventos
         .iter()
         .filter(|(ok, v)| *ok && v["nombre"] == "bash")
         .filter_map(|(_, v)| Some((v["argumentos"]["comando"].as_str()?, v["salida"].as_str()?)))
-        .find(|(comando, _)| crate::contexto::es_comprobacion_pub(comando))
+        .filter(|(comando, _)| crate::contexto::es_comprobacion_pub(comando))
+        .collect();
+    let esqueleto = esqueleto_comprobacion(cmd);
+    let dio = comprobaciones
+        .iter()
+        .find(|(comando, _)| esqueleto_comprobacion(comando) == esqueleto)
+        .or_else(|| comprobaciones.first())
         .and_then(|(comando, salida)| resultado_de_comprobacion(comando, salida))
         .map(|r| format!(" (resultado: {r})"))
         .unwrap_or_default();
@@ -4476,6 +4660,12 @@ mod pruebas {
         );
         let py = "Traceback (most recent call last):\n  File \"/usr/lib/x.py\", line 9, in f\n  File \"calc.py\", line 2, in <module>\nZeroDivisionError\n";
         assert!(super::ubicaciones_de_error(py).contains(&("calc.py".to_owned(), 2)));
+        let pampa = "FALLA 02_expresiones/02_resto.pampa: salida [], se esperaba ['1']; errores inesperados: \
+                     ['se cayó en pampa/interprete.py:632 en expr: IndexError: tuple index out of range']";
+        assert_eq!(
+            super::ubicaciones_de_error(pampa),
+            vec![("pampa/interprete.py".to_owned(), 632)]
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("src")).unwrap();
         let codigo: String = (1..=10).map(|n| format!("linea {n}\n")).collect();
@@ -4559,6 +4749,36 @@ mod pruebas {
             !sin.contains("razonamiento") && sin.contains("anexar:true"),
             "{sin}"
         );
+    }
+
+    #[test]
+    fn el_corte_de_un_archivo_largo_guarda_sus_lineas_completas() {
+        let parcial: String = (0..30)
+            .map(|i| format!("linea_{i} = {i}\n"))
+            .collect::<String>()
+            + "linea_30 = ";
+        let args = json!({"herramienta": "escribir_archivo", "tokens": 7964, "ruta": "pampa/__init__.py",
+            "contenido_parcial": parcial, "anexar": false});
+        let (nuevos, nota) = super::rescate_de_corte(&args).expect("rescata");
+        let contenido = nuevos["contenido"].as_str().unwrap();
+        assert_eq!(
+            contenido.lines().count(),
+            30,
+            "la línea a medias queda fuera"
+        );
+        assert!(contenido.ends_with("linea_29 = 29\n"));
+        assert_eq!(nuevos["ruta"], "pampa/__init__.py");
+        assert_eq!(nuevos["anexar"], false);
+        assert!(
+            nota.contains("30 líneas")
+                && nota.contains("«linea_29 = 29»")
+                && nota.contains("anexar:true")
+        );
+        // Poco escrito, sin ruta o sin contenido: corte de siempre.
+        let poco = json!({"ruta": "a.py", "contenido_parcial": "x = 1\ny = 2\n"});
+        assert!(super::rescate_de_corte(&poco).is_none());
+        assert!(super::rescate_de_corte(&json!({"contenido_parcial": parcial})).is_none());
+        assert!(super::rescate_de_corte(&json!({"ruta": "a.py"})).is_none());
     }
 
     #[test]
@@ -4955,6 +5175,21 @@ mod pruebas_repeticion_consecutiva {
     }
 
     #[test]
+    fn un_pedido_cortado_por_el_plazo_de_la_tarea_no_es_una_falla_del_motor() {
+        let causa = "error sending request for url (http://127.0.0.1:8090/v1/chat/completions): operation timed out";
+        // Corrida del 19-12: el error llegó en el mismo segundo del límite.
+        assert!(super::plazo_agotado_en_motor(causa, 1_797_708_673, 1_797_708_673));
+        assert!(super::plazo_agotado_en_motor(causa, 1_797_708_672, 1_797_708_673));
+        // Con tiempo de sobra, o sin ser un plazo, sigue siendo una falla del motor.
+        assert!(!super::plazo_agotado_en_motor(causa, 1_797_708_000, 1_797_708_673));
+        assert!(!super::plazo_agotado_en_motor(
+            "error sending request: connection refused",
+            1_797_708_673,
+            1_797_708_673
+        ));
+    }
+
+    #[test]
     fn el_rechazo_de_una_comprobacion_repetida_se_numera_y_cita_lo_que_ya_dio() {
         let verde = ev(
             "herramienta",
@@ -4969,17 +5204,34 @@ mod pruebas_repeticion_consecutiva {
                        "error": "No la corrí"}),
             )
         };
-        let primero = super::rechazo_comprobacion(std::slice::from_ref(&verde), "es la misma");
+        let primero = super::rechazo_comprobacion(std::slice::from_ref(&verde), "cargo test", "es la misma");
         assert!(
             primero.starts_with("No la corrí: es la misma (resultado: 2 pruebas pasan, 0 fallan)."),
             "{primero}"
         );
-        let tercero = super::rechazo_comprobacion(&[rechazo(), rechazo(), verde], "es la misma");
+        let tercero = super::rechazo_comprobacion(&[rechazo(), rechazo(), verde], "cargo test", "es la misma");
         assert!(
             tercero.starts_with("Rechazo n.º 3: no la corrí")
                 && tercero.contains("2 pruebas pasan"),
             "{tercero}"
         );
+        // Con una prueba suelta más reciente, el rechazo de la suite cita lo que dio la suite.
+        let suite = ev(
+            "herramienta",
+            json!({"nombre": "bash", "argumentos": {"comando": "python3 -m unittest discover -s tests -t ."},
+                   "salida": "...\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n"}),
+        );
+        let suelta = ev(
+            "herramienta",
+            json!({"nombre": "bash", "argumentos": {"comando": "python3 -m unittest tests.test_informe.Informe.test_sin_ventas"},
+                   "salida": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n"}),
+        );
+        let de_la_suite = super::rechazo_comprobacion(
+            &[suelta, suite],
+            "python3 -m unittest discover -s tests -t .",
+            "es la misma",
+        );
+        assert!(de_la_suite.contains("(resultado: 3 pruebas pasan"), "{de_la_suite}");
         let resultado = super::resultado_de_comprobacion;
         assert_eq!(
             resultado("cargo build", "    Finished `dev` profile in 0.2s").as_deref(),

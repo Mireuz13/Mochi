@@ -86,7 +86,7 @@ def correr_brazo(model_id: str, etiqueta: str, rondas: int, pasos: int, plazo: i
         "HARNESS_VIVO_MODELO": model_id,
         **({"HARNESS_VIVO_MEMORIA_ONNX": E.E5_ONNX} if Path(E.E5_ONNX).is_dir() else {}),
         "HARNESS_VIVO_REVISION": "/dev/null",
-        **E.interruptores(activar, desactivar),
+        **E.interruptores(activar, desactivar, arm_dir),
     }
     srv = subprocess.Popen(
         [str(E.BIN_HV), "servir", "--bind", f"127.0.0.1:{puerto}", "--estado", str(db_path), "--proyecto", str(arm_dir),
@@ -152,6 +152,24 @@ def correr_brazo(model_id: str, etiqueta: str, rondas: int, pasos: int, plazo: i
     return out
 
 
+def turnar_rondas(brazos: list[dict], rondas: int, plazo_s: float, reanudar: bool, correr) -> dict:
+    """Ronda 1 de cada brazo, después la 2 de cada uno, y así: los brazos quedan con las mismas rondas y a horas
+    parecidas de la corrida. Antes de cada ronda se mira si cabe otra como la última en `plazo_s`."""
+    comp: dict = {}
+    for k in range(1, rondas + 1):
+        if k > 1:
+            usado = sum(x["duracion_s"] for r in comp.values() for x in r["resultados"])
+            ultima = sum(x["duracion_s"] for r in comp.values() for x in r["resultados"] if x["ronda"] == k - 1)
+            if usado + ultima > plazo_s:
+                print(f"\nhoras: van {usado / 3600:.1f} h y otra ronda tardaría unas {ultima / 3600:.1f} h; "
+                      f"se para en la ronda {k - 1}", flush=True)
+                break
+        for b in brazos:
+            # Desde la 2.ª ronda el brazo sigue lo que ya hizo: misma base, mismas experiencias y caja de conductas.
+            comp[b["etiqueta"]] = correr(b, k, reanudar or k > 1)
+    return comp
+
+
 def imprimir_linea(k: str, r: dict) -> None:
     rondas = " ".join(f"r{n}={v['ok']}/{v['n']}" for n, v in r.get("por_ronda", {}).items())
     print(f"{k:12s}: ok={r['ok']}/{r['n']} ({rondas}) | pasos={r['pasos_medio']} herr={r['pasos_herr_medio']} "
@@ -167,16 +185,23 @@ def main() -> None:
     ap.add_argument("--plazo", type=int, default=600, help="segundos por tarea")
     ap.add_argument("--salida", default="comparacion_largas.json")
     ap.add_argument("--reanudar", action="store_true")
+    ap.add_argument("--horas", type=float, default=0,
+                    help="con más de 0: los brazos se turnan ronda a ronda y no se empieza otra ronda si no cabe en "
+                         "estas horas (suma de lo que tardaron las tareas, también al reanudar); --rondas es el tope")
     args = ap.parse_args()
     if args.rondas < 1:
         raise SystemExit("--rondas debe ser 1 o más")
     OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    comp = {
-        b["etiqueta"]: correr_brazo(b["modelo"], b["etiqueta"], args.rondas, args.pasos, args.plazo,
-                                    activar=b.get("activar", ""), desactivar=b.get("desactivar", ""),
-                                    reanudar=args.reanudar)
-        for b in E.leer_brazos(args.brazos)
-    }
+    brazos = E.leer_brazos(args.brazos)
+
+    def correr(b: dict, rondas: int, reanudar: bool) -> dict:
+        return correr_brazo(b["modelo"], b["etiqueta"], rondas, args.pasos, args.plazo,
+                            activar=b.get("activar", ""), desactivar=b.get("desactivar", ""), reanudar=reanudar)
+
+    if args.horas > 0:
+        comp = turnar_rondas(brazos, args.rondas, args.horas * 3600, args.reanudar, correr)
+    else:
+        comp = {b["etiqueta"]: correr(b, args.rondas, args.reanudar) for b in brazos}
     (OUT_ROOT / args.salida).write_text(json.dumps(comp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print("\n=== TAREAS LARGAS POR BRAZO ===")
     for k, r in comp.items():

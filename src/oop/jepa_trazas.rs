@@ -126,16 +126,39 @@ impl Marcador {
     }
 }
 
+/// Frecuencias de regímenes vistas hasta ahora, con un conteo previo de 1 por régimen (regla de Laplace): la
+/// «climatología» de la verificación de pronósticos, la referencia contra la que se mide si un pronóstico sabe algo.
+#[derive(Debug, Clone, Copy)]
+struct Climatologia([f64; NUM_REGIMENES]);
+
+impl Default for Climatologia {
+    fn default() -> Self {
+        Self([1.0; NUM_REGIMENES])
+    }
+}
+
+impl Climatologia {
+    fn prediccion(&self) -> [f64; NUM_REGIMENES] {
+        let n: f64 = self.0.iter().sum();
+        self.0.map(|c| c / n)
+    }
+}
+
 /// Repasa las tareas en el orden en que corrieron y, en cada una, mide ANTES de aprender de ella cómo predicen la red
 /// sola, el adaptador v1 y el v2 (`jepa_adaptador_v2`). Cada modelo tiene sus adaptadores, como en producción, y se
 /// dejan fuera las ventanas que cambió un aviso de JEPA. Sirve para comparar las dos versiones sin correr modelos.
+///
+/// Trae dos referencias que no miran los pasos: `uniforme` (1/4 a cada régimen; su log loss es ln 4 ≈ 1,386) y
+/// `climatologia` (las frecuencias de las tareas anteriores del mismo modelo). `habilidad` es 1 − pérdida/pérdida de
+/// la climatología, para log loss y Brier: mayor que 0 si la red sabe algo más que la frecuencia de cada régimen
+/// (puntajes propios, Gneiting y Raftery 2007; Brier skill score, Murphy 1973).
 pub fn repasar(trazas: &[TrazaJepa]) -> Value {
     let nucleo = NucleoJepa::vigente();
     let mut orden: Vec<&TrazaJepa> = trazas.iter().collect();
     orden.sort_by_key(|t| t.inicio);
-    type Estado = (Adaptador, Adaptador, [Marcador; 3], usize);
+    type Estado = (Adaptador, Adaptador, [Marcador; 5], usize, Climatologia);
     let mut por_modelo: BTreeMap<&str, Estado> = BTreeMap::new();
-    let mut total = [Marcador::default(); 3];
+    let mut total = [Marcador::default(); 5];
     for t in orden {
         let pasos: Vec<_> = t
             .rasgos
@@ -147,31 +170,47 @@ pub fn repasar(trazas: &[TrazaJepa]) -> Value {
         if ventanas.is_empty() {
             continue;
         }
-        let (v1, v2, marcas, tareas) = por_modelo.entry(&t.modelo).or_insert_with(|| {
+        let (v1, v2, marcas, tareas, clima) = por_modelo.entry(&t.modelo).or_insert_with(|| {
             (
                 Adaptador::nuevo(false, &t.modelo, ""),
                 Adaptador::nuevo(true, &t.modelo, ""),
-                [Marcador::default(); 3],
+                [Marcador::default(); 5],
                 0,
+                Climatologia::default(),
             )
         });
+        let antes = clima.prediccion();
         for o in &ventanas {
             let y = o.regimen.indice();
             let p = [
                 o.base,
                 v1.mezclar(&o.base, &o.ultimo),
                 v2.mezclar(&o.base, &o.ultimo),
+                [1.0 / NUM_REGIMENES as f64; NUM_REGIMENES],
+                antes,
             ];
-            for k in 0..3 {
+            for k in 0..5 {
                 marcas[k].sumar(&p[k], y);
                 total[k].sumar(&p[k], y);
             }
+        }
+        for o in &ventanas {
+            clima.0[o.regimen.indice()] += 1.0;
         }
         v1.aprender(&ventanas);
         v2.aprender(&ventanas);
         *tareas += 1;
     }
-    let tabla = |m: &[Marcador; 3], tareas: usize| json!({"tareas": tareas, "ventanas": m[0].ventanas, "red": m[0].json(), "v1": m[1].json(), "v2": m[2].json()});
+    let tabla = |m: &[Marcador; 5], tareas: usize| {
+        let habilidad = |k: usize| {
+            let r = |x: f64| (x * 10_000.0).round() / 10_000.0;
+            let (yo, ref_) = (m[k], m[4]);
+            json!({"log": r(1.0 - yo.log / ref_.log.max(1e-12)), "brier": r(1.0 - yo.brier / ref_.brier.max(1e-12))})
+        };
+        json!({"tareas": tareas, "ventanas": m[0].ventanas, "red": m[0].json(), "v1": m[1].json(), "v2": m[2].json(),
+               "uniforme": m[3].json(), "climatologia": m[4].json(),
+               "habilidad": {"red": habilidad(0), "v1": habilidad(1), "v2": habilidad(2)}})
+    };
     json!({
         "total": tabla(&total, por_modelo.values().map(|e| e.3).sum()),
         "por_modelo": por_modelo.iter().map(|(m, e)| ((*m).to_owned(), tabla(&e.2, e.3))).collect::<BTreeMap<_, _>>(),
@@ -208,5 +247,11 @@ mod pruebas {
         assert_eq!(m2["v2"], m2["red"]);
         let ventanas = r["total"]["ventanas"].as_u64().unwrap();
         assert!(ventanas > 0);
+        // La referencia uniforme tiene log loss ln 4 en cualquier traza.
+        let uniforme = r["total"]["uniforme"]["log_loss"].as_f64().unwrap();
+        assert!((uniforme - 4f64.ln()).abs() < 1e-3, "{uniforme}");
+        // En la primera tarea la climatología aún no vio nada: es la uniforme.
+        assert_eq!(m2["climatologia"], m2["uniforme"]);
+        assert!(r["total"]["habilidad"]["red"]["log"].is_number());
     }
 }

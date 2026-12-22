@@ -307,6 +307,11 @@ impl TmpTarea {
     pub fn borrar(&self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+
+    /// La carpeta en el equipo (dentro de la jaula se ve como `/tmp`).
+    pub fn ruta(&self) -> &Path {
+        &self.0
+    }
 }
 
 /// `aislamiento.estado()`: ¿se puede crear el aislamiento? (disponible, motivo)
@@ -622,6 +627,11 @@ const GUION_LANZADOR: &str = "{ echo 1000 >/proc/self/oom_score_adj; ulimit -S -
 /// los procesos: con `bash -c "<comando>"` encontraba su propia terminal y la mataba (código 143) sin correr lo que
 /// seguía (2026-12-12: 77 fallos en 54 trazas). El proceso 1 (bwrap) sí lo muestra, pero ignora las señales de adentro.
 pub fn lanzador(comando: &str) -> Vec<String> {
+    let guion = if crate::mejoras::activa("python_es_python3") {
+        format!("{PYTHON_ES_PYTHON3}{GUION_LANZADOR}")
+    } else {
+        GUION_LANZADOR.to_owned()
+    };
     [
         "--setenv",
         VAR_COMANDO,
@@ -631,11 +641,18 @@ pub fn lanzador(comando: &str) -> Vec<String> {
         "--noprofile",
         "--norc",
         "-c",
-        GUION_LANZADOR,
+        &guion,
     ]
     .map(str::to_owned)
     .to_vec()
 }
+
+/// `python_es_python3`: donde no hay `python` pero sí `python3`, `python` (y `pip`) llaman a `python3` en los comandos del
+/// modelo y en las terminales que abran. En las tareas largas del 18-12 cada una de las 320 tareas empezó con `python …`,
+/// y en 240 la primera llamada falló con «python: command not found»: un paso perdido por tarea, ~8 % del total.
+const PYTHON_ES_PYTHON3: &str = "if ! command -v python >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then \
+    python() { python3 \"$@\"; }; export -f python; \
+    if ! command -v pip >/dev/null 2>&1; then pip() { python3 -m pip \"$@\"; }; export -f pip; fi; fi; ";
 
 /// Ruta absoluta de un venv válido (tiene `pyvenv.cfg` y `bin/python3`), o `None`.
 pub fn venv_python(valor: Option<&str>) -> Option<String> {
@@ -673,4 +690,58 @@ pub fn log_nuevo(estado: &Path) -> (String, String) {
         .to_string_lossy()
         .into_owned();
     (id, log)
+}
+
+#[cfg(test)]
+mod pruebas_python_es_python3 {
+    #[test]
+    fn sin_python_en_el_path_python_llama_a_python3() {
+        let Some(py3) = ["/usr/bin/python3", "/usr/local/bin/python3"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+        else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(py3, dir.path().join("python3")).unwrap();
+        for b in ["bash", "env"] {
+            if let Some(p) = ["/bin", "/usr/bin"]
+                .iter()
+                .map(|d| std::path::Path::new(d).join(b))
+                .find(|p| p.exists())
+            {
+                std::os::unix::fs::symlink(p, dir.path().join(b)).unwrap();
+            }
+        }
+        let guion = format!(
+            "{}python -c 'print(6*7)'; bash -c \"python -c 'print(1)'\"",
+            super::PYTHON_ES_PYTHON3
+        );
+        let salida = std::process::Command::new("/bin/bash")
+            .args(["--noprofile", "--norc", "-c", &guion])
+            .env_clear()
+            .env("PATH", dir.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&salida.stdout),
+            "42\n1\n",
+            "{}",
+            String::from_utf8_lossy(&salida.stderr)
+        );
+        // Con `python` en el PATH no se toca.
+        let con = std::process::Command::new("/bin/bash")
+            .args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                &format!("{}type -t python", super::PYTHON_ES_PYTHON3),
+            ])
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        if std::path::Path::new("/usr/bin/python").exists() {
+            assert_eq!(String::from_utf8_lossy(&con.stdout), "file\n");
+        }
+    }
 }

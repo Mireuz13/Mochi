@@ -207,6 +207,9 @@ pub struct ConversacionNativa {
     pub escape_bucle: Option<(f32, u64, f32)>,
     /// Esfuerzo explícito por turno (`"none" | "low" | "medium" | "high" | "max"`), sin env var global.
     pub esfuerzo_usuario: Option<String>,
+    /// Tope de razonamiento estimado con lo que el modelo suele pensar en esta tarea (`tope_razonamiento_adaptativo`).
+    /// Solo baja el tope cuando no hay esfuerzo explícito.
+    pub tope_adaptativo: Option<u32>,
     /// En este turno solo queda responder (`contexto::toca_cerrar`): la respuesta final llega en el `hito` de `continuar`.
     ///
     /// Con el puro aviso el modelo pensaba «ya está, escribo el resumen» y llamaba otra vez a `bash`. Sin herramientas en el pedido
@@ -818,7 +821,8 @@ impl MotorIntegrado {
                                         esfuerzo_explicito,
                                         s.razonamiento,
                                         tope,
-                                    );
+                                    )
+                                    .map(|t| nativa.tope_adaptativo.map_or(t, |a| t.min(a)));
                                 }
                             }
                         }
@@ -1366,6 +1370,20 @@ fn mensajes_anthropic(prompt: &str, nativa: &ConversacionNativa) -> Vec<Value> {
         let grupo = &nativa.pasos[i..fin];
         let mut uses = Vec::with_capacity(grupo.len());
         let mut results = Vec::with_capacity(grupo.len());
+        // Mismo aviso previo que en `mensajes_openai`, para que el conteo de tokens lo incluya. Anthropic alterna
+        // `user` y `assistant`: va como texto en el mensaje `user` anterior.
+        if let Some(av) = grupo
+            .iter()
+            .find_map(|p| p.aviso_previo.as_deref().filter(|s| !s.trim().is_empty()))
+            && let Some(ultimo) = msgs.last_mut()
+        {
+            if let Some(texto) = ultimo["content"].as_str().map(str::to_owned) {
+                ultimo["content"] = json!([{"type": "text", "text": texto}]);
+            }
+            if let Some(bloques) = ultimo["content"].as_array_mut() {
+                bloques.push(json!({"type": "text", "text": av}));
+            }
+        }
         for p in grupo {
             let id = format!("call_ev_{}", p.id);
             let nombre = nombre_herramienta_nativa(&p.nombre);
@@ -1882,6 +1900,14 @@ fn respuesta_cortada(v: &Value, herramientas: &[HerramientaNativa]) -> Option<Ex
     });
     if let Some(b) = bucle_de(v) {
         argumentos["bucle"] = json!(b);
+    } else if herramienta == "escribir_archivo"
+        && crate::mejoras::activa("rescatar_corte")
+        && let Some(contenido) = prefijo_de_cadena_json(args, "contenido")
+    {
+        // Lo escrito hasta el corte, para que el harness lo guarde en vez de pedirlo de nuevo (`rescatar_corte`).
+        argumentos["contenido_parcial"] = json!(contenido);
+        argumentos["anexar"] =
+            json!(args.contains("\"anexar\":true") || args.contains("\"anexar\": true"));
     }
     let texto = serde_json::to_string(&Decision::Herramienta {
         nombre: RESPUESTA_CORTADA.into(),
@@ -1916,6 +1942,61 @@ fn bucle_de(v: &Value) -> Option<String> {
 }
 
 /// El valor de `"ruta"` en unos argumentos JSON o XML (`<parameter=ruta>`) quizá incompletos.
+/// El valor de la cadena `clave` en un JSON cortado: lo decodificado hasta el corte (o hasta la comilla que la cierra).
+/// Un escape a medias al final se descarta.
+pub(crate) fn prefijo_de_cadena_json(args: &str, clave: &str) -> Option<String> {
+    let patron = format!("\"{clave}\"");
+    let i = args.find(&patron)?;
+    let resto = args[i + patron.len()..]
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let mut out = String::with_capacity(resto.len());
+    let mut it = resto.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => {
+                let Some(e) = it.next() else { break };
+                match e {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{8}'),
+                    'f' => out.push('\u{c}'),
+                    'u' => {
+                        let hex: String = it.by_ref().take(4).collect();
+                        let Ok(alto) = u32::from_str_radix(&hex, 16) else {
+                            break;
+                        };
+                        if hex.len() < 4 {
+                            break;
+                        }
+                        let cp = if (0xD800..0xDC00).contains(&alto) {
+                            // Par sustituto: `\uD83D\uDE00`.
+                            let bajo: String = it.by_ref().skip(2).take(4).collect();
+                            let Ok(bajo) = u32::from_str_radix(&bajo, 16) else {
+                                break;
+                            };
+                            0x10000 + ((alto - 0xD800) << 10) + (bajo.wrapping_sub(0xDC00) & 0x3FF)
+                        } else {
+                            alto
+                        };
+                        match char::from_u32(cp) {
+                            Some(ch) => out.push(ch),
+                            None => break,
+                        }
+                    }
+                    otro => out.push(otro),
+                }
+            }
+            otro => out.push(otro),
+        }
+    }
+    Some(out)
+}
+
 fn ruta_cortada(args: &str) -> Option<String> {
     // M7: no abortar con `?` si aparece `"ruta"` en prosa antes de `<parameter=ruta>`.
     for (i, _) in args.match_indices("\"ruta\"") {
@@ -2304,6 +2385,27 @@ pub(crate) fn tope_razonamiento_nativo(
 }
 
 #[cfg(test)]
+mod pruebas_corte {
+    use super::prefijo_de_cadena_json;
+
+    #[test]
+    fn el_prefijo_de_una_cadena_json_cortada_se_decodifica_hasta_el_corte() {
+        let args = r#"{"ruta":"a.py","contenido":"def f():\n    return \"ñ\" \u00e9 \ud83d\ude00\n    x = 1\"#;
+        assert_eq!(
+            prefijo_de_cadena_json(args, "contenido").as_deref(),
+            Some("def f():\n    return \"ñ\" é 😀\n    x = 1"),
+            "el escape a medias del final se descarta"
+        );
+        let cerrado = r#"{"contenido": "uno\ndos", "anexar": true}"#;
+        assert_eq!(
+            prefijo_de_cadena_json(cerrado, "contenido").as_deref(),
+            Some("uno\ndos")
+        );
+        assert_eq!(prefijo_de_cadena_json(cerrado, "ruta"), None);
+    }
+}
+
+#[cfg(test)]
 mod pruebas_temperatura {
     use super::temperatura_recoleccion as t;
 
@@ -2362,10 +2464,13 @@ mod pruebas {
         match parsear(&extraer_respuesta_local(&v, true, &lista).unwrap().texto).unwrap() {
             Decision::Herramienta { nombre, argumentos } => {
                 assert_eq!(nombre, RESPUESTA_CORTADA);
-                assert_eq!(
-                    argumentos,
-                    json!({"herramienta": "escribir_archivo", "tokens": 8192, "ruta": "src/lib.rs", "lineas": 1, "razonamiento": 0})
-                );
+                let mut esperado = json!({"herramienta": "escribir_archivo", "tokens": 8192, "ruta": "src/lib.rs", "lineas": 1, "razonamiento": 0});
+                // Con `rescatar_corte` (en `cargo test` van todas las mejoras) también viaja lo ya escrito.
+                if crate::mejoras::activa("rescatar_corte") {
+                    esperado["contenido_parcial"] = json!("pub fn a() {\n");
+                    esperado["anexar"] = json!(false);
+                }
+                assert_eq!(argumentos, esperado);
             }
             otro => panic!("esperado respuesta cortada, recibido {otro:?}"),
         }
@@ -2656,6 +2761,7 @@ mod pruebas {
             latente: PerfilLatente::default(),
             escape_bucle: None,
             esfuerzo_usuario: None,
+            tope_adaptativo: None,
             cerrar: false,
         };
         let msgs = mensajes_openai("objetivo", &conv);
@@ -2720,6 +2826,7 @@ mod pruebas {
             latente: PerfilLatente::default(),
             escape_bucle: None,
             esfuerzo_usuario: None,
+            tope_adaptativo: None,
             cerrar: false,
         };
         let msgs = mensajes_openai("objetivo", &conv);
@@ -2732,6 +2839,14 @@ mod pruebas {
             .filter(|m| m["role"] == "user" && m["content"] == "Aviso X")
             .count();
         assert_eq!(avisos, 1, "el aviso se inserta una sola vez por lote");
+        // El conteo con /v1/messages/count_tokens también lo lleva, en el `user` anterior y una vez.
+        let a = mensajes_anthropic("objetivo", &conv);
+        assert_eq!(a.len(), 3, "{a:?}");
+        assert_eq!(
+            a[0]["content"],
+            json!([{"type": "text", "text": "objetivo"}, {"type": "text", "text": "Aviso X"}])
+        );
+        assert_eq!(a[1]["role"], "assistant");
     }
 
     #[test]

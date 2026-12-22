@@ -233,6 +233,50 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "compuerta MDL de experiencias: solo entra un recuerdo si n·log2(p̂/p0) − 0,25·log2(1+tokens) > 0 (p̂ Beta-Binomial, α0=2), máximo 2 y uno corto en exploración",
     ),
     (
+        "mundo_jepa",
+        "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946). Si ningún archivo cambió desde la última corrida de la misma prueba, reutiliza su salida en vez de correrla (Build Systems à la Carte, ICFP 2018)",
+    ),
+    (
+        "resumen_tras_fijados",
+        "el resumen de los pasos retirados va después de la especificación fijada y no en el primer mensaje: así un retiro no obliga al motor a releerla (en Pampa, 19-12, ~3.500 tokens por retiro, uno cada ~5 pasos con 32K)",
+    ),
+    (
+        "sin_pensar_tras_corte",
+        "si el paso anterior llegó al tope de razonamiento sin escribir nada, este va sin razonamiento: el modelo responde directo con su acción (NoThinking, Ma et al. 2025, arXiv 2504.09858: con poco presupuesto de tokens, no pensar rinde igual o mejor). En el turno 1 de Pampa (19-12) pasó 7 veces en «rama» y 12 en «mundo», a ~50 s cada una, casi siempre con el intérprete a medio escribir en el razonamiento",
+    ),
+    (
+        "tope_razonamiento_adaptativo",
+        "sin esfuerzo explícito, el tope de razonamiento de cada paso es media + 4 desviaciones del largo de los razonamientos que el modelo terminó solo en el tramo, entre 1.024 y 3.072 tokens (el estimador de plazos de TCP, RFC 6298). En Pampa (19-12) el 99 % terminó bajo 600 tokens y 21 de los 22 que pasaron de 2.000 no escribieron nada",
+    ),
+    (
+        "recientes_sin_pasos_ajenos",
+        "en modo nativo, «Eventos recientes» del primer mensaje no lleva herramientas de otra tarea (sí los mensajes y respuestas). En Pampa (19-12), desde el turno 2 llevaba las 11 últimas lecturas del turno anterior: ~4.000 de los ~10.800 tokens fijos de cada pedido, con lo que la ventana retiraba cada 2 a 4 pasos y dejaba 2 a la vista",
+    ),
+    (
+        "rescatar_corte",
+        "si un escribir_archivo se corta por el tope de salida, el harness guarda las líneas completas que alcanzó a escribir y el modelo sigue con anexar:true, en vez de mandar todo otra vez. En Pampa (19-12) «mundo» perdió así dos archivos enteros (~8.000 tokens, ~215 s)",
+    ),
+    (
+        "python_es_python3",
+        "donde no hay `python` pero sí `python3`, `python` y `pip` llaman a `python3` en los comandos del modelo. En las tareas largas del 18-12, 240 de 320 tareas perdieron su primer paso con «python: command not found»",
+    ),
+    (
+        "escape_tras_repeticion",
+        "si el paso anterior repitió una llamada que ya había dado exactamente el mismo resultado, el siguiente se muestrea con el escape de bucle más suave (temperatura 0,6) en vez de esperar al primer rechazo: con decodificación voraz el mismo contexto da la misma salida (Holtzman et al. 2020). En Pampa (20-12) «mundo» corrió 27 veces la misma llamada dos veces seguidas antes de que el rechazo del tercer intento subiera la temperatura",
+    ),
+    (
+        "jepa_aprende_en_tarea",
+        "el adaptador de JEPA aprende de la tarea en curso cada 8 ventanas ya cerradas, en vez de solo al terminarla (retroalimentación demorada, Joulani et al. 2013). Repasando trazas: en Pampa (19-12) la habilidad del v2 pasa de −3,3 % a +2,9 %; en las tareas largas del 18-12 queda igual",
+    ),
+    (
+        "copia_lecturas",
+        "con mundo_jepa, vuelve a poner en el pedido, una vez cada línea, lo que mostraron las lecturas que la ventana retiró. Apagada: en Pampa (19-12) agrandó el pedido hasta 41 KB, el modelo respondió el triple de largo y «mundo» hizo 13 casos contra 103 de «rama»",
+    ),
+    (
+        "conductas_vivas",
+        "al cerrar cada tarea rehace la caja de conductas con las últimas 25 tareas (0,13 s medido sobre la base de la corrida de 10 h); sin esto la caja solo se arma con el comando `conductas`, así que en Colab las conductas nunca intervenían",
+    ),
+    (
         "laboratorio_efimero",
         "habilita `ensayar_en_laboratorio`: sub-contexto efímero (`lab.sqlite`) + clon aislado en `bwrap` para explorar y depurar sin manchar el contexto principal ni el proyecto real, con promoción atómica verificada",
     ),
@@ -269,6 +313,15 @@ pub const EXPERIMENTALES: &[&str] = &[
     "memoria_bf",
     "laya_aduana",
     "jepa_adaptador_v2",
+    "conductas_vivas",
+    "mundo_jepa",
+    "copia_lecturas",
+    "sin_pensar_tras_corte",
+    "tope_razonamiento_adaptativo",
+    "recientes_sin_pasos_ajenos",
+    "rescatar_corte",
+    "jepa_aprende_en_tarea",
+    "escape_tras_repeticion",
 ];
 
 fn lista(variable: &str) -> Vec<String> {
