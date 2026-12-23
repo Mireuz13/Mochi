@@ -19,7 +19,14 @@
 //! El almacén es un SQLite aparte (`HARNESS_VIVO_EXPERIENCIA`), compartido entre estados y proyectos,
 //! y separado por modelo: lo que aprende un modelo no se le muestra a otro.
 
-use crate::{persistencia::Almacen, tipos::cortar};
+use crate::{
+    oop::{
+        control_memoria::{AsignadorMemoria, Comparacion},
+        credito::Cuenta,
+    },
+    persistencia::Almacen,
+    tipos::cortar,
+};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -184,7 +191,11 @@ impl Experiencias {
              CREATE TABLE IF NOT EXISTS destiladas(tarea TEXT PRIMARY KEY, modelo TEXT NOT NULL,
                 fecha INTEGER NOT NULL, completa INTEGER NOT NULL, pasos INTEGER NOT NULL, claves TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS habilidades(id INTEGER PRIMARY KEY, modelo TEXT NOT NULL,
-                clave TEXT NOT NULL, tarea TEXT NOT NULL, fecha INTEGER NOT NULL, texto TEXT NOT NULL);",
+                clave TEXT NOT NULL, tarea TEXT NOT NULL, fecha INTEGER NOT NULL, texto TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS asignadas(tarea TEXT NOT NULL, experiencia INTEGER NOT NULL,
+                mostrada INTEGER NOT NULL, bien INTEGER, PRIMARY KEY(tarea, experiencia));
+             CREATE TABLE IF NOT EXISTS comparaciones(experiencia INTEGER PRIMARY KEY,
+                con_n REAL NOT NULL, con_k REAL NOT NULL, sin_n REAL NOT NULL, sin_k REAL NOT NULL);",
         )?;
         // Alcance (usuario / modelo) y herencia entre modelos; los almacenes anteriores se migran
         // atómicamente (M6) para no dejar columnas a medias ante concurrencia o cortes.
@@ -241,6 +252,7 @@ impl Experiencias {
         let mut q = self.db.prepare(&format!(
             "SELECT id,clave,tipo,texto,vista,ayudo,n_eff,k_eff FROM experiencias
              WHERE modelo IN (?1,'*') AND lenguaje IN (?2,'general') AND NOT (vista>=3 AND ayudo=0) {filtro}
+               AND NOT (tipo='flujo' AND texto LIKE '%con este orden: .')
                AND tipo NOT IN ('error_resuelto','habilidad','fuente_conocimiento')
              ORDER BY (ayudo+1.0)/(vista+2.0) DESC, veces DESC, actualizada DESC, id DESC LIMIT 32"
         ))?;
@@ -384,6 +396,95 @@ impl Experiencias {
         Ok(())
     }
 
+    /// Separa las lecciones elegidas en las que ve esta tarea y las que quedan de control. Con `memoria_con_control`
+    /// apagada se ven todas y no se anota nada. Una tarea conserva su asignación aunque se vuelva a preguntar.
+    pub fn asignar(&self, tarea: &str, elegidas: Vec<Experiencia>) -> Result<Vec<Experiencia>> {
+        if !crate::mejoras::activa("memoria_con_control") {
+            return Ok(elegidas);
+        }
+        self.asignar_con(tarea, elegidas, crate::oop::control_memoria::asignador())
+    }
+
+    fn asignar_con(
+        &self,
+        tarea: &str,
+        elegidas: Vec<Experiencia>,
+        asignador: &dyn AsignadorMemoria,
+    ) -> Result<Vec<Experiencia>> {
+        let mut vistas = Vec::new();
+        for e in elegidas {
+            let previa: Option<bool> = self
+                .db
+                .query_row(
+                    "SELECT mostrada FROM asignadas WHERE tarea=?1 AND experiencia=?2",
+                    params![tarea, e.id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mostrar = match previa {
+                Some(m) => m,
+                None => {
+                    let m = asignador.mostrar(tarea, e.id, &self.comparacion(e.id)?);
+                    if !self.solo_lectura {
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO asignadas(tarea,experiencia,mostrada) VALUES(?1,?2,?3)",
+                            params![tarea, e.id, m],
+                        )?;
+                    }
+                    m
+                }
+            };
+            if mostrar {
+                vistas.push(e);
+            }
+        }
+        Ok(vistas)
+    }
+
+    /// Cómo salieron las tareas sorteadas con esta lección y sin ella.
+    pub fn comparacion(&self, id: i64) -> Result<Comparacion> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT con_n,con_k,sin_n,sin_k FROM comparaciones WHERE experiencia=?1",
+                [id],
+                |r| {
+                    Ok(Comparacion {
+                        con: Cuenta {
+                            n: r.get(0)?,
+                            k: r.get(1)?,
+                        },
+                        sin: Cuenta {
+                            n: r.get(2)?,
+                            k: r.get(3)?,
+                        },
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Por lección sorteada: (clave, modelo, tareas con ella, bien, tareas sin ella, bien), con conteos sin olvido.
+    pub fn efecto(&self) -> Result<Vec<Value>> {
+        let mut q = self.db.prepare(
+            "SELECT e.clave,e.modelo,e.texto,sum(a.mostrada),sum(a.mostrada AND a.bien),
+                    sum(NOT a.mostrada),sum((NOT a.mostrada) AND a.bien)
+             FROM asignadas a JOIN experiencias e ON e.id=a.experiencia WHERE a.bien IS NOT NULL
+             GROUP BY e.id ORDER BY count(*) DESC, e.id",
+        )?;
+        let filas = q.query_map([], |r| {
+            Ok(serde_json::json!({
+                "clave": r.get::<_, String>(0)?,
+                "modelo": r.get::<_, String>(1)?,
+                "texto": r.get::<_, String>(2)?,
+                "con": {"tareas": r.get::<_, i64>(3)?, "bien": r.get::<_, i64>(4)?},
+                "sin": {"tareas": r.get::<_, i64>(5)?, "bien": r.get::<_, i64>(6)?},
+            }))
+        })?;
+        Ok(filas.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Guarda lo destilado de una tarea y da crédito a las experiencias que vio. Idempotente por tarea.
     pub fn guardar(&self, tarea: &str, modelo: &str, d: &Destilado) -> Result<bool> {
         if self.solo_lectura {
@@ -429,23 +530,10 @@ impl Experiencias {
                 )?;
                 continue;
             }
-            // Cerrar en el paso de gracia no cuenta como completar: se agotaron los pasos.
-            let agotada = es_agotada(d.completa, d.pasos, d.max_pasos);
-            let ayudo = if clave.starts_with("flujo:") || clave.starts_with("habilidad:") {
-                d.completa && !agotada && d.rechazos == 0
-            } else if clave.starts_with("cierre:")
-                || clave.starts_with("contrato:")
-                || clave == "pasos:agotados"
-            {
-                // M6: en tareas fallidas (sin llegar a cierre), no dar crédito positivo falso a cierre/contrato/pasos.
-                d.completa
-                    && !agotada
-                    && (!d.aparecidos.contains(&clave) || d.resueltos.contains(&clave))
-            } else {
-                !d.aparecidos.contains(&clave) || d.resueltos.contains(&clave)
-            };
+            let ayudo = salio_bien(&clave, d);
             acreditar(&tx, id, ayudo, false)?;
         }
+        comparar(&tx, tarea, d)?;
         // Con `habilidad` sola se registra la tarea (para revisar la habilidad una vez), pero no se guardan lecciones.
         let lecciones = crate::mejoras::activa("experiencia");
         let (_, evaluadas) = crate::nucleo::puntuar_escribir(modelo, d);
@@ -549,6 +637,65 @@ impl Experiencias {
             )
             .optional()?)
     }
+}
+
+/// Si la tarea salió bien en lo que esta lección busca: su problema no apareció o se resolvió. Flujo, habilidad y
+/// compuertas de cierre, contrato o pasos piden además que la tarea se completara limpia.
+fn salio_bien(clave: &str, d: &Destilado) -> bool {
+    // Cerrar en el paso de gracia no cuenta como completar: se agotaron los pasos.
+    let agotada = es_agotada(d.completa, d.pasos, d.max_pasos);
+    if clave.starts_with("flujo:") || clave.starts_with("habilidad:") {
+        d.completa && !agotada && d.rechazos == 0
+    } else if clave.starts_with("cierre:")
+        || clave.starts_with("contrato:")
+        || clave == "pasos:agotados"
+    {
+        // M6: en tareas fallidas (sin llegar a cierre), no dar crédito positivo falso a cierre/contrato/pasos.
+        d.completa && !agotada && (!d.aparecidos.contains(clave) || d.resueltos.contains(clave))
+    } else {
+        !d.aparecidos.contains(clave) || d.resueltos.contains(clave)
+    }
+}
+
+/// Cierra las lecciones sorteadas de la tarea: cada rama se juzga con la misma regla ([`salio_bien`]).
+fn comparar(tx: &Connection, tarea: &str, d: &Destilado) -> Result<()> {
+    let asignadas: Vec<(i64, bool, String)> = tx
+        .prepare(
+            "SELECT e.id,a.mostrada,e.clave FROM asignadas a JOIN experiencias e ON e.id=a.experiencia
+             WHERE a.tarea=?1 AND a.bien IS NULL",
+        )?
+        .query_map([tarea], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, mostrada, clave) in asignadas {
+        let clave = clave.split('@').next().unwrap_or(&clave);
+        // Una lección de contrato que esta SPEC no dispara no dice nada, se haya mostrado o no.
+        if let Some(clase) = clave.strip_prefix("contrato:")
+            && !d.disparadores.is_empty()
+            && !d.disparadores.contains(clase)
+        {
+            continue;
+        }
+        let bien = salio_bien(clave, d);
+        tx.execute(
+            "UPDATE asignadas SET bien=?3 WHERE tarea=?1 AND experiencia=?2",
+            params![tarea, id, bien],
+        )?;
+        let g = crate::oop::credito::GAMMA;
+        let (n, k) = if mostrada {
+            ("con_n", "con_k")
+        } else {
+            ("sin_n", "sin_k")
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO comparaciones VALUES(?1,0,0,0,0)",
+            [id],
+        )?;
+        tx.execute(
+            &format!("UPDATE comparaciones SET {n}=?2*{n}+1, {k}=?2*{k}+?3 WHERE experiencia=?1"),
+            params![id, g, f64::from(u8::from(bien))],
+        )?;
+    }
+    Ok(())
 }
 
 /// Un uso más de la experiencia `id`: suma a `ayudo` o `recurrio` (y a `vista` si `sumar_vista`) y actualiza los
@@ -792,7 +939,8 @@ pub(crate) fn seleccion_mdl(
 pub fn renderizar(exps: &[Experiencia]) -> String {
     exps.iter()
         .map(|e| {
-            if e.vista > 0 {
+            // Con grupo de control, «ayudó en 87 de 104» sobra: solo dice que esas tareas salieron bien.
+            if e.vista > 0 && !crate::mejoras::activa("memoria_con_control") {
                 format!(
                     "- {} (vista en {} tareas, ayudó en {})",
                     e.texto, e.vista, e.ayudo
@@ -1198,7 +1346,8 @@ pub fn destilar(db: &Almacen, tarea: &str, lenguaje: &str) -> Result<Destilado> 
     // Solo un cierre limpio es un ejemplo de flujo: uno aceptado tras rechazos de las compuertas se aceptó para no
     // encerrar al modelo, no porque estuviera hecho (Pampa, 20-12: un turno cerró con 44 de 203 casos y la última prueba
     // fallando, y su flujo quedó como «una tarea parecida se completó»).
-    if d.completa && !agotada && t.paso > 0 && d.rechazos == 0 {
+    // Sin una sola llamada (una pregunta respondida en un paso) no hay orden que mostrar.
+    if d.completa && !agotada && t.paso > 0 && d.rechazos == 0 && !flujo.is_empty() {
         d.nuevas.insert(
             format!("flujo:{lenguaje}"),
             (
@@ -1986,6 +2135,77 @@ mod pruebas {
         assert_eq!(ahora.len(), 1, "la que nunca ayudó sale tras 3 vistas");
         assert_eq!(ahora[0].clave, "pasos:agotados");
         assert_eq!((ahora[0].vista, ahora[0].ayudo), (3, 3));
+        Ok(())
+    }
+
+    #[test]
+    fn el_control_compara_con_la_misma_regla_y_conserva_la_asignacion() -> Result<()> {
+        struct Pares;
+        impl AsignadorMemoria for Pares {
+            fn mostrar(&self, tarea: &str, _: i64, _: &Comparacion) -> bool {
+                tarea.ends_with(['0', '2', '4', '6', '8'])
+            }
+        }
+        struct Nunca;
+        impl AsignadorMemoria for Nunca {
+            fn mostrar(&self, _: &str, _: i64, _: &Comparacion) -> bool {
+                false
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let x = Experiencias::abrir_en(&dir.path().join("e.sqlite"))?;
+        let mut d = Destilado::default();
+        d.nuevas.insert(
+            "cierre:sin_comprobar".into(),
+            ("compuerta".into(), "general".into(), "comprueba".into()),
+        );
+        x.guardar("semilla", "m", &d)?;
+        let e = x.por_clave("m", "cierre:sin_comprobar")?.unwrap();
+        for i in 0..6 {
+            let t = format!("t{i}");
+            let vistas = x.asignar_con(&t, vec![e.clone()], &Pares)?;
+            assert_eq!(vistas.len(), usize::from(i % 2 == 0));
+            // Preguntar de nuevo, aunque la regla cambie, no mueve la tarea de rama.
+            assert_eq!(x.asignar_con(&t, vec![e.clone()], &Nunca)?, vistas);
+            let mut d = Destilado {
+                completa: true,
+                ..Default::default()
+            };
+            // Con la lección el problema no vuelve; sin ella vuelve siempre.
+            if i % 2 == 1 {
+                d.aparecidos.insert("cierre:sin_comprobar".into());
+            }
+            x.guardar(&t, "m", &d)?;
+        }
+        let c = x.comparacion(e.id)?;
+        assert!((c.con.n - c.con.k).abs() < 1e-9 && c.con.n > 2.8, "{c:?}");
+        assert!(c.sin.k == 0.0 && c.sin.n > 2.8, "{c:?}");
+        let ef = x.efecto()?;
+        assert_eq!(
+            (&ef[0]["con"], &ef[0]["sin"]),
+            (
+                &serde_json::json!({"tareas": 3, "bien": 3}),
+                &serde_json::json!({"tareas": 3, "bien": 0})
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn un_flujo_sin_pasos_no_se_muestra() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let x = Experiencias::abrir_en(&dir.path().join("e.sqlite"))?;
+        let mut d = Destilado::default();
+        d.nuevas.insert(
+            "flujo:general".into(),
+            (
+                "flujo".into(),
+                "general".into(),
+                "Una tarea parecida se completó en 1 pasos con este orden: .".into(),
+            ),
+        );
+        x.guardar("t", "m", &d)?;
+        assert!(x.para_tarea("m", "rust")?.is_empty());
         Ok(())
     }
 

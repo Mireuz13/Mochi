@@ -55,6 +55,9 @@ enum Comando {
         #[arg(long)]
         mostrar_pedido: bool,
     },
+    /// Por lección de `HARNESS_VIVO_EXPERIENCIA`: cómo salieron las tareas que la vieron y las que quedaron de control
+    /// (`memoria_con_control`).
+    ExperienciaEfecto,
     /// Exporta (solo números, JSONL) las señales que ve `nucleo_jepa`, para entrenarlo con las mismas reglas que
     /// corren en producción. Abre las trazas en solo lectura.
     JepaExportar {
@@ -70,11 +73,24 @@ enum Comando {
     /// Repasa las tareas de esas trazas en el orden en que corrieron y compara, antes de que aprendan de cada una,
     /// cómo predicen JEPA solo, el adaptador v1 y el v2 (`jepa_adaptador_v2`). No corre modelos. Solo lectura.
     JepaRepasar {
-        /// Archivo de texto con una ruta SQLite por línea.
+        /// Archivo de texto con una ruta SQLite por línea, o el `.jsonl` que escribió `jepa-exportar`.
         #[arg(long)]
         lista: PathBuf,
         #[arg(long)]
         excluir: Vec<String>,
+        /// Solo los encargos de la parte `k/n`: para medir una red entrenada sin ellos.
+        #[arg(long)]
+        parte: Option<String>,
+        /// Solo tareas que empezaron desde esta hora (segundos Unix).
+        #[arg(long, default_value_t = 0)]
+        desde: i64,
+    },
+    /// Muestra la nota que el harness le agrega al modelo después de editar ese archivo (`chequeo_tras_edicion`).
+    NotaEdicion {
+        proyecto: PathBuf,
+        /// Archivo editado, relativo al proyecto. Decide qué chequeo corresponde.
+        #[arg(default_value = "src/main.rs")]
+        ruta: String,
     },
     /// Estima los priors de la memoria del mundo (`mundo_jepa`): por tipo de falla, con qué tasa un bloque de ediciones
     /// arregla al menos un caso. Lee trazas SQLite (bloque a bloque) y `progreso.json` (turno a turno). Solo lectura.
@@ -789,16 +805,44 @@ async fn principal() -> Result<()> {
         }
         return mostrar(serde_json::json!({"tareas": tareas, "bases_ilegibles": ilegibles}));
     }
-    if let Comando::JepaRepasar { lista, excluir } = &c.comando {
+    if let Comando::ExperienciaEfecto = &c.comando {
+        let ruta = std::env::var_os("HARNESS_VIVO_EXPERIENCIA")
+            .filter(|r| !r.is_empty())
+            .context("falta HARNESS_VIVO_EXPERIENCIA con la ruta del almacén")?;
+        let exps = harness_vivo::experiencia::Experiencias::abrir_en(std::path::Path::new(&ruta))?;
+        return mostrar(exps.efecto()?);
+    }
+    if let Comando::NotaEdicion { proyecto, ruta } = &c.comando {
+        let nota = harness_vivo::trabajador::CadenaDiagnosticos::estandar()
+            .diagnosticar(&proyecto.canonicalize()?, ruta, Duration::from_secs(120))
+            .await;
+        println!("{}", nota.trim());
+        return Ok(());
+    }
+    if let Comando::JepaRepasar {
+        lista,
+        excluir,
+        parte,
+        desde,
+    } = &c.comando
+    {
         let mut trazas = Vec::new();
-        for ruta in std::fs::read_to_string(lista)?
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-        {
-            trazas.extend(harness_vivo::oop::jepa_trazas::exportar(
-                std::path::Path::new(ruta.trim()),
-                excluir,
-            )?);
+        if lista.extension().is_some_and(|e| e == "jsonl") {
+            trazas = harness_vivo::oop::jepa_trazas::leer_exportadas(lista, excluir)?;
+        } else {
+            for ruta in std::fs::read_to_string(lista)?
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+            {
+                trazas.extend(harness_vivo::oop::jepa_trazas::exportar(
+                    std::path::Path::new(ruta.trim()),
+                    excluir,
+                )?);
+            }
+        }
+        trazas.retain(|t| t.inicio >= *desde);
+        if let Some(p) = parte {
+            harness_vivo::oop::jepa_trazas::quedarse_con_parte(&mut trazas, p)?;
         }
         return mostrar(harness_vivo::oop::jepa_trazas::repasar(&trazas));
     }
@@ -1447,7 +1491,9 @@ async fn principal() -> Result<()> {
         Comando::Revertir { perfil } => aprendizaje::revertir(&db, &perfil),
         Comando::ProbarContrato { .. }
         | Comando::JepaExportar { .. }
+        | Comando::ExperienciaEfecto
         | Comando::JepaRepasar { .. }
+        | Comando::NotaEdicion { .. }
         | Comando::MundoPriors { .. }
         | Comando::Servir { .. }
         | Comando::Evolucionar { .. } => {

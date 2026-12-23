@@ -850,7 +850,8 @@ pub(crate) fn preparar_con_progreso(
         }
         // Un borrador cortado que vuelve al historial se copia a sí mismo en los pasos siguientes.
         // Además, JEPA (+ FiLM) puede aportar una directiva breve de atención adaptativa para `aviso_final`.
-        if crate::mejoras::activa("razonamiento_cortado_fuera") {
+        // JEPA no depende de `razonamiento_cortado_fuera`: apagar esa mejora quita solo sus dos filtros.
+        {
             use crate::oop::razonamiento_historial as historial;
             crate::oop::jepa::aprender_en_tarea(db, tarea)?;
             let senal = crate::oop::jepa::evaluar_atencion(db, tarea)?;
@@ -859,7 +860,13 @@ pub(crate) fn preparar_con_progreso(
             }
             sin_pensar = crate::mejoras::activa("sin_pensar_tras_corte")
                 && historial::ultimo_cortado_sin_escribir(&pasos_nativos);
-            historial::filtrar(&mut pasos_nativos, &historial::cadena(), senal.frena_bucle);
+            let cadena = historial::cadena();
+            let filtros: &[_] = if crate::mejoras::activa("razonamiento_cortado_fuera") {
+                &cadena
+            } else {
+                &[]
+            };
+            historial::filtrar(&mut pasos_nativos, filtros, senal.frena_bucle);
         }
     }
 
@@ -1123,6 +1130,7 @@ pub(crate) fn preparar_con_progreso(
                     {
                         e.insert(0, h);
                     }
+                    let e = exps.asignar(&tarea.id, e)?;
                     let ids: Vec<i64> = e.iter().map(|x| x.id).collect();
                     exps.registrar_uso(&tarea.id, &ids)?;
                     let (hab, resto): (Vec<_>, Vec<_>) =
@@ -1680,8 +1688,10 @@ pub(crate) fn preparar_con_progreso(
         } else if let Some((etiqueta, dir)) = atencion_jepa
             && avisos_nativos.is_empty()
         {
-            crate::oop::jepa::registrar_atencion_entregada(db, tarea, etiqueta)?;
-            avisos_nativos.push(dir.to_owned());
+            // Si queda de control, este turno va sin aviso: poner otro en su lugar ensuciaría la comparación.
+            if crate::oop::efecto_jepa::entregar(db, tarea, etiqueta)? {
+                avisos_nativos.push(dir.to_owned());
+            }
         } else if avisos_nativos.is_empty()
             && let Some((aviso_conducta, lat_conducta)) =
                 crate::oop::conductas::evaluar_intervencion_en_vivo(
@@ -1708,7 +1718,7 @@ pub(crate) fn preparar_con_progreso(
             0
         } else {
             let ultimos = db.ultimos_pasos(&tarea.id, 12)?;
-            match contar_bloqueos_seguidos(&ultimos) {
+            let por_bloqueo = match contar_bloqueos_seguidos(&ultimos) {
                 // `escape_tras_repeticion`: la llamada anterior repitió un resultado idéntico; el escape más suave ya.
                 0 if crate::mejoras::activa("escape_tras_repeticion")
                     && ultimo_repitio(&ultimos) =>
@@ -1716,7 +1726,15 @@ pub(crate) fn preparar_con_progreso(
                     1
                 }
                 n => n,
-            }
+            };
+            // `escape_tras_corte`: tras respuestas cortadas al tope (`respuesta_cortada`), subir temperatura y
+            // penalización de presencia rompe bucles repetitivos en T=0 sin invalidar la caché KV.
+            let por_corte = if crate::mejoras::activa("escape_tras_corte") {
+                contar_cortes_seguidos(&ultimos)
+            } else {
+                0
+            };
+            por_bloqueo.max(por_corte)
         };
         ConversacionNativa {
             sistema: (!sistema.is_empty()).then(|| sistema.clone()),
@@ -3062,6 +3080,22 @@ pub(crate) fn contar_bloqueos_seguidos(pasos_desc: &[crate::tipos::Evento]) -> u
             break;
         };
         if e.tipo == "fallo_herramienta" && es_bloqueo_previo_sin_ejecutar(&v) {
+            n += 1;
+            continue;
+        }
+        break;
+    }
+    n
+}
+
+/// Cuántas respuestas cortadas (`respuesta_cortada`) van seguidas al final del historial (`pasos_desc`, orden DESC).
+pub(crate) fn contar_cortes_seguidos(pasos_desc: &[crate::tipos::Evento]) -> usize {
+    let mut n = 0;
+    for e in pasos_desc {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&e.contenido) else {
+            break;
+        };
+        if e.tipo == "fallo_herramienta" && v["motivo"].as_str() == Some("respuesta_cortada") {
             n += 1;
             continue;
         }
@@ -4430,11 +4464,33 @@ pub(crate) fn inicio_ventana_por_tokens(total: usize, previa: Option<(usize, u64
 /// después de un paso que no retiró.
 const MARGEN_PASO_TOKENS: u64 = 10_000 + 8_700;
 
+/// `margen_ventana_chica`: hasta ~34K de ventana, lo que crece un turno se reserva como es y no como podría ser. Las
+/// salidas van acotadas a 8 KB (~2.700 tokens) y en las corridas largas de Glimmer un turno sumó 3.323 en el p95. El más
+/// grande, 7.021, todavía deja 5.679 para escribir, y lo más que escribió con la conversación llena fueron 4.732.
+/// Simulado sobre esas seis corridas: de 45 retiros a 27 y de 7 pasos a la vista a 11 (`verificacion_formulas.py`, I).
+const MARGEN_PASO_CHICA: u64 = 4_000 + 8_700;
+/// Ventanas donde la reserva completa se come más de la mitad del espacio.
+const VENTANA_CHICA_TOKENS: u64 = 34_700;
+/// Umbrales de esas ventanas: ahí se retira desde 4 pasos y tres cuartos de una vez.
+const UMBRAL_CHICO: u64 = VENTANA_CHICA_TOKENS - MARGEN_PASO_CHICA;
+
 /// `ventana_proporcional`: umbral de retiro U(V) = mín(0,75·V, V − Δ − S), piso 4.000; con V = 131.072 da 98.304
 /// y garantiza `U + MARGEN_PASO_TOKENS <= V` (o piso 4.000 en ventanas chicas, donde retira desde 4 pasos).
 pub(crate) fn umbral_retiro_tokens(ventana: u64) -> u64 {
+    let chica = ventana <= VENTANA_CHICA_TOKENS && crate::mejoras::activa("margen_ventana_chica");
+    umbral_con_margen(
+        ventana,
+        if chica {
+            MARGEN_PASO_CHICA
+        } else {
+            MARGEN_PASO_TOKENS
+        },
+    )
+}
+
+fn umbral_con_margen(ventana: u64, margen: u64) -> u64 {
     (ventana * 75 / 100)
-        .min(ventana.saturating_sub(MARGEN_PASO_TOKENS))
+        .min(ventana.saturating_sub(margen))
         .max(4_000)
 }
 
@@ -4446,7 +4502,7 @@ pub(crate) fn inicio_ventana_por_tokens_con(
     let (inicio, entrada) = previa.unwrap_or((0, 0));
     let inicio = inicio.min(total);
     let quedan = total - inicio;
-    let chica = umbral <= 16_000;
+    let chica = umbral <= UMBRAL_CHICO;
     let min_por_tokens = if chica { 4 } else { 8 };
     if (quedan >= min_por_tokens && entrada > umbral)
         || (quedan >= 8 && entrada == 0 && quedan > VENTANA_TOPE_PASOS)
@@ -4768,8 +4824,7 @@ fn primera_linea_error_util(texto: &str) -> Option<String> {
     // Una línea de código citada (`790\t…`, `→  4│ …`) no es el error, aunque diga `errores`.
     let codigo_citado = |l: &str| {
         l.contains('│')
-            || l
-                .split_once('\t')
+            || l.split_once('\t')
                 .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
     };
     let elegida = limpia
@@ -5447,6 +5502,8 @@ pub(crate) const TIPOS_SOLO_TRAZA: &[&str] = &[
     "adaptador_jepa",
     "adaptador_jepa_v2",
     "aviso_jepa",
+    "control_jepa",
+    "efecto_jepa",
     "contrato_intermedio",
     "cierre_sugerido",
     "fuente_vista",
@@ -5492,9 +5549,21 @@ mod pruebas_guia {
                 serde_json::json!({"nombre": "bash", "argumentos": prueba,
                                    "salida": "18 de 18 casos pasan"}),
             ),
-            ev(3, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
-            ev(5, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
-            ev(7, "herramienta", serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"})),
+            ev(
+                3,
+                "herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"}),
+            ),
+            ev(
+                5,
+                "herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"}),
+            ),
+            ev(
+                7,
+                "herramienta",
+                serde_json::json!({"nombre": "bash", "argumentos": grep, "salida": "1:x"}),
+            ),
             ev(
                 9,
                 "fallo_herramienta",
@@ -5524,7 +5593,10 @@ mod pruebas_guia {
         )];
         assert!(!super::estado_de_pasos_retirados(&edicion).contains("Errores"));
         assert_eq!(
-            super::primera_linea_error_util("Traceback\n   790\t    resolver(errores)\nNameError: x").as_deref(),
+            super::primera_linea_error_util(
+                "Traceback\n   790\t    resolver(errores)\nNameError: x"
+            )
+            .as_deref(),
             Some("NameError: x")
         );
         // El rechazo de la comprobación redundante no la vuelve «falló»: la última que corrió pasó.
@@ -5985,7 +6057,8 @@ mod pruebas_guia {
         let r = db.reclamar(ahora, 10)?.unwrap();
         let faltan = db.criterios_pendientes(&previa.id, "sin")?;
         db.fallo(&r, "fallo_verificacion", &faltan.join(" · "))?;
-        let r = db.reclamar(ahora + 2, 10)?.unwrap();
+        // Con holgura: el reintento se agenda con el reloj real, que puede ir un segundo más adelante que `ahora`.
+        let r = db.reclamar(ahora + 30, 10)?.unwrap();
         db.completar(
             &r,
             "herramienta",
@@ -5993,7 +6066,7 @@ mod pruebas_guia {
             false,
             0,
         )?;
-        let r = db.reclamar(ahora + 3, 10)?.unwrap();
+        let r = db.reclamar(ahora + 31, 10)?.unwrap();
         db.completar(&r, "respuesta", "OK", true, 0)?;
 
         let polit = super::Politica {
@@ -6014,10 +6087,10 @@ mod pruebas_guia {
             "Repite la medición de caudal para el estanque fluvial",
             12,
             0,
-            ahora + 4,
+            ahora + 32,
             ahora + 600,
         )?;
-        let r = db.reclamar(ahora + 4, 10)?.unwrap();
+        let r = db.reclamar(ahora + 32, 10)?.unwrap();
         let dec_vacia = serde_json::json!({"lecciones_contexto": []}).to_string();
         db.preparar(
             &r,
@@ -6076,18 +6149,20 @@ mod pruebas_scripts_en_linea {
 
 #[cfg(test)]
 mod pruebas_ventana_proporcional {
-    use super::{MARGEN_PASO_TOKENS, inicio_ventana_por_tokens_con, umbral_retiro_tokens};
+    use super::{
+        MARGEN_PASO_CHICA, MARGEN_PASO_TOKENS, inicio_ventana_por_tokens_con, umbral_con_margen,
+        umbral_retiro_tokens,
+    };
 
     #[test]
     fn el_umbral_escala_con_la_ventana_y_siempre_deja_margen() {
         assert_eq!(umbral_retiro_tokens(65_536), 65_536 - MARGEN_PASO_TOKENS);
         assert_eq!(umbral_retiro_tokens(131_072), 98_304);
         for v in [16_384u64, 32_768, 65_536, 131_072, 262_144] {
-            let u = umbral_retiro_tokens(v);
-            assert!(
-                u + MARGEN_PASO_TOKENS <= v || u == 4_000,
-                "V={v}: U={u} no deja margen"
-            );
+            for margen in [MARGEN_PASO_TOKENS, MARGEN_PASO_CHICA] {
+                let u = umbral_con_margen(v, margen);
+                assert!(u + margen <= v || u == 4_000, "V={v}: U={u} no deja margen");
+            }
         }
         // a 128K, 80K de entrada no retira la mitad del historial, ni siquiera con muchos pasos; 100K sí
         assert_eq!(
@@ -6103,6 +6178,25 @@ mod pruebas_ventana_proporcional {
             inicio_ventana_por_tokens_con(40, Some((0, 50_000)), 36_000),
             20
         );
+    }
+
+    #[test]
+    fn a_32k_retira_mas_tarde_y_sigue_soltando_tres_cuartos() {
+        let u = umbral_retiro_tokens(32_768);
+        assert_eq!(u, 20_068);
+        assert_eq!(umbral_con_margen(32_768, MARGEN_PASO_TOKENS), 14_068);
+        // Con 15.000 tokens la conversación sigue entera; antes ya se retiraba.
+        assert_eq!(inicio_ventana_por_tokens_con(16, Some((0, 15_000)), u), 0);
+        assert_eq!(inicio_ventana_por_tokens_con(16, Some((0, 20_069)), u), 12);
+        // El turno más grande que se vio (7.021) y la salida más larga con la conversación llena (4.732) caben juntos.
+        assert!(u + 7_021 + 4_732 <= 32_768);
+        // Las demás ventanas quedan como estaban.
+        for v in [40_960u64, 65_536, 131_072, 262_144] {
+            assert_eq!(
+                umbral_retiro_tokens(v),
+                umbral_con_margen(v, MARGEN_PASO_TOKENS)
+            );
+        }
     }
 }
 
@@ -6179,7 +6273,6 @@ mod pruebas_ventana_tokens {
     fn ventana_proporcional_escala_en_ventanas_chicas_y_conserva_grandes() {
         assert_eq!(super::umbral_retiro_tokens(131_072), 98_304);
         assert_eq!(super::umbral_retiro_tokens(65_536), 46_836);
-        assert_eq!(super::umbral_retiro_tokens(32_768), 14_068);
         assert_eq!(super::umbral_retiro_tokens(16_384), 4_000);
         // En ventana chica (umbral <= 16K) retira ya con 4 pasos si la entrada pasa el umbral,
         // evitando desbordar ventanas chicas tras pocas lecturas grandes.
@@ -7496,5 +7589,30 @@ mod pruebas_escape_tras_repeticion {
         ]));
         assert!(!super::ultimo_repitio(&[decision, normal, repetida]));
         assert!(!super::ultimo_repitio(&[]));
+    }
+
+    #[test]
+    fn cuenta_respuestas_cortadas_seguidas_para_escape_de_bucle() {
+        let corte = ev(
+            "fallo_herramienta",
+            serde_json::json!({"nombre": "respuesta_cortada", "motivo": "respuesta_cortada"}),
+        );
+        let normal = ev(
+            "herramienta",
+            serde_json::json!({"nombre": "bash", "salida": "ok"}),
+        );
+        assert_eq!(super::contar_cortes_seguidos(&[]), 0);
+        assert_eq!(
+            super::contar_cortes_seguidos(&[normal.clone(), corte.clone()]),
+            0
+        );
+        assert_eq!(
+            super::contar_cortes_seguidos(&[corte.clone(), normal.clone()]),
+            1
+        );
+        assert_eq!(
+            super::contar_cortes_seguidos(&[corte.clone(), corte.clone(), corte, normal]),
+            3
+        );
     }
 }

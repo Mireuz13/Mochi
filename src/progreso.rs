@@ -321,8 +321,10 @@ fn elegir_con_cupo(
     let resultado = std::thread::Builder::new()
         .name("laya-ruta".into())
         .spawn(move || {
-            let _cupo = cupo;
-            let _ = tx.send(selector.elegir(&datos));
+            let ruta = selector.elegir(&datos);
+            // Antes de responder: quien recibe puede volver a preguntar enseguida y encontraba el cupo aún tomado.
+            drop(cupo);
+            let _ = tx.send(ruta);
         });
     let respuesta = resultado
         .map_err(|_| "selector_indisponible")
@@ -360,7 +362,42 @@ mod pruebas {
     }
 
     #[test]
+    fn preguntar_seguido_no_encuentra_el_cupo_tomado() {
+        static EN_VUELO: AtomicUsize = AtomicUsize::new(0);
+        for _ in 0..300 {
+            let opciones = OpcionesRuta {
+                #[cfg(feature = "laya")]
+                objetivo: "x".into(),
+                progreso: Progreso {
+                    estado: Estado::BusquedaEstancada,
+                    evento: Some(2),
+                    busqueda: Some("buscar_memoria"),
+                    intentos_sin_avance: 2,
+                    intentos_bloqueados: 0,
+                    busquedas_bloqueadas: vec!["buscar_memoria"],
+                    fuentes: Vec::new(),
+                },
+                fuentes_disponibles: Vec::new(),
+                cierre_pendiente: Vec::new(),
+            };
+            let d = elegir_con_cupo(
+                Some(Arc::new(SelectorFijo(Ruta::Replanificar))),
+                opciones,
+                Duration::from_secs(5),
+                &EN_VUELO,
+            );
+            assert_eq!(d.motivo, None);
+            assert_eq!(EN_VUELO.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
     fn el_clasificador_no_rehabilita_una_busqueda_ni_inventa_fuentes() {
+        // Cupo propio: con el global, otra prueba en paralelo podía dejarlo lleno.
+        static EN_VUELO: AtomicUsize = AtomicUsize::new(0);
+        let elegir = |s: Option<Arc<dyn SelectorRuta>>, o: OpcionesRuta, p: Duration| {
+            elegir_con_cupo(s, o, p, &EN_VUELO)
+        };
         let opciones = || OpcionesRuta {
             #[cfg(feature = "laya")]
             objetivo: "Verifica el registro".into(),

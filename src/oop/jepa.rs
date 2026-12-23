@@ -101,15 +101,22 @@ pub struct ObservacionPasoJepa {
 }
 
 /// Qué pasó en un paso, para etiquetar el régimen futuro (misma regla que `scripts/jepa_nucleo_entrenar.py`).
-#[derive(Debug, Clone, Copy, Default, Serialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct BanderasPaso {
     /// Pensó hasta el tope, copió lo que ya había pensado o se le cortó la respuesta.
     pub es_corte: bool,
     pub es_edicion: bool,
     pub es_lectura: bool,
     pub es_comp: bool,
+    /// La llamada falló, o es una comprobación con pruebas fallidas aunque el comando terminara bien (`… | tail`).
     pub es_fallo: bool,
     pub errores_abiertos: u32,
+    /// Pruebas que fallaban en la última comprobación.
+    #[serde(default)]
+    pub pruebas_abiertas: u32,
+    /// El harness corrió un chequeo de compilación en este paso (`jepa_ve_chequeos`), sin ser `es_comp`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub es_chequeo_harness: bool,
 }
 
 /// Toda la trayectoria de una tarea: una observación (18 rasgos) y sus banderas por paso de herramienta.
@@ -126,7 +133,7 @@ pub fn secuencia_desde_eventos(
     let mut rechazos_cierre = 0u32;
     let mut errores_abiertos = 0u32;
     let mut intentos_mismo_error = 0u32;
-    let mut pruebas_fallan = false;
+    let mut pruebas_abiertas = 0u32;
     let mut prev_ventana = 0u64;
     let mut ultimos_cortes: Vec<bool> = Vec::new();
     let mut ultimas_huellas: Vec<String> = Vec::new();
@@ -223,7 +230,36 @@ pub fn secuencia_desde_eventos(
                         errores_abiertos = 0;
                         intentos_mismo_error = 0;
                     }
-                    pruebas_fallan = comp.fallan > 0;
+                    pruebas_abiertas = comp.fallan;
+                }
+                // El harness compila tras cada edición y JEPA no se enteraba: en 62.160 pasos creyó 1.801 veces que había
+                // errores cuando el código ya compilaba, y 2.436 veces lo contrario (2026-12-22).
+                let mut es_chequeo_harness = false;
+                if crate::mejoras::activa("jepa_ve_chequeos") {
+                    let texto = v["salida"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| v["error"].as_str())
+                        .unwrap_or("");
+                    // Si las pruebas corrieron, compiló, aunque alguna haya fallado.
+                    let compilo = es_comp && {
+                        let c = crate::contexto::leer_comprobacion(texto);
+                        c.errores == 0 && (c.corrio_pruebas || texto.contains("Finished `"))
+                    };
+                    let contados = if compilo {
+                        Some(0)
+                    } else {
+                        crate::trabajador::errores_que_conto_el_harness(texto)
+                    };
+                    if let Some(n) = contados {
+                        es_chequeo_harness = !es_comp;
+                        intentos_mismo_error = match (n, errores_abiertos) {
+                            (0, _) => 0,
+                            (_, 0) => 1,
+                            _ => intentos_mismo_error.saturating_add(1),
+                        };
+                        errores_abiertos = n;
+                    }
                 }
 
                 ultimos_cortes.push(es_corte);
@@ -246,7 +282,7 @@ pub fn secuencia_desde_eventos(
                 let rasgos = [
                     (f32::from(errores_abiertos.min(200) as u16) + 1.0).ln() / 3.0,
                     (f32::from(intentos_mismo_error.min(50) as u16) + 1.0).ln() / 2.5,
-                    if pruebas_fallan { 1.0 } else { 0.0 },
+                    if pruebas_abiertas > 0 { 1.0 } else { 0.0 },
                     (f32::from(cambios_sin_comprobar.min(20) as u16) + 1.0).ln() / 2.5,
                     (repeticiones_6 / 4.0).clamp(0.0, 2.0),
                     (cortes_6 / 3.0).clamp(0.0, 2.0),
@@ -270,8 +306,10 @@ pub fn secuencia_desde_eventos(
                         es_edicion,
                         es_lectura,
                         es_comp,
-                        es_fallo,
+                        es_fallo: es_fallo || (es_comp && pruebas_abiertas > 0),
                         errores_abiertos,
+                        pruebas_abiertas,
+                        es_chequeo_harness,
                     },
                 ));
             }
@@ -480,7 +518,7 @@ pub struct NucleoJepa {
     mundo: RedMundo,
     cabeza: CabezaLaplace,
     /// SHA-256 de la cabeza (que incluye el de su red): identifica los pesos para el adaptador.
-    huella: String,
+    pub(crate) huella: String,
 }
 
 impl NucleoJepa {
@@ -534,6 +572,20 @@ impl NucleoJepa {
     /// Predicción para los pasos que siguen a `ventana` (los últimos [`VENTANA_JEPA`]), sin adaptar al modelo.
     pub fn predecir(&self, ventana: &[ObservacionPasoJepa]) -> PrediccionRegimen {
         self.cabeza.predecir(&self.mundo.futuro(ventana))
+    }
+
+    /// Clave con que los adaptadores (`adaptador_jepa`, `adaptador_jepa_v2`, `efecto_jepa`) guardan su estado: incluye
+    /// si `jepa_ve_chequeos` está encendido, para partir de cero al cambiar las etiquetas y no mezclar estados.
+    pub(crate) fn clave_adaptador(&self) -> String {
+        self.clave_adaptador_para(crate::mejoras::activa("jepa_ve_chequeos"))
+    }
+
+    fn clave_adaptador_para(&self, ve_chequeos: bool) -> String {
+        if ve_chequeos {
+            format!("{}:chequeos", self.huella)
+        } else {
+            self.huella.clone()
+        }
     }
 
     /// Cada ventana de una tarea terminada, con lo que la red predijo y lo que pasó de verdad. Incluye los pasos en que
@@ -642,7 +694,7 @@ impl Adaptador {
 }
 
 /// Modelo de la sesión de la tarea: el adaptador guarda un estado por modelo.
-fn modelo_de(db: &Almacen, tarea: &Tarea) -> Result<String> {
+pub(crate) fn modelo_de(db: &Almacen, tarea: &Tarea) -> Result<String> {
     let linaje = db.linaje(&db.sesion(&tarea.sesion)?.perfil)?;
     Ok(crate::experiencia::modelo_de(
         linaje.iter().find_map(|p| p.motor.as_ref()),
@@ -674,7 +726,7 @@ pub fn predecir(db: &Almacen, tarea: &Tarea) -> Result<Option<PrediccionRegimen>
     if !crate::mejoras::activa("adaptacion_film") {
         return Ok(Some(base));
     }
-    let adaptador = Adaptador::de(db, &modelo_de(db, tarea)?, &nucleo.huella)?;
+    let adaptador = Adaptador::de(db, &modelo_de(db, tarea)?, &nucleo.clave_adaptador())?;
     Ok(Some(PrediccionRegimen::de(adaptador.mezclar(
         &base.probabilidades,
         &ventana[VENTANA_JEPA - 1],
@@ -693,6 +745,10 @@ pub struct SenalAtencionJepa {
 /// Umbral de probabilidad para emitir una directiva breve de atención adaptativa en regímenes de
 /// parálisis de lectura o atasco de compilación.
 const UMBRAL_ATENCION: f64 = 0.65;
+/// Con `atencion_sensible`. En 403 tareas distintas (2026-12-22) un aviso de atasco acierta igual desde 0,5 que desde
+/// 0,65 (77 % y 80 %) y cubre el 61 % de los atascos en vez del 49 %; uno de parálisis, 73 % y 70 %, con 41 % en vez de
+/// 18 % (`jepa-repasar`, `avisos_v2`).
+const UMBRAL_ATENCION_SENSIBLE: f64 = 0.5;
 /// Pasos que deja pasar JEPA antes de repetir una directiva de atención.
 const ENFRIAMIENTO_ATENCION: u64 = 6;
 /// Pasos que el freno de bucles sigue puesto desde la última vez que la red predijo un bucle. Sostenerlo evita releer
@@ -727,13 +783,17 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
     // dejó menos errores que la anterior, decirle que está atascado solo lo distrae.
     let avanzando = p.regimen == RegimenTrayectoria::AtascadoCompilacion
         && errores_bajando(&pasos_de(db, tarea)?);
+    let umbral = if crate::mejoras::activa("atencion_sensible") {
+        UMBRAL_ATENCION_SENSIBLE
+    } else {
+        UMBRAL_ATENCION
+    };
     // La atención depende de lo que la red ve ahora, no del freno sostenido: va en el aviso final, que no toca el
     // prefijo de la caché, así que darla mientras el freno sigue puesto no cuesta releer nada.
     let (etiqueta, directiva) = if !bucle && !ya_oriento_reciente {
         match p.regimen {
             RegimenTrayectoria::ParalisisLectura
-                if p.probabilidades[RegimenTrayectoria::ParalisisLectura.indice()]
-                    >= UMBRAL_ATENCION =>
+                if p.probabilidades[RegimenTrayectoria::ParalisisLectura.indice()] >= umbral =>
             {
                 (
                     Some("paralisis_lectura"),
@@ -747,7 +807,7 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
             RegimenTrayectoria::AtascadoCompilacion
                 if !avanzando
                     && p.probabilidades[RegimenTrayectoria::AtascadoCompilacion.indice()]
-                        >= UMBRAL_ATENCION =>
+                        >= umbral =>
             {
                 (
                     Some("atascado_compilacion"),
@@ -783,25 +843,38 @@ pub fn evaluar_atencion(db: &Almacen, tarea: &Tarea) -> Result<SenalAtencionJepa
     })
 }
 
-/// La última comprobación (build o pruebas) dejó menos errores que la anterior: el modelo los va arreglando de a uno.
+/// La última comprobación (build, pruebas o chequeo tras editar con `jepa_ve_chequeos`) dejó menos errores que la
+/// anterior, o los mismos y menos pruebas fallidas: el modelo los va arreglando de a uno. Las pruebas de un proyecto
+/// que no compila no se cuentan, así que se comparan solo cuando ninguna de las dos tiene errores.
 fn errores_bajando(pasos: &[(ObservacionPasoJepa, BanderasPaso)]) -> bool {
     let mut comps = pasos
         .iter()
         .rev()
-        .filter(|(_, b)| b.es_comp)
-        .map(|(_, b)| b.errores_abiertos);
-    matches!((comps.next(), comps.next()), (Some(ultima), Some(antes)) if ultima < antes)
+        .filter(|(_, b)| b.es_comp || b.es_chequeo_harness)
+        .map(|(_, b)| (b.errores_abiertos, b.pruebas_abiertas));
+    match (comps.next(), comps.next()) {
+        (Some((0, ultima)), Some((0, antes))) => ultima < antes,
+        (Some((ultima, _)), Some((antes, _))) => ultima < antes,
+        _ => false,
+    }
 }
 
 /// Si el modelo recibió una directiva de atención hace menos de [`ENFRIAMIENTO_ATENCION`] pasos.
 fn oriento_hace_poco(db: &Almacen, tarea: &Tarea) -> Result<bool> {
-    Ok(db
-        .recientes_tarea(&tarea.id, "aviso_jepa", 1)?
-        .first()
-        .and_then(|e| serde_json::from_str::<Value>(&e.contenido).ok())
-        .filter(|v| v["atencion"].is_string())
-        .and_then(|v| v["paso"].as_u64())
-        .is_some_and(|paso| paso + ENFRIAMIENTO_ATENCION > u64::from(tarea.paso)))
+    // El que quedó de control también enfría: si no, se volvería a sortear en el paso siguiente hasta entregarlo.
+    for tipo in ["aviso_jepa", super::efecto_jepa::EVENTO_CONTROL] {
+        let hace_poco = db
+            .recientes_tarea(&tarea.id, tipo, 1)?
+            .first()
+            .and_then(|e| serde_json::from_str::<Value>(&e.contenido).ok())
+            .filter(|v| v["atencion"].is_string())
+            .and_then(|v| v["paso"].as_u64())
+            .is_some_and(|paso| paso + ENFRIAMIENTO_ATENCION > u64::from(tarea.paso));
+        if hace_poco {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Deja constancia de que la directiva de atención llegó al modelo en este paso: sirve para el enfriamiento, para que
@@ -840,7 +913,7 @@ pub fn aprender_de_tarea(db: &Almacen, tarea_id: &str) -> Result<()> {
         return Ok(());
     }
     let hasta = marca.map_or(0, |(h, _)| h);
-    let mut estado = Adaptador::de(db, &modelo_de(db, &tarea)?, &nucleo.huella)?;
+    let mut estado = Adaptador::de(db, &modelo_de(db, &tarea)?, &nucleo.clave_adaptador())?;
     // Sin marca de bloques, un estado guardado en esta tarea es que ya aprendió de ella entera.
     if marca.is_none() && estado.ya_aprendio(db, tarea_id)? {
         return Ok(());
@@ -913,7 +986,7 @@ pub fn aprender_en_tarea(db: &Almacen, tarea: &Tarea) -> Result<()> {
     if hasta + BLOQUE_EN_TAREA > cerradas.len() {
         return Ok(());
     }
-    let mut estado = Adaptador::de(db, &modelo_de(db, tarea)?, &nucleo.huella)?;
+    let mut estado = Adaptador::de(db, &modelo_de(db, tarea)?, &nucleo.clave_adaptador())?;
     while hasta + BLOQUE_EN_TAREA <= cerradas.len() {
         estado.aprender(&cerradas[hasta..hasta + BLOQUE_EN_TAREA]);
         hasta += BLOQUE_EN_TAREA;
@@ -924,15 +997,23 @@ pub fn aprender_en_tarea(db: &Almacen, tarea: &Tarea) -> Result<()> {
 
 /// Pasos de herramienta tras los que JEPA actuó (en trazas de antes de 2026-12-13, con un aviso al modelo). Al entrenar
 /// la red se dejan fuera las ventanas que eso pudo cambiar.
+/// Si el evento es un paso de la secuencia: una llamada que se ejecutó. Los bloqueos previos del harness no cuentan.
+pub(crate) fn es_paso(ev: &Evento) -> bool {
+    match ev.tipo.as_str() {
+        "herramienta" => true,
+        "fallo_herramienta" => !crate::contexto::es_bloqueo_previo_sin_ejecutar(
+            &serde_json::from_str::<Value>(&ev.contenido).unwrap_or_default(),
+        ),
+        _ => false,
+    }
+}
+
 pub(crate) fn pasos_intervenidos(eventos: &[Evento]) -> Vec<usize> {
     let (mut intervenidos, mut pasos) = (Vec::new(), 0usize);
     for ev in eventos {
         let v = || serde_json::from_str::<Value>(&ev.contenido).unwrap_or_default();
         match ev.tipo.as_str() {
-            "herramienta" => pasos += 1,
-            "fallo_herramienta" if !crate::contexto::es_bloqueo_previo_sin_ejecutar(&v()) => {
-                pasos += 1
-            }
+            "herramienta" | "fallo_herramienta" => pasos += usize::from(es_paso(ev)),
             "aviso_jepa" => intervenidos.push(pasos),
             // `atencion` en la señal: trazas de N38, cuando se anotaba aunque otro aviso la dejara fuera. Se toma
             // como intervención por si llegó.
@@ -1013,6 +1094,8 @@ mod pruebas {
                 es_comp,
                 es_fallo,
                 errores_abiertos,
+                pruebas_abiertas: 0,
+                es_chequeo_harness: false,
             };
         let sano = b(false, true, false, false, false, 0);
         let lee = b(false, false, true, false, false, 0);
@@ -1315,6 +1398,46 @@ mod pruebas {
     }
 
     #[test]
+    fn jepa_sabe_lo_que_ya_comprobo_el_harness() {
+        let edicion = |nota: &str| {
+            ev(
+                "herramienta",
+                json!({"nombre": "editar_archivo", "argumentos": {"ruta": "src/a.rs"},
+                       "salida": format!("ok\n[harness] cargo check tras esta edición: {nota}")}),
+            )
+        };
+        let bash = |tipo: &str, comando: &str, campo: &str, texto: &str| {
+            ev(
+                tipo,
+                json!({"nombre": "bash", "argumentos": {"comando": comando}, campo: texto}),
+            )
+        };
+        let eventos = [
+            edicion("2 errores (a medias):\nsrc/a.rs:1:1: error[E0308]: x"),
+            edicion("1 error (a medias):\nsrc/a.rs:1:1: error[E0308]: x"),
+            edicion("compila sin errores."),
+            bash(
+                "herramienta",
+                "cargo check",
+                "salida",
+                "error[E0308]: x\n --> src/a.rs:1:1",
+            ),
+            // Una prueba falló, así que el código compiló.
+            bash(
+                "fallo_herramienta",
+                "cargo test",
+                "error",
+                "test result: FAILED. 0 passed; 1 failed; 0 ignored",
+            ),
+        ];
+        let abiertos: Vec<u32> = secuencia_desde_eventos(&eventos, 90)
+            .iter()
+            .map(|(_, b)| b.errores_abiertos)
+            .collect();
+        assert_eq!(abiertos, [2, 1, 0, 1, 0]);
+    }
+
+    #[test]
     fn errores_que_bajan_no_son_atasco() {
         let comp = |errores_abiertos| {
             (
@@ -1338,6 +1461,56 @@ mod pruebas {
         assert!(!errores_bajando(&[comp(2), edita, comp(2)]));
         assert!(!errores_bajando(&[comp(1), edita, comp(3)]));
         assert!(!errores_bajando(&[edita, comp(3)]));
+        let prueba = |pruebas_abiertas| {
+            let (o, b) = comp(0);
+            (
+                o,
+                BanderasPaso {
+                    pruebas_abiertas,
+                    ..b
+                },
+            )
+        };
+        assert!(errores_bajando(&[prueba(5), edita, prueba(3)]));
+        assert!(!errores_bajando(&[prueba(3), edita, prueba(3)]));
+        // Compiló y ahora se ven las pruebas que fallan: es avance.
+        assert!(errores_bajando(&[comp(2), edita, prueba(4)]));
+        // Con `jepa_ve_chequeos`, bajar errores entre chequeos tras editar también cuenta como avance.
+        let chequeo = |errores_abiertos| {
+            (
+                ObservacionPasoJepa::default(),
+                BanderasPaso {
+                    es_edicion: true,
+                    es_chequeo_harness: true,
+                    errores_abiertos,
+                    ..BanderasPaso::default()
+                },
+            )
+        };
+        assert!(errores_bajando(&[chequeo(4), chequeo(2)]));
+        assert!(!errores_bajando(&[chequeo(2), chequeo(2)]));
+        // Al encender `jepa_ve_chequeos`, el adaptador usa otra clave y parte de cero.
+        let nucleo = NucleoJepa::base();
+        assert_eq!(nucleo.clave_adaptador_para(false), nucleo.huella);
+        assert_ne!(nucleo.clave_adaptador_para(true), nucleo.huella);
+        assert!(nucleo.clave_adaptador_para(true).ends_with(":chequeos"));
+    }
+
+    #[test]
+    fn unas_pruebas_fallidas_tras_un_tail_no_son_un_paso_sano() {
+        let corrida = |salida: &str| {
+            ev(
+                "herramienta",
+                json!({"nombre": "bash", "argumentos": {"comando": "cargo test 2>&1 | tail -5"}, "salida": salida}),
+            )
+        };
+        let mala = corrida("test result: FAILED. 3 passed; 2 failed; 0 ignored");
+        let buena = corrida("test result: ok. 5 passed; 0 failed; 0 ignored");
+        let b: Vec<_> = secuencia_desde_eventos(&[mala, buena], 60)
+            .into_iter()
+            .map(|(_, b)| (b.es_fallo, b.pruebas_abiertas))
+            .collect();
+        assert_eq!(b, [(true, 2), (false, 0)]);
     }
 
     #[test]

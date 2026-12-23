@@ -49,6 +49,8 @@ pub struct ResumenJepaVivo {
     pub intervenciones_frena: i64,
     pub intervenciones_atencion: i64,
     pub adaptadores: Vec<ResumenAdaptadorJepa>,
+    /// Con `atencion_con_control`: por modelo y aviso, cómo salió dándolo y guardándolo (conteos con olvido).
+    pub efecto_avisos: Vec<crate::oop::efecto_jepa::EfectoAvisos>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -72,6 +74,13 @@ pub struct InformeDiagnostico {
     pub jepa: ResumenJepaVivo,
     pub memoria: ResumenMemoria,
 }
+
+/// Clase de un «0 passed» que no se puede juzgar porque la salida está recortada.
+pub const PRUEBAS_SIN_VER: &str = "pruebas_sin_ver";
+/// Lo que se le dice al modelo en ese caso.
+pub const NOTA_PRUEBAS_SIN_VER: &str = "Ese «0 passed» es de una sola parte: `cargo test` corre varios binarios y \
+     al final los ejemplos de la documentación, y tu `tail`/`head` dejó fuera el resto. No sé si las pruebas pasaron. \
+     Para verlas todas: `cargo test 2>&1 | grep -E 'test result|FAILED|panicked|error'`.";
 
 /// Audita un comando `bash` que salió con código 0 buscando bugs silenciosos pasados por verde.
 pub fn auditar_verde_silencioso(comando: &str, salida: &str) -> Vec<AnomaliaSilenciosa> {
@@ -105,22 +114,27 @@ pub fn auditar_verde_silencioso(comando: &str, salida: &str) -> Vec<AnomaliaSile
     // 2) Ejecutor de pruebas que salió 0 sin ejecutar ninguna prueba real (`0 passed`, `Ran 0 tests`, etc.)
     //    o con TODAS las pruebas omitidas/ignoradas.
     if es_prueba && !comando.contains("--no-run") && !comando.contains("--list") {
-        let resumen = crate::contexto::leer_comprobacion(&texto);
-        let tuvo_positivas = resumen.pasan > 0 || tiene_pruebas_pasadas_en_texto(&texto);
+        let resumen = crate::contexto::leer_comprobacion(texto);
+        let tuvo_positivas = resumen.pasan > 0 || tiene_pruebas_pasadas_en_texto(texto);
         if !tuvo_positivas {
-            if let Some(linea) = linea_todas_omitidas(&texto) {
+            if let Some(linea) = linea_todas_omitidas(texto) {
                 halladas.push(AnomaliaSilenciosa {
                     clase: "todas_omitidas",
                     gravedad: "alta",
                     evidencia: cortar(linea, 180).to_owned(),
                     bloquea_verde: true,
                 });
-            } else if let Some(linea) = linea_cero_pruebas(&texto) {
+            } else if let Some(linea) = linea_cero_pruebas(texto) {
+                let a_medias = linea.starts_with("test result:") && cero_a_medias(comando, texto);
                 halladas.push(AnomaliaSilenciosa {
-                    clase: "pruebas_en_cero",
-                    gravedad: "alta",
+                    clase: if a_medias {
+                        PRUEBAS_SIN_VER
+                    } else {
+                        "pruebas_en_cero"
+                    },
+                    gravedad: if a_medias { "media" } else { "alta" },
                     evidencia: cortar(linea, 180).to_owned(),
-                    bloquea_verde: true,
+                    bloquea_verde: !a_medias,
                 });
             }
         }
@@ -216,6 +230,14 @@ fn linea_cero_pruebas(texto: &str) -> Option<&str> {
             || (l.starts_with("test result: ok. 0 passed; 0 failed")
                 && !texto.contains("Doc-tests"))
     })
+}
+
+/// `cargo test` corre un binario tras otro y termina con los ejemplos de la documentación, que casi siempre son 0:
+/// `| tail -5` muestra solo ese cero y `| head`, el del primer binario. Del resto no dice nada.
+fn cero_a_medias(comando: &str, texto: &str) -> bool {
+    use crate::tuberia::canaliza_a;
+    canaliza_a(comando, &["head"])
+        || (canaliza_a(comando, &["tail"]) && !texto.contains("Running "))
 }
 
 fn numero_antes(linea: &str, sufijo: &str) -> Option<u32> {
@@ -520,6 +542,7 @@ fn recopilar_jepa(db: &Almacen) -> Result<ResumenJepaVivo> {
         intervenciones_frena,
         intervenciones_atencion,
         adaptadores: vistos.into_values().collect(),
+        efecto_avisos: crate::oop::efecto_jepa::EfectoAvisos::todos(db)?,
     })
 }
 
@@ -617,6 +640,38 @@ mod pruebas {
             "test result: ok. 12 passed; 0 failed; 0 ignored\n\n   Doc-tests app\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n",
         );
         assert!(ok_cargo.is_empty(), "{ok_cargo:?}");
+    }
+
+    #[test]
+    fn un_cero_con_la_salida_recortada_no_es_un_fallo() {
+        // LedgerPulse 1 (Glimmer, 21-12): pasaban 5 pruebas y se le dijo que no había corrido ninguna.
+        let doc = "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        for comando in [
+            "cargo test 2>&1 | tail -5; cargo build --release 2>&1 | tail -3",
+            "cargo test 2>&1 | grep 'test result' | tail -1",
+            "cargo test 2>&1 | head -12",
+        ] {
+            let a = auditar_verde_silencioso(comando, doc);
+            assert_eq!(a.len(), 1, "{comando}: {a:?}");
+            assert_eq!(a[0].clase, PRUEBAS_SIN_VER);
+            assert!(!a[0].bloquea_verde);
+            // Tampoco cuenta como verde.
+            assert_eq!(crate::contexto::leer_comprobacion(doc).pasan, 0);
+        }
+        // Con la salida completa, o con el encabezado del binario a la vista, el cero sí vale.
+        let binario = format!("     Running unittests src/main.rs (target/debug/deps/x-1)\n{doc}");
+        for (comando, salida) in [
+            ("cargo test", doc),
+            ("cargo test 2>&1 | grep 'test result'", doc),
+            ("cargo test 2>&1 | tail -20", binario.as_str()),
+        ] {
+            let a = auditar_verde_silencioso(comando, salida);
+            assert!(
+                a.iter()
+                    .any(|x| x.clase == "pruebas_en_cero" && x.bloquea_verde),
+                "{comando}: {a:?}"
+            );
+        }
     }
 
     #[test]

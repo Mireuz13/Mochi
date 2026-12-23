@@ -8,6 +8,8 @@ Cada función comprueba lo que la fórmula afirma con un cálculo independiente 
   C. CUSUM / SPRT de atasco frente a freno_lectura_v2 (retardo y falsas alarmas, modelo sintético)
   D. Potencia de los e-values pareados (cuántos pares hacen falta)
   E. Desbloqueo de habilidades y exploración en memoria_mdl / memoria_bf (sin deadlock ni zona muerta)
+  F. Capa adaptativa Solomonoff/MDL; G. adaptador de régimen por modelo; H. grupo de control de la memoria
+  I. Margen de la ventana chica (umbral_retiro_tokens con 32K) sobre las corridas largas de Glimmer
 """
 from __future__ import annotations
 
@@ -667,6 +669,110 @@ def verificar_G(seed: int = 3, tareas: int = 200):
     return bool(jensen), det
 
 
+# ---------------------------------------------------------------- H. Grupo de control de la memoria de experiencia
+def _exposicion(pc: float, ps: float, tareas: int, corridas: int, seed: int, piso: float = 0.1,
+                margen: float = 0.02, gamma: float = 0.95, cambio: float | None = None):
+    """Misma regla que `src/oop/control_memoria.rs`: fracción de tareas que ven la lección en las últimas 50.
+    `pc` y `ps`: tasa de tareas bien con y sin ella. Con `cambio`, a mitad de camino `pc` pasa a ese valor."""
+    r = np.random.default_rng(seed)
+    n, k = np.zeros((2, corridas)), np.zeros((2, corridas))
+    visto = np.zeros(tareas)
+    for t in range(tareas):
+        p_con = cambio if cambio is not None and t >= tareas // 2 else pc
+        u = r.random(corridas)
+        a, b = (r.beta(1 + k[i], 1 + np.maximum(n[i] - k[i], 0)) for i in (0, 1))
+        s = np.where(u < piso, True, np.where(u < 2 * piso, False, a > b + margen))
+        y = r.random(corridas) < np.where(s, p_con, ps)
+        for i, rama in enumerate((s, ~s)):
+            n[i] = np.where(rama, gamma * n[i] + 1, n[i])
+            k[i] = np.where(rama, gamma * k[i] + y, k[i])
+        visto[t] = s.mean()
+    return float(visto[-50:].mean())
+
+
+def verificar_H(seed: int = 11, tareas: int = 150, corridas: int = 1500):
+    """H1 lo que ayuda se muestra casi siempre; H2 lo que estorba casi nunca; H3 acertar mucho sin mejorar la base no
+    basta; H4 nunca cuesta más de 5 puntos frente a mostrar siempre, y rinde más cuando la lección estorba;
+    H5 si una lección deja de servir, sale."""
+    ok, det = True, []
+    for nombre, pc, ps, bajo, alto in (("H1 ayuda (0,86 / 0,60)", .86, .60, .75, .91), ("H2 estorba (0,60 / 0,86)", .60, .86, .09, .20),
+                                       ("H3 da igual (0,86 / 0,86)", .86, .86, .25, .50)):
+        e = _exposicion(pc, ps, tareas, corridas, seed)
+        con, siempre = e * pc + (1 - e) * ps, pc
+        bien = bajo <= e <= alto and con >= siempre - 0.05
+        ok &= bien
+        det.append(f"{nombre}: la ve el {e:.0%}; tareas bien {con:.3f} contra {siempre:.3f} mostrándola siempre {'ok' if bien else 'MAL'}")
+    e = _exposicion(.86, .60, 2 * tareas, corridas, seed, cambio=.35)
+    ok &= e < 0.35
+    det.append(f"H5 deja de servir a mitad de camino: al final la ve el {e:.0%} {'ok' if e < 0.35 else 'MAL'}")
+    return bool(ok), det
+
+
+# ---------------------------------------------------------------- I. Margen de la ventana chica (32K)
+def _turnos_reales(db_path):
+    """Por pedido al motor: tokens de entrada, tokens escritos y lo que suman a la conversación sus pasos."""
+    import json as _j
+    import sqlite3 as _s
+    turnos = []
+    for tipo, cont in _s.connect(f"file:{db_path}?mode=ro", uri=True).execute(
+            "select tipo, contenido from eventos where tipo in ('decision','herramienta','fallo_herramienta') order by id"):
+        v = _j.loads(cont)
+        if tipo == "decision":
+            a = v.get("ajuste_modelo") or {}
+            if a.get("entrada_reportada") is not None:
+                turnos.append({"entrada": a["entrada_reportada"], "salida": a.get("salida_reportada") or 0, "pasos": []})
+        elif turnos:
+            args = len(_j.dumps(v.get("argumentos") or {}, ensure_ascii=False).encode())
+            res = len(str(v.get("salida") or v.get("error") or "").encode())
+            # Ajuste por mínimos cuadrados sobre estas mismas corridas: R² 0,975 contra lo que midió el motor.
+            turnos[-1]["pasos"].append(.257 * args + .278 * res + 131)
+    return turnos
+
+
+def _con_umbral(turnos, umbral):
+    """Repite la corrida retirando tres cuartos al pasar `umbral`: (retiros, pasos a la vista, entrada más grande)."""
+    base = turnos[0]["entrada"]
+    pasos = [(t + 63 / len(x["pasos"]), k) for k, x in enumerate(turnos) for t in x["pasos"]]
+    inicio, previa, retiros, vista, mayor = 0, base, 0, [], 0
+    for k in range(len(turnos)):
+        hechos = sum(1 for _, turno in pasos if turno < k)
+        if hechos - inicio >= 4 and previa > umbral:
+            inicio += max(1, (hechos - inicio) * 3 // 4)
+            retiros += 1
+        # La especificación (primer paso) queda fijada, y lo retirado deja un resumen de una línea por paso.
+        resumen = pasos[0][0] + 138 + 26 * inicio if inicio else 0
+        previa = base + resumen + sum(t for t, _ in pasos[inicio:hechos])
+        mayor = max(mayor, previa)
+        vista.append(hechos - inicio)
+    return retiros, sum(vista) / len(vista), mayor
+
+
+def verificar_I():
+    """I1 el umbral nuevo deja la reserva completa de salida tras un turno del p95; I2 el turno más grande y la salida más
+    larga caben juntos; I3 sobre las corridas reales hay al menos un tercio menos de retiros, más pasos a la vista y
+    espacio para la salida más larga."""
+    ventana, salida, crece = 32_768, 8_700, 4_000
+    umbral = lambda margen: max(4_000, min(ventana * 75 // 100, ventana - margen))  # noqa: E731
+    viejo, nuevo = umbral(10_000 + salida), umbral(crece + salida)
+    ok, det = (viejo, nuevo) == (14_068, 20_068), [f"I0 umbral con 32K: {viejo} antes, {nuevo} ahora"]
+    corridas = [_turnos_reales(f) for f in sorted((Path.home() / "ai/flint-ft/mejora-codigo-modelos/inkling-brevedad/resultados"
+                                                   / "vivo-v5_2").glob("estado-*_glimmer-largas-?.sqlite"))]
+    if not corridas:
+        return bool(ok), det + ["sin las trazas en este equipo: solo se comprobó el umbral"]
+    crecen = [sum(t["pasos"]) + 63 for c in corridas for t in c if t["pasos"]]
+    p95, mayor = float(np.percentile(crecen, 95)), max(crecen)
+    larga = max(t["salida"] for c in corridas for t in c if t["entrada"] >= 12_000)
+    ok &= p95 <= crece and nuevo + mayor + larga <= ventana
+    det.append(f"I1 un turno suma {p95:.0f} tokens en el p95 (reserva {crece}); I2 el mayor, {mayor:.0f}, y la salida más larga, "
+               f"{larga}, dan {nuevo + mayor + larga:.0f} de {ventana}")
+    antes, ahora = ([_con_umbral(c, u) for c in corridas] for u in (viejo, nuevo))
+    suma = lambda r: (sum(x[0] for x in r), sum(x[1] for x in r) / len(r), max(x[2] for x in r))  # noqa: E731
+    (r0, v0, _), (r1, v1, m1) = suma(antes), suma(ahora)
+    ok &= r1 <= r0 * 2 / 3 and v1 > v0 and m1 + larga <= ventana
+    det.append(f"I3 retiros {r0} -> {r1}; pasos a la vista {v0:.1f} -> {v1:.1f}; entrada más grande {m1:.0f}")
+    return bool(ok), det
+
+
 if __name__ == "__main__":
     total = True
     for nombre, f in (("A factor de Bayes descontado", verificar_A), ("B ley SNR Q8_0", verificar_B),
@@ -674,7 +780,9 @@ if __name__ == "__main__":
                       ("C CUSUM vs freno_v2 (trazas reales)", verificar_C_real), ("D potencia e-values", verificar_D),
                       ("E compuerta MDL/BF habilidades y exploración", verificar_E),
                       ("F capa adaptativa Solomonoff/MDL dos relojes", verificar_F),
-                      ("G adaptador de régimen por modelo", verificar_G)):
+                      ("G adaptador de régimen por modelo", verificar_G),
+                      ("H grupo de control de la memoria", verificar_H),
+                      ("I margen de la ventana chica", verificar_I)):
         ok, det = f()
         total &= ok
         print(f"== {nombre}: {'VERIFICADO' if ok else 'NO VERIFICADO'}", flush=True)

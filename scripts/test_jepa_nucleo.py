@@ -99,5 +99,18 @@ class TestJepaNucleo(unittest.TestCase):
             self.assertEqual(cab["world_sha256"], hashlib.sha256(mundo).hexdigest())
 
 
+class TestContinuar(unittest.TestCase):
+    def test_no_adopta_una_red_que_deja_de_ver_los_bucles(self) -> None:
+        import jepa_nucleo_continuar as C
+
+        def informe(v2: float, bucle: float) -> dict:
+            return {"v2": v2, "avisos": {k: {"acierta": 0.8, "cubre": bucle if k.startswith("bucle") else 0.5} for k in C.UMBRALES_EN_USO}}
+
+        vigente = informe(0.68, 0.12)
+        self.assertEqual(C.motivos_en_contra(vigente, informe(0.64, 0.13)), [])
+        self.assertTrue(C.motivos_en_contra(vigente, informe(0.64, 0.004))[0].startswith("bucle_cortes"))
+        self.assertTrue(C.motivos_en_contra(vigente, informe(0.70, 0.13)))
+
+
 if __name__ == "__main__":
     unittest.main()
