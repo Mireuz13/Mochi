@@ -5524,6 +5524,9 @@ pub(crate) const TIPOS_SOLO_TRAZA: &[&str] = &[
     // propia sección; el JSON crudo solo ocupaba la ventana (~1,6 KB por pedido en «mundo»).
     crate::oop::jepa::EVENTO_BLOQUES,
     crate::oop::mundo::TIPO_EVENTO,
+    crate::oop::efecto_mundo::EVENTO_AVISO,
+    crate::oop::efecto_mundo::EVENTO_CONTROL,
+    crate::oop::efecto_mundo::EVENTO_EFECTO,
 ];
 
 #[cfg(test)]

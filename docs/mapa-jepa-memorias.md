@@ -89,10 +89,27 @@ bucles 0,234 → 0,240). **Adoptada** en `assets/jepa-base/`. Al cambiar los pes
 clave del adaptador (`clave_adaptador`, sufijo `:chequeos` cuando `jepa_ve_chequeos` está encendido), el adaptador de
 cada modelo parte limpio sin arrastrar estados viejos.
 
+## Adaptador v2: corrección de AdaGrad y evidencia por tarea (2026-12-23)
+
+Al medir la red reentrenada en `jepa-repasar`, `jepa_adaptador_v2` perdía contra `v1` en los tres conjuntos porque el
+experto 2 (`prior + temperatura + FiLM`) quedaba peor que la red sola (`0,6888` vs `0,6812` post-13-12): sin
+amortiguación `ε` en AdaGrad, cualquier gradiente inicial chico saltaba el paso completo (`±0,25` en cada coordenada),
+sumar `prior` móvil hacía a FiLM perseguir un blanco cambiante y una sola tarea larga volcaba Hedge.
+
+Con tres ajustes (`EPS_ADAGRAD = 2,0`, `PASO_FILM = 0,15`, experto 2 sin `prior` duplicado y `EVIDENCIA_MAX_TAREA = 3,0`,
+conservando el formato JSON de estado), `v2` pasa a superar tanto al `v2` anterior como a `v1` en los tres conjuntos:
+
+| Conjunto | Red | `v1` | `v2` antes | **`v2` corregido** | Acierto `v2` |
+|---|---:|---:|---:|---:|---:|
+| Consola local (119 tareas, 2.397 ventanas) | 0,6054 | 0,4949 | 0,4959 | **0,4839** | **86,3 %** |
+| Post-13-12 (415 tareas, 7.497 ventanas) | 0,6695 | 0,6268 | 0,6360 | **0,6242** | **79,1 %** |
+| Total (1.035 tareas, 27.111 ventanas) | 0,5969 | 0,5744 | 0,5786 | **0,5734** | **79,4 %** |
+
+En la base local, `hpd8-auto` queda en `0,4539` (+22,2 % sobre la climatología `0,5834`, antes perdía por −5 %).
+
 ## Siguiente
 
 1. A/B con modelo real (≥ 3 repeticiones, tareas largas), una mejora a la vez: `memoria_con_control`,
-   `atencion_con_control`, `atencion_sensible`, `jepa_ve_chequeos`.
-2. El mismo sorteo para los avisos de `mundo_jepa`.
-3. Evaluar si el detector ampliado (`tsc`, `make`, `node --test`, `jest`, `python3 tests/x.py`) suma valor al volver a
+   `atencion_con_control`, `atencion_sensible`, `jepa_ve_chequeos`, `mundo_con_control`.
+2. Evaluar si el detector ampliado (`tsc`, `make`, `node --test`, `jest`, `python3 tests/x.py`) suma valor al volver a
    entrenar.

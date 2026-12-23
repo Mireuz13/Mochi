@@ -520,12 +520,15 @@ impl Trabajador {
                     cortar(&e.to_string(), 300)
                 );
             }
-            // Memoria del mundo: la foto del proyecto (qué pasa, qué se rompió) queda para la tarea siguiente.
+            // Memoria del mundo: medir el efecto de sus avisos (antes de sobrescribir la foto) y guardar la foto.
             if crate::mejoras::activa("mundo_jepa")
                 && let Err(e) = db
                     .sesion(&t.sesion)
                     .and_then(|s| db.perfil(&s.perfil))
-                    .and_then(|p| crate::oop::mundo::guardar_al_cerrar(db, &t, &p.proyecto))
+                    .and_then(|p| {
+                        crate::oop::efecto_mundo::medir(db, &t.id, &p.proyecto)?;
+                        crate::oop::mundo::guardar_al_cerrar(db, &t, &p.proyecto)
+                    })
             {
                 eprintln!(
                     "harness-vivo: no pude guardar la memoria del mundo: {}",

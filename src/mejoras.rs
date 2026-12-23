@@ -257,6 +257,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "memoria del mundo: lleva qué casos pasan, cuáles se rompieron y el mejor resultado de un turno a otro (foto como evento al cerrar cada tarea) y, tras cada corrida de pruebas, dice esos hechos y en qué grupo seguir; nunca el pronóstico (PreVision, arXiv 2612.04946). Si ningún archivo cambió desde la última corrida de la misma prueba, reutiliza su salida en vez de correrla (Build Systems à la Carte, ICFP 2018)",
     ),
     (
+        "mundo_con_control",
+        "sortea cada aviso de mundo_jepa (`rotos` o `foco`) entre mostrarlo y guardarlo con GrupoDeControl, y al cerrar la tarea mide si la siguiente corrida tras editar arregló casos; por modelo, los avisos que no ayudan dejan de mostrarse casi siempre",
+    ),
+    (
         "resumen_tras_fijados",
         "el resumen de los pasos retirados va después de la especificación fijada y no en el primer mensaje: así un retiro no obliga al motor a releerla (en Pampa, 19-12, ~3.500 tokens por retiro, uno cada ~5 pasos con 32K)",
     ),
@@ -351,6 +355,7 @@ pub const EXPERIMENTALES: &[&str] = &[
     "jepa_adaptador_v2",
     "conductas_vivas",
     "mundo_jepa",
+    "mundo_con_control",
     "copia_lecturas",
     "sin_pensar_tras_corte",
     "tope_razonamiento_adaptativo",

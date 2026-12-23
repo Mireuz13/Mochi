@@ -4,4 +4,4 @@
 HARNESS_VIVO_ACTIVAR = "todas"
 # Sortean qué llega al modelo: encendidas, una prueba que espera ver una lección falla según el id de la tarea.
 # Tienen sus propias pruebas, que llaman al sorteo directamente.
-HARNESS_VIVO_DESACTIVAR = "memoria_con_control,atencion_con_control"
+HARNESS_VIVO_DESACTIVAR = "memoria_con_control,atencion_con_control,mundo_con_control"

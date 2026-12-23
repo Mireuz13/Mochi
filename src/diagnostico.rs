@@ -51,6 +51,8 @@ pub struct ResumenJepaVivo {
     pub adaptadores: Vec<ResumenAdaptadorJepa>,
     /// Con `atencion_con_control`: por modelo y aviso, cómo salió dándolo y guardándolo (conteos con olvido).
     pub efecto_avisos: Vec<crate::oop::efecto_jepa::EfectoAvisos>,
+    /// Con `mundo_con_control`: por modelo y aviso de `mundo_jepa`, cómo salió mostrándolo y guardándolo.
+    pub efecto_mundo: Vec<crate::oop::efecto_mundo::EfectoMundo>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -543,6 +545,7 @@ fn recopilar_jepa(db: &Almacen) -> Result<ResumenJepaVivo> {
         intervenciones_atencion,
         adaptadores: vistos.into_values().collect(),
         efecto_avisos: crate::oop::efecto_jepa::EfectoAvisos::todos(db)?,
+        efecto_mundo: crate::oop::efecto_mundo::EfectoMundo::todos(db)?,
     })
 }
 
@@ -590,6 +593,44 @@ pub fn formatear_diagnostico_texto(inf: &InformeDiagnostico) -> String {
             "  - FiLM [{}]: tareas={}, peso={:.3}, evidencia={:+.3}\n",
             a.modelo, a.tareas, a.peso, a.evidencia
         ));
+    }
+    for e in &inf.jepa.efecto_avisos {
+        let partes: Vec<String> = e
+            .avisos
+            .iter()
+            .map(|(k, c)| {
+                format!(
+                    "{k} con={:.1}/{:.1} sin={:.1}/{:.1}",
+                    c.con.k, c.con.n, c.sin.k, c.sin.n
+                )
+            })
+            .collect();
+        if !partes.is_empty() {
+            out.push_str(&format!(
+                "  - Efecto avisos JEPA [{}]: {}\n",
+                e.modelo,
+                partes.join(" · ")
+            ));
+        }
+    }
+    for e in &inf.jepa.efecto_mundo {
+        let partes: Vec<String> = e
+            .avisos
+            .iter()
+            .map(|(k, c)| {
+                format!(
+                    "{k} con={:.1}/{:.1} sin={:.1}/{:.1}",
+                    c.con.k, c.con.n, c.sin.k, c.sin.n
+                )
+            })
+            .collect();
+        if !partes.is_empty() {
+            out.push_str(&format!(
+                "  - Efecto mundo_jepa [{}]: {}\n",
+                e.modelo,
+                partes.join(" · ")
+            ));
+        }
     }
     out.push_str(&format!(
         "Anomalías silenciosas ({}): {:?}\n",
@@ -737,11 +778,22 @@ mod pruebas {
         };
         registrar_anomalia(&db, &ses, &t.id, 3, "pytest -k nada", &anom)?;
         assert!(ruta_bitacora(&db).is_file());
+        db.registrar_evento_tarea(
+            &ses,
+            &t.id,
+            crate::oop::efecto_mundo::EVENTO_EFECTO,
+            r#"{"modelo":"demo","avisos":{"foco":{"con":{"k":3.0,"n":4.0},"sin":{"k":1.0,"n":4.0}}}}"#,
+        )?;
         let inf = recopilar_diagnostico(&db, 10)?;
         assert_eq!(inf.anomalias_por_clase.get("pruebas_en_cero"), Some(&1));
         assert_eq!(inf.anomalias_recientes.len(), 1);
+        assert_eq!(inf.jepa.efecto_mundo.len(), 1);
         let txt = formatear_diagnostico_texto(&inf);
         assert!(txt.contains("pruebas_en_cero"), "{txt}");
+        assert!(
+            txt.contains("Efecto mundo_jepa [demo]: foco con=3.0/4.0 sin=1.0/4.0"),
+            "{txt}"
+        );
         Ok(())
     }
 }

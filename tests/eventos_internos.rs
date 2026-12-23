@@ -41,10 +41,35 @@ fn los_volcados_de_jepa_y_del_mundo_no_entran_en_eventos_recientes() -> Result<(
         "mundo",
         r#"{"memoria":{"bloques":10,"marca":"VOLCADO_MUNDO"}}"#,
     )?;
+    for (tipo, marca) in [
+        ("aviso_jepa", "INTERNO_AVISO_JEPA"),
+        ("control_jepa", "INTERNO_CONTROL_JEPA"),
+        ("efecto_jepa", "INTERNO_EFECTO_JEPA"),
+        ("aviso_mundo", "INTERNO_AVISO_MUNDO"),
+        ("control_mundo", "INTERNO_CONTROL_MUNDO"),
+        ("efecto_mundo", "INTERNO_EFECTO_MUNDO"),
+    ] {
+        db.registrar_evento_tarea(
+            &sesion.id,
+            &previa.id,
+            tipo,
+            &format!(r#"{{"marca":"{marca}"}}"#),
+        )?;
+    }
     let t = db.encolar(&sesion.id, "turno nuevo", 90, 0, ahora(), ahora() + 600)?;
     let ctx = preparar(&db, &Politica::nueva(None, 100)?, &t)?;
     assert!(ctx.prompt.contains("RESPUESTA_VISIBLE"), "{}", ctx.prompt);
-    assert!(!ctx.prompt.contains("VOLCADO_JEPA"), "{}", ctx.prompt);
-    assert!(!ctx.prompt.contains("VOLCADO_MUNDO"), "{}", ctx.prompt);
+    for marca in [
+        "VOLCADO_JEPA",
+        "VOLCADO_MUNDO",
+        "INTERNO_AVISO_JEPA",
+        "INTERNO_CONTROL_JEPA",
+        "INTERNO_EFECTO_JEPA",
+        "INTERNO_AVISO_MUNDO",
+        "INTERNO_CONTROL_MUNDO",
+        "INTERNO_EFECTO_MUNDO",
+    ] {
+        assert!(!ctx.prompt.contains(marca), "{marca} en {}", ctx.prompt);
+    }
     Ok(())
 }

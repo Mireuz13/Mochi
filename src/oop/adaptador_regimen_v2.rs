@@ -8,14 +8,15 @@
 //!   cuánto ocurre cada régimen con este modelo y π cuánto lo espera la red en esas mismas ventanas. Se estiman con
 //!   conteos que olvidan un 10 % por tarea (sigue al modelo si cambia) y un pseudo-conteo para no exagerar al inicio.
 //!   Basta una tarea para que se note.
-//! * **Temperatura.** Un escalar τ sobre el logaritmo de la red: τ < 1 la vuelve menos segura cuando acierta poco con
-//!   este modelo, τ > 1 la afila cuando acierta mucho.
-//! * **FiLM con AdaGrad.** El sesgo por régimen que depende del último paso aprende solo lo que el prior no explica, con
-//!   un paso por coordenada que es grande al inicio y en rasgos poco vistos, y se achica solo.
+//! * **Temperatura y FiLM con AdaGrad amortiguado.** Un escalar τ sobre el logaritmo de la red y un sesgo lineal por
+//!   régimen que depende del último paso, sin sumar encima el `prior` móvil (que ya cubre el experto anterior) y con
+//!   amortiguación `ε` en el denominador de AdaGrad para que el primer gradiente chico no dispare saltos máximos.
+//! * **Evidencia acotada por tarea.** Cada ventana aporta 1/6 de evidencia, con tope de 3 unidades por tarea, para que
+//!   una sola corrida muy larga no borre lo aprendido en tareas previas ni vuelque de golpe los pesos de Hedge.
 //! * **Frecuencia.** Cuánto ocurrió cada régimen con este modelo, sin mirar los pasos (la «climatología» de los
 //!   pronósticos), con la red como prior de una ventana de evidencia. Con un modelo que casi siempre avanza sano es
 //!   difícil de superar: en la base local (2026-12-22, 106 tareas) le ganaba a la mezcla sin ella por 5 %.
-//! * **Mezcla de cuatro expertos** (la red, la red con el prior corregido, la red con prior + temperatura + FiLM, y la
+//! * **Mezcla de cuatro expertos** (la red, la red con el prior corregido, la red con temperatura + FiLM, y la
 //!   frecuencia) con Hedge de parte fija: cada experto pesa según su pérdida logarítmica en tareas que todavía no había visto, y un 2 %
 //!   vuelve al reparto parejo en cada tarea para poder cambiar de opinión. Sin datos los cuatro son la red: es la
 //!   identidad.
@@ -33,15 +34,19 @@ use serde::{Deserialize, Serialize};
 const EVENTO: &str = "adaptador_jepa_v2";
 /// Ventanas vecinas comparten 5 de sus 6 pasos futuros: cada una vale 1/6 de evidencia.
 const EVIDENCIA: f64 = 1.0 / 6.0;
+/// Tope de evidencia efectiva por tarea (~18 ventanas): evita que una sola tarea larga borre el historial.
+const EVIDENCIA_MAX_TAREA: f64 = 3.0;
 /// Fracción de los conteos que se conserva de una tarea a la siguiente.
 const OLVIDO: f64 = 0.9;
 /// Pseudo-conteo por régimen (en unidades de evidencia) para el prior corregido.
 const PSEUDO: f64 = 1.0;
 /// Tope del logaritmo de q/π.
 const PRIOR_MAX: f64 = 3.0;
-/// Paso de AdaGrad para el FiLM y para la temperatura.
-const PASO_FILM: f64 = 0.25;
+/// Paso de AdaGrad para el FiLM y para la temperatura, con amortiguación `EPS_ADAGRAD` en el denominador
+/// (sin `ε`, un gradiente inicial de 1e-3 daba `g/√g² = 1` y saltaba todo el paso en cada coordenada).
+const PASO_FILM: f64 = 0.15;
 const PASO_TEMPERATURA: f64 = 0.1;
+const EPS_ADAGRAD: f64 = 2.0;
 const ENCOGER: f64 = 0.02;
 const SESGO_MAX: f64 = 2.0;
 const TEMPERATURA: (f64, f64) = (0.4, 2.5);
@@ -67,7 +72,7 @@ pub struct AdaptadorV2 {
     /// Cuánto ocurrió cada régimen en todas sus tareas, sin olvido. Un estado anterior a este campo parte de cero.
     #[serde(default)]
     pub frecuencia: [f64; NUM_REGIMENES],
-    /// Log-pesos de los expertos: red, red con prior, red con prior + temperatura + FiLM, frecuencia.
+    /// Log-pesos de los expertos: red, red con prior, red con temperatura + FiLM, frecuencia.
     #[serde(deserialize_with = "leer_log_pesos")]
     pub log_pesos: [f64; EXPERTOS],
     pub tareas: u64,
@@ -180,7 +185,7 @@ impl AdaptadorV2 {
             softmax(ln_base),
             softmax(std::array::from_fn(|c| ln_base[c] + prior[c])),
             softmax(std::array::from_fn(|c| {
-                self.temperatura * ln_base[c] + prior[c] + film(c)
+                self.temperatura * ln_base[c] + film(c)
             })),
             {
                 let red = softmax(ln_base);
@@ -207,12 +212,13 @@ impl AdaptadorV2 {
         if v.is_empty() {
             return;
         }
+        let evid = EVIDENCIA.min(EVIDENCIA_MAX_TAREA / v.len() as f64);
         // 1. Cada experto se juzga con lo que sabía ANTES de ver esta tarea.
         let mut perdida = [0.0; EXPERTOS];
         for o in &v {
             let y = o.regimen.indice();
             for (p, e) in perdida.iter_mut().zip(self.expertos(&o.base, &o.ultimo)) {
-                *p += EVIDENCIA * -e[y].max(1e-6).ln();
+                *p += evid * -e[y].max(1e-6).ln();
             }
         }
         let mut pesos = self.pesos();
@@ -232,21 +238,21 @@ impl AdaptadorV2 {
             self.esperados[c] *= OLVIDO;
         }
         for o in &v {
-            self.vistos[o.regimen.indice()] += EVIDENCIA;
-            self.frecuencia[o.regimen.indice()] += EVIDENCIA;
+            self.vistos[o.regimen.indice()] += evid;
+            self.frecuencia[o.regimen.indice()] += evid;
             for (e, b) in self.esperados.iter_mut().zip(&o.base) {
-                *e += EVIDENCIA * b;
+                *e += evid * b;
             }
         }
 
-        // 3. Temperatura y FiLM: lo que el prior ya nuevo no explica, con AdaGrad.
+        // 3. Temperatura y FiLM: experto independiente del prior móvil, con AdaGrad amortiguado.
         let mut grad = vec![vec![0.0; DIM_OBSERVACION + 1]; NUM_REGIMENES];
         let mut grad_t = 0.0;
         for o in &v {
             let a = self.expertos(&o.base, &o.ultimo)[2];
             let y = o.regimen.indice();
             for c in 0..NUM_REGIMENES {
-                let err = EVIDENCIA * (f64::from(u8::from(c == y)) - a[c]);
+                let err = evid * (f64::from(u8::from(c == y)) - a[c]);
                 grad_t += err * o.base[c].max(1e-12).ln();
                 for (g, x) in grad[c].iter_mut().zip(o.ultimo.rasgos.iter().chain(&[1.0])) {
                     *g += err * f64::from(*x);
@@ -256,20 +262,14 @@ impl AdaptadorV2 {
         for ((fila, g2), g) in self.sesgo.iter_mut().zip(&mut self.sesgo_g2).zip(&grad) {
             for ((s, g2), g) in fila.iter_mut().zip(g2.iter_mut()).zip(g) {
                 *g2 += g * g;
-                let paso = if *g2 > 0.0 {
-                    PASO_FILM * g / g2.sqrt()
-                } else {
-                    0.0
-                };
+                let paso = PASO_FILM * g / (EPS_ADAGRAD + *g2).sqrt();
                 *s = (*s * (1.0 - ENCOGER) + paso).clamp(-SESGO_MAX, SESGO_MAX);
             }
         }
         self.temperatura_g2 += grad_t * grad_t;
-        if self.temperatura_g2 > 0.0 {
-            self.temperatura = (self.temperatura
-                + PASO_TEMPERATURA * grad_t / self.temperatura_g2.sqrt())
-            .clamp(TEMPERATURA.0, TEMPERATURA.1);
-        }
+        self.temperatura = (self.temperatura
+            + PASO_TEMPERATURA * grad_t / (EPS_ADAGRAD + self.temperatura_g2).sqrt())
+        .clamp(TEMPERATURA.0, TEMPERATURA.1);
         self.tareas += 1;
     }
 }
@@ -454,5 +454,43 @@ mod pruebas {
             e.mezclar(&BASE, &obs(0.5)),
         );
         assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-12));
+    }
+
+    #[test]
+    fn un_gradiente_inicial_chico_no_dispara_un_salto_maximo_y_una_tarea_larga_no_borra_el_historial()
+     {
+        // Un rasgo diminuto (1e-3) en una tarea corta no debe saltar al paso completo por dividir entre |g|.
+        let mut e = AdaptadorV2::nuevo("m", "r");
+        let chica = vec![VentanaObservada {
+            ultimo: obs(1e-3),
+            base: BASE,
+            regimen: AtascadoCompilacion,
+        }];
+        e.aprender(&chica);
+        assert!(e.sesgo[3][0].abs() < 1e-3, "sesgo {:?}", e.sesgo[3][0]);
+
+        // Tras 10 tareas sanas, una sola tarea larga (180 ventanas) atascada queda acotada a EVIDENCIA_MAX_TAREA.
+        let mut e = AdaptadorV2::nuevo("m", "r");
+        for _ in 0..10 {
+            e.aprender(&tarea(AvanceSano));
+        }
+        let larga: Vec<_> = (0..180)
+            .map(|_| VentanaObservada {
+                ultimo: obs(0.5),
+                base: BASE,
+                regimen: AtascadoCompilacion,
+            })
+            .collect();
+        e.aprender(&larga);
+        assert!(
+            e.vistos[3] <= EVIDENCIA_MAX_TAREA + 1e-9,
+            "vistos {:?}",
+            e.vistos
+        );
+        assert!(
+            e.vistos[0] > e.vistos[3],
+            "una sola tarea larga no borra diez previas: {:?}",
+            e.vistos
+        );
     }
 }

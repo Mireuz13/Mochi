@@ -19,6 +19,7 @@ pub mod control_memoria;
 pub mod credito;
 pub mod dialecto;
 pub mod efecto_jepa;
+pub mod efecto_mundo;
 pub mod errores_rustc;
 pub mod harness;
 pub mod herramientas;

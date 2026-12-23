@@ -903,12 +903,34 @@ fn al_dia(db: &Almacen, tarea: &Tarea, proyecto: &Path) -> Result<MemoriaMundo> 
     Ok(m)
 }
 
-/// Pone la memoria al día y devuelve el aviso de este paso, si hay algo nuevo.
+/// La última foto guardada de este proyecto (para iniciar la memoria al empezar o al medir el efecto de sus avisos).
+pub(crate) fn foto_inicial(db: &Almacen, proyecto: &Path) -> Result<Option<MemoriaMundo>> {
+    ultima_foto(db, &crate::experiencia::clave_proyecto(proyecto))
+}
+
+/// Pone la memoria al día y devuelve el aviso de este paso, si hay algo nuevo (y el grupo de control lo entrega).
 pub fn aviso_del_paso(db: &Almacen, tarea: &Tarea, proyecto: &Path) -> Result<Option<String>> {
     if !crate::mejoras::activa("mundo_jepa") {
         return Ok(None);
     }
-    Ok(al_dia(db, tarea, proyecto)?.aviso())
+    let m = al_dia(db, tarea, proyecto)?;
+    let Some(texto) = m.aviso() else {
+        return Ok(None);
+    };
+    let clase = if !m.rotos().is_empty() {
+        "rotos"
+    } else {
+        "foco"
+    };
+    let estado = super::efecto_mundo::EstadoAvisoMundo {
+        pasan: m.pasan.map_or(0, |(p, _)| p as usize),
+        fallan: m.casos.values().filter(|k| k.falla).count(),
+        rotos: m.rotos().len(),
+    };
+    if !super::efecto_mundo::entregar(db, tarea, clase, estado)? {
+        return Ok(None);
+    }
+    Ok(Some(texto))
 }
 
 /// Al cerrar la tarea, guarda la foto del proyecto como evento de esa tarea.
@@ -1068,8 +1090,10 @@ mod pruebas {
                       198 de 203 casos pasan";
         // Con cualquier semilla de Thompson, el foco es la etapa 02 aunque la 14 tenga más casos.
         for bloques in 0..20 {
-            let mut m = MemoriaMundo::default();
-            m.bloques = bloques;
+            let mut m = MemoriaMundo {
+                bloques,
+                ..Default::default()
+            };
             m.observar(&pruebas("python3 tests/correr.py", salida), &p);
             assert!(
                 m.foco
