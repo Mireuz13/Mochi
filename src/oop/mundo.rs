@@ -1484,9 +1484,13 @@ mod pruebas {
             vec![
                 (
                     "test_sin_ventas".to_owned(),
-                    "se cayó: NameError: name 'totl' is not defined. Did you mean: 'total'?".to_owned()
+                    "se cayó: NameError: name 'totl' is not defined. Did you mean: 'total'?"
+                        .to_owned()
                 ),
-                ("test_total".to_owned(), "AssertionError: '1.000' != '1000'".to_owned()),
+                (
+                    "test_total".to_owned(),
+                    "AssertionError: '1.000' != '1000'".to_owned()
+                ),
             ]
         );
         assert_eq!(Firma::de(&c.fallan[0].1), Firma::SeCae);
@@ -1497,7 +1501,10 @@ mod pruebas {
         let c = leer_corrida("pytest -v", pytest);
         assert_eq!(
             c.fallan,
-            vec![("tests/test_a.py::test_uno".to_owned(), "assert 1 == 2".to_owned())]
+            vec![(
+                "tests/test_a.py::test_uno".to_owned(),
+                "assert 1 == 2".to_owned()
+            )]
         );
         // Sin motivo, el aviso nombra el caso sin paréntesis vacíos.
         assert_eq!(con_motivo("test_x", ""), "test_x");

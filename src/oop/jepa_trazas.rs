@@ -10,18 +10,21 @@ use super::jepa::{
     secuencia_desde_eventos,
 };
 use crate::tipos::Evento;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Una tarea de una traza: observaciones y banderas por paso.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TrazaJepa {
     pub archivo: String,
     pub tarea: String,
+    /// Huella del comienzo del objetivo: igual en las repeticiones de un mismo encargo, sin mostrar su texto.
+    pub encargo: String,
     pub modelo: String,
     pub inicio: i64,
     pub rasgos: Vec<ObservacionPasoJepa>,
@@ -30,6 +33,64 @@ pub struct TrazaJepa {
     pub avisos: Vec<usize>,
     /// El modelo cerró la tarea (estado `completa`): el final de la traza es real, no un corte.
     pub completa: bool,
+}
+
+fn familia_de_proyecto(proyecto: &str) -> String {
+    let base = Path::new(proyecto)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(proyecto)
+        .to_ascii_lowercase();
+    const CORTES: [&str; 22] = [
+        "qwen", "glimmer", "inkling", "gemma", "minicpm", "bonsai", "caveling", "hv", "viejo",
+        "mochi", "base", "rama", "mundo", "ab", "largas", "cortas", "prod", "lora", "hpd", "dbg",
+        "eval", "ch",
+    ];
+    let mut partes = Vec::new();
+    for seg in base.split(['_', '-']).filter(|s| !s.is_empty()) {
+        let es_sufijo = !partes.is_empty()
+            && (CORTES.iter().any(|c| seg.starts_with(c))
+                || seg.bytes().all(|b| b.is_ascii_digit())
+                || (seg.len() <= 3
+                    && seg.as_bytes()[0].is_ascii_alphabetic()
+                    && seg[1..].bytes().all(|b| b.is_ascii_digit())));
+        if es_sufijo {
+            break;
+        }
+        partes.push(seg);
+    }
+    if partes.is_empty() {
+        base
+    } else {
+        partes.join("_")
+    }
+}
+
+fn huella_encargo(objetivo: &str, proyecto: &str) -> String {
+    // Las pruebas con `SPEC.md` comparten exactamente el mismo objetivo genérico: usar la familia del proyecto evita
+    // que todas colisionen en un solo grupo de validación (antes el 82 % de las muestras caía en un solo pliegue).
+    let clave = if objetivo.to_ascii_lowercase().contains("spec.md") && !proyecto.is_empty() {
+        format!("spec:{}", familia_de_proyecto(proyecto))
+    } else {
+        objetivo
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .flat_map(char::to_lowercase)
+            .take(120)
+            .collect()
+    };
+    format!("{:x}", Sha256::digest(clave))[..12].to_owned()
+}
+
+/// Deja las tareas cuyo encargo cae en la parte `k/n`. Reparte igual que `scripts/jepa_nucleo_continuar.py`.
+pub fn quedarse_con_parte(trazas: &mut Vec<TrazaJepa>, parte: &str) -> Result<()> {
+    let (k, n) = parte
+        .split_once('/')
+        .and_then(|(k, n)| Some((k.parse::<u64>().ok()?, n.parse::<u64>().ok()?)))
+        .filter(|(k, n)| k < n)
+        .with_context(|| format!("parte `{parte}`: se espera k/n con k < n"))?;
+    trazas.retain(|t| u64::from_str_radix(&t.encargo, 16).is_ok_and(|h| h % n == k));
+    Ok(())
 }
 
 /// Lee todas las tareas de `ruta` en solo lectura. `excluir`: si el nombre del archivo o el objetivo contiene alguno
@@ -61,7 +122,9 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
     )?;
     let mut salida = Vec::new();
     for (id, objetivo, max_pasos, perfil, estado) in filas {
-        let donde = format!("{archivo} {objetivo}").to_lowercase();
+        let perfil: serde_json::Value = serde_json::from_str(&perfil).unwrap_or_default();
+        let proyecto = perfil["proyecto"].as_str().unwrap_or("");
+        let donde = format!("{archivo} {proyecto} {objetivo}").to_lowercase();
         if excluir.iter().any(|x| donde.contains(&x.to_lowercase())) {
             continue;
         }
@@ -82,10 +145,10 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
             continue;
         }
         let (rasgos, banderas) = pares.into_iter().unzip();
-        let perfil: serde_json::Value = serde_json::from_str(&perfil).unwrap_or_default();
         salida.push(TrazaJepa {
             archivo: archivo.clone(),
             tarea: id,
+            encargo: huella_encargo(&objetivo, proyecto),
             modelo: perfil["motor"]["modelo"].as_str().unwrap_or("?").to_owned(),
             inicio: eventos.first().map_or(0, |e| e.fecha),
             rasgos,
@@ -93,6 +156,19 @@ pub fn exportar(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
             avisos: super::jepa::pasos_intervenidos(&eventos),
             completa: estado == "completa",
         });
+    }
+    Ok(salida)
+}
+
+/// Lee trazas que ya escribió `jepa-exportar`, una por línea: repasarlas toma segundos en vez de volver a abrir cada base.
+pub fn leer_exportadas(ruta: &Path, excluir: &[String]) -> Result<Vec<TrazaJepa>> {
+    let mut salida = Vec::new();
+    for linea in std::fs::read_to_string(ruta)?.lines() {
+        let t: TrazaJepa = serde_json::from_str(linea)?;
+        let archivo = t.archivo.to_lowercase();
+        if !excluir.iter().any(|x| archivo.contains(&x.to_lowercase())) {
+            salida.push(t);
+        }
     }
     Ok(salida)
 }
@@ -126,6 +202,61 @@ impl Marcador {
     }
 }
 
+/// Umbrales que se comparan para avisarle algo al modelo.
+const UMBRALES: [f64; 7] = [0.3, 0.4, 0.5, 0.6, 0.65, 0.7, 0.8];
+
+/// Qué tan cierto sería un aviso: por régimen y umbral, cuántas ventanas lo dispararían y en cuántas ese régimen de
+/// verdad vino. Se compara con `base`, la fracción de ventanas en que vino.
+#[derive(Debug, Default)]
+struct Avisos {
+    ventanas: usize,
+    vinieron: [usize; NUM_REGIMENES],
+    disparos: [[(usize, usize); UMBRALES.len()]; NUM_REGIMENES],
+}
+
+impl Avisos {
+    fn sumar(&mut self, p: &[f64; NUM_REGIMENES], y: usize) {
+        self.ventanas += 1;
+        self.vinieron[y] += 1;
+        for (c, fila) in self.disparos.iter_mut().enumerate() {
+            for (u, d) in UMBRALES.iter().zip(fila.iter_mut()) {
+                if p[c] >= *u {
+                    d.0 += 1;
+                    d.1 += usize::from(c == y);
+                }
+            }
+        }
+    }
+
+    fn json(&self) -> Value {
+        let r = |a: usize, b: usize| (a as f64 / b.max(1) as f64 * 1_000.0).round() / 1_000.0;
+        super::jepa::RegimenTrayectoria::TODOS
+            .iter()
+            .skip(1)
+            .map(|reg| {
+                let c = reg.indice();
+                let filas: Vec<Value> = UMBRALES
+                    .iter()
+                    .zip(&self.disparos[c])
+                    .map(|(u, (n, ok))| {
+                        json!({"umbral": u, "avisos": n, "precision": r(*ok, *n),
+                               "cobertura": r(*ok, self.vinieron[c])})
+                    })
+                    .collect();
+                let nombre = serde_json::to_value(reg)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                (
+                    nombre,
+                    json!({"base": r(self.vinieron[c], self.ventanas), "umbrales": filas}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+}
+
 /// Frecuencias de regímenes vistas hasta ahora, con un conteo previo de 1 por régimen (regla de Laplace): la
 /// «climatología» de la verificación de pronósticos, la referencia contra la que se mide si un pronóstico sabe algo.
 #[derive(Debug, Clone, Copy)]
@@ -154,8 +285,17 @@ impl Climatologia {
 /// (puntajes propios, Gneiting y Raftery 2007; Brier skill score, Murphy 1973).
 pub fn repasar(trazas: &[TrazaJepa]) -> Value {
     let nucleo = NucleoJepa::vigente();
-    let mut orden: Vec<&TrazaJepa> = trazas.iter().collect();
+    // La misma tarea copiada en varias bases cuenta una vez: se queda la copia con más pasos.
+    let mut unicas: BTreeMap<&str, &TrazaJepa> = BTreeMap::new();
+    for t in trazas {
+        let u = unicas.entry(&t.tarea).or_insert(t);
+        if t.rasgos.len() > u.rasgos.len() {
+            *u = t;
+        }
+    }
+    let mut orden: Vec<&TrazaJepa> = unicas.into_values().collect();
     orden.sort_by_key(|t| t.inicio);
+    let mut avisos = Avisos::default();
     type Estado = (Adaptador, Adaptador, [Marcador; 5], usize, Climatologia);
     let mut por_modelo: BTreeMap<&str, Estado> = BTreeMap::new();
     let mut total = [Marcador::default(); 5];
@@ -189,6 +329,7 @@ pub fn repasar(trazas: &[TrazaJepa]) -> Value {
                 [1.0 / NUM_REGIMENES as f64; NUM_REGIMENES],
                 antes,
             ];
+            avisos.sumar(&p[2], y);
             for k in 0..5 {
                 marcas[k].sumar(&p[k], y);
                 total[k].sumar(&p[k], y);
@@ -213,6 +354,7 @@ pub fn repasar(trazas: &[TrazaJepa]) -> Value {
     };
     json!({
         "total": tabla(&total, por_modelo.values().map(|e| e.3).sum()),
+        "avisos_v2": avisos.json(),
         "por_modelo": por_modelo.iter().map(|(m, e)| ((*m).to_owned(), tabla(&e.2, e.3))).collect::<BTreeMap<_, _>>(),
     })
 }
@@ -220,6 +362,79 @@ pub fn repasar(trazas: &[TrazaJepa]) -> Value {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn un_encargo_repetido_cae_siempre_en_la_misma_parte() {
+        assert_eq!(
+            huella_encargo("Arregla el parser 3.", ""),
+            huella_encargo("arregla el  parser", "")
+        );
+        // Dos tareas con el mismo objetivo genérico `SPEC.md` se separan por familia del proyecto,
+        // pero las repeticiones de la misma familia caen juntas.
+        let spec = "Implementa por completo la especificación de SPEC.md en este directorio.";
+        assert_eq!(
+            huella_encargo(spec, "/tmp/ledger_qwen4_35b-largas-1"),
+            huella_encargo(spec, "/tmp/ledger_glimmer-largas-2")
+        );
+        assert_ne!(
+            huella_encargo(spec, "/tmp/ledger_glimmer-largas-1"),
+            huella_encargo(spec, "/tmp/socionet_glimmer-largas-1")
+        );
+        assert_eq!(
+            familia_de_proyecto("/tmp/bayes_mdl_qwen4_prod-n14-1"),
+            "bayes_mdl"
+        );
+        let con = |objetivo: &str| TrazaJepa {
+            archivo: "estado".into(),
+            tarea: objetivo.into(),
+            encargo: huella_encargo(objetivo, ""),
+            modelo: "m".into(),
+            inicio: 0,
+            rasgos: Vec::new(),
+            banderas: Vec::new(),
+            avisos: Vec::new(),
+            completa: true,
+        };
+        let objetivos = ["uno", "dos", "tres", "cuatro", "cinco", "seis"];
+        let mut n = 0;
+        for k in 0..3 {
+            let mut v: Vec<_> = objetivos.iter().map(|o| con(o)).collect();
+            quedarse_con_parte(&mut v, &format!("{k}/3")).unwrap();
+            n += v.len();
+        }
+        assert_eq!(n, objetivos.len());
+        assert!(quedarse_con_parte(&mut Vec::new(), "3/3").is_err());
+    }
+
+    #[test]
+    fn exportar_excluye_tareas_reservadas_tambien_por_ruta_de_proyecto() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let proy = dir.path().join("tinyquery_glimmer-1");
+        std::fs::create_dir_all(&proy)?;
+        let ruta_db = dir.path().join("estado.sqlite");
+        let db = crate::persistencia::Almacen::abrir(&ruta_db)?;
+        db.crear_raiz(
+            "r",
+            &proy,
+            crate::tipos::MotorConfig::Demo,
+            8192,
+            true,
+            false,
+        )?;
+        let s = db.crear_sesion("r", None)?;
+        let ahora = crate::tipos::ahora();
+        let t = db.encolar(&s.id, "Implementa SPEC.md", 40, 1, ahora, ahora + 600)?;
+        db.registrar_evento_tarea(
+            &s.id,
+            &t.id,
+            "herramienta",
+            &json!({"nombre": "leer_archivo", "argumentos": {"ruta": "SPEC.md"}, "salida": "ok"})
+                .to_string(),
+        )?;
+        assert!(exportar(&ruta_db, &["tinyquery".into()])?.is_empty());
+        assert_eq!(exportar(&ruta_db, &[])?.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn el_repaso_mide_antes_de_aprender_y_separa_modelos() {
@@ -231,6 +446,7 @@ mod pruebas {
         let traza = |modelo: &str, inicio| TrazaJepa {
             archivo: "a".into(),
             tarea: format!("t{inicio}"),
+            encargo: String::new(),
             modelo: modelo.into(),
             inicio,
             rasgos: vec![ObservacionPasoJepa::default(); 30],

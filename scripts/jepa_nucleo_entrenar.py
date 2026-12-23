@@ -116,11 +116,6 @@ def exportar_senales(rutas: list[Path], *, permitir_excluidas: bool = False) -> 
     return sorted(tareas.values(), key=lambda t: t["inicio"])
 
 
-def familia(archivo: str) -> str:
-    """Tarea del banco (`estado-kvlite_qwen4...` -> `kvlite`), para reservar tareas enteras y no corridas sueltas."""
-    return archivo.removeprefix("estado-").removeprefix("hv-").split("_")[0]
-
-
 def _secuencia(t: dict[str, Any]) -> list[dict[str, Any]]:
     avisos = t.get("avisos") or []
     return [
@@ -252,6 +247,21 @@ def construir_modelo_torch(
     return MundoJepaNet()
 
 
+def cargar_red(carpeta: Path) -> Any:
+    """La red ya exportada en `carpeta`, para seguir entrenándola en vez de partir de cero."""
+    import torch
+
+    mundo = json.loads((carpeta / "pesos_mundo.json").read_text(encoding="utf-8"))
+    cabeza = json.loads((carpeta / "cabeza_laplace.json").read_text(encoding="utf-8"))["pesos"]
+    capas = {"conv": "conv", "enc.0": "enc1", "enc.2": "enc2", "pred.0": "pred1", "pred.2": "pred2"}
+    estado = {f"{c}.{q}": torch.tensor(mundo[f"{n}_{q}"]) for c, n in capas.items() for q in ("weight", "bias")}
+    estado["cabeza.weight"] = torch.tensor([f[:-1] for f in cabeza])
+    estado["cabeza.bias"] = torch.tensor([f[-1] for f in cabeza])
+    modelo = construir_modelo_torch()
+    modelo.load_state_dict(estado)
+    return modelo
+
+
 def entrenar_red(
     muestras: list[dict[str, Any]],
     *,
@@ -264,6 +274,9 @@ def entrenar_red(
     dropout_senal: float,
     ema: float,
     seed: int,
+    inicial: Any = None,
+    ancla: float = 0.0,
+    peso_bucle: float = 1.0,
 ) -> tuple[Any, dict[str, float]]:
     """Entrena y devuelve el promedio móvil (EMA) de los pesos y las pérdidas de la última época.
 
@@ -274,14 +287,23 @@ def entrenar_red(
     import torch.nn.functional as F
 
     torch.manual_seed(seed)
-    modelo = construir_modelo_torch()
+    modelo = copy.deepcopy(inicial) if inicial is not None else construir_modelo_torch()
+    modelo.train()
     opt = torch.optim.AdamW(modelo.parameters(), lr=lr, weight_decay=1e-3)
     promedio = copy.deepcopy(modelo)
     x_t = torch.tensor([m["x_t"] for m in muestras], dtype=torch.float32)
     x_f = torch.tensor([m["x_f"] for m in muestras], dtype=torch.float32)
     y = torch.tensor([m["y"] for m in muestras], dtype=torch.long)
     n = len(muestras)
+    # `ancla`: no alejarse de lo que ya predecía la red inicial (lo aprendido de bases que ya no están).
+    previa = None
+    if ancla and inicial is not None:
+        with torch.no_grad():
+            previa = F.softmax(inicial.cabeza(inicial(x_t)[1]), dim=-1)
+    pesos_clase = torch.ones(NUM_REGIMENES)
+    pesos_clase[2] = peso_bucle
     perdidas = {}
+    paso = 0
     for ep in range(epocas):
         perm = torch.randperm(n)
         suma = [0.0, 0.0, 0.0]
@@ -298,8 +320,11 @@ def entrenar_red(
             z_t = modelo.enc[2](F.dropout(modelo.enc[1](modelo.enc[0](h)), dropout))
             z_hat = modelo.predecir_latente(z_t)
             z_target = modelo.codificar(x_f[idx])
-            # Sin pesos por clase: conservar la frecuencia real deja probabilidades calibradas.
-            l_cls = F.cross_entropy(modelo.cabeza(z_hat), y[idx])
+            # Por omisión sin pesos por clase: conservar la frecuencia real deja probabilidades calibradas.
+            logits = modelo.cabeza(z_hat)
+            l_cls = F.cross_entropy(logits, y[idx], weight=pesos_clase)
+            if previa is not None:
+                l_cls = l_cls + ancla * F.kl_div(F.log_softmax(logits, dim=-1), previa[idx], reduction="batchmean")
             l_pred = F.mse_loss(z_hat, z_target)
             l_sig = 0.5 * (sigreg_loss(z_t) + sigreg_loss(z_target))
             opt.zero_grad()
@@ -307,8 +332,11 @@ def entrenar_red(
             torch.nn.utils.clip_grad_norm_(modelo.parameters(), 2.0)
             opt.step()
             with torch.no_grad():
+                # Con pocos pasos, un promedio fijo de 0,999 todavía arrastra los pesos iniciales al azar.
+                paso += 1
+                decae = min(ema, (1 + paso) / (10 + paso))
                 for q, r in zip(promedio.parameters(), modelo.parameters()):
-                    q.lerp_(r, 1.0 - ema)
+                    q.lerp_(r, 1.0 - decae)
             suma = [s + v.item() for s, v in zip(suma, (l_pred, l_sig, l_cls))]
             lotes += 1
         perdidas = {
@@ -316,6 +344,69 @@ def entrenar_red(
             **{k: round(v / max(lotes, 1), 5) for k, v in zip(("l_pred", "l_sigreg", "l_cls"), suma)},
         }
     return promedio.eval(), perdidas
+
+
+def exportar_red(modelo: Any, muestras: list[dict[str, Any]], salida_dir: Path) -> dict[str, Any]:
+    """Calcula la precisión de Laplace con `muestras` y escribe `pesos_mundo.json` y `cabeza_laplace.json`."""
+    import torch
+    import torch.nn.functional as F
+
+    x_t_tr = torch.tensor([m["x_t"] for m in muestras], dtype=torch.float32)
+    y_tr = torch.tensor([m["y"] for m in muestras], dtype=torch.long)
+    modelo.eval()
+    with torch.no_grad():
+        z_t_all, z_hat_all = modelo(x_t_tr)
+        probs_all = F.softmax(modelo.cabeza(z_hat_all), dim=-1)
+        pred_tr = probs_all.argmax(dim=-1)
+        acc_tr = float((pred_tr == y_tr).float().mean().item())
+        std_latente = float(z_t_all.std(dim=0).mean().item())
+
+        # Precisión diagonal de Laplace: Lambda_{c,j} = prior + sum_i p_{i,c}(1 - p_{i,c}) z_{i,j}^2
+        w_mat = modelo.cabeza.weight.detach().cpu().numpy()  # [4, 32]
+        b_vec = modelo.cabeza.bias.detach().cpu().numpy()  # [4]
+        z_np = z_hat_all.detach().cpu().numpy()  # [N, 32]
+        p_np = probs_all.detach().cpu().numpy()  # [N, 4]
+        pesos_json = []
+        prec_json = []
+        prior_prec = 4.0
+        for c in range(NUM_REGIMENES):
+            fila_w = [float(v) for v in w_mat[c]] + [float(b_vec[c])]
+            curv = p_np[:, c] * (1.0 - p_np[:, c])  # [N]
+            hess_diag = prior_prec + (curv[:, None] * (z_np ** 2)).sum(axis=0)
+            hess_b = prior_prec + float(curv.sum())
+            fila_prec = [float(min(v, 1e5)) for v in hess_diag] + [float(min(hess_b, 1e5))]
+            pesos_json.append(fila_w)
+            prec_json.append(fila_prec)
+
+    salida_dir.mkdir(parents=True, exist_ok=True)
+    # Exportar pesos puros JSON primero para sellar su SHA-256 en `cabeza_laplace.json`
+    # (evita mezclar cabezas de espacios latentes incompatibles en Rust).
+    pesos_mundo_path = salida_dir / "pesos_mundo.json"
+    pesos_mundo = {
+        "conv_weight": modelo.conv.weight.detach().cpu().tolist(),
+        "conv_bias": modelo.conv.bias.detach().cpu().tolist(),
+        "enc1_weight": modelo.enc[0].weight.detach().cpu().tolist(),
+        "enc1_bias": modelo.enc[0].bias.detach().cpu().tolist(),
+        "enc2_weight": modelo.enc[2].weight.detach().cpu().tolist(),
+        "enc2_bias": modelo.enc[2].bias.detach().cpu().tolist(),
+        "pred1_weight": modelo.pred[0].weight.detach().cpu().tolist(),
+        "pred1_bias": modelo.pred[0].bias.detach().cpu().tolist(),
+        "pred2_weight": modelo.pred[2].weight.detach().cpu().tolist(),
+        "pred2_bias": modelo.pred[2].bias.detach().cpu().tolist(),
+    }
+    pesos_mundo_bytes = json.dumps(pesos_mundo).encode("utf-8")
+    pesos_mundo_path.write_bytes(pesos_mundo_bytes)
+    world_sha256 = hashlib.sha256(pesos_mundo_bytes).hexdigest()
+
+    cabeza_path = salida_dir / "cabeza_laplace.json"
+    cabeza_data = {
+        "pesos": pesos_json,
+        "precision_diag": prec_json,
+        "kappa_laplace": math.pi / 8.0,
+        "world_sha256": world_sha256,
+    }
+    cabeza_path.write_text(json.dumps(cabeza_data, indent=2), encoding="utf-8")
+    return {"acc": acc_tr, "std_latente": std_latente, "cabeza": cabeza_path, "mundo": pesos_mundo_path, "sha256": world_sha256}
 
 
 def entrenar_y_exportar(
@@ -357,80 +448,25 @@ def entrenar_y_exportar(
             ce_val = float(F.cross_entropy(logits, y_val))
 
     train_m = muestras
-    x_t_tr = torch.tensor([m["x_t"] for m in train_m], dtype=torch.float32)
     y_tr = torch.tensor([m["y"] for m in train_m], dtype=torch.long)
     conteos = torch.bincount(y_tr, minlength=NUM_REGIMENES)
     modelo, perdidas = entrenar_red(train_m, **receta)
 
-    modelo.eval()
-    with torch.no_grad():
-        z_t_all, z_hat_all = modelo(x_t_tr)
-        probs_all = F.softmax(modelo.cabeza(z_hat_all), dim=-1)
-        pred_tr = probs_all.argmax(dim=-1)
-        acc_tr = float((pred_tr == y_tr).float().mean().item())
-        std_latente = float(z_t_all.std(dim=0).mean().item())
-
-        # Precisión diagonal de Laplace: Lambda_{c,j} = prior + sum_i p_{i,c}(1 - p_{i,c}) z_{i,j}^2
-        w_mat = modelo.cabeza.weight.detach().cpu().numpy()  # [4, 32]
-        b_vec = modelo.cabeza.bias.detach().cpu().numpy()  # [4]
-        z_np = z_hat_all.detach().cpu().numpy()  # [N, 32]
-        p_np = probs_all.detach().cpu().numpy()  # [N, 4]
-        pesos_json = []
-        prec_json = []
-        prior_prec = 4.0
-        for c in range(NUM_REGIMENES):
-            fila_w = [float(v) for v in w_mat[c]] + [float(b_vec[c])]
-            curv = p_np[:, c] * (1.0 - p_np[:, c])  # [N]
-            hess_diag = prior_prec + (curv[:, None] * (z_np ** 2)).sum(axis=0)
-            hess_b = prior_prec + float(curv.sum())
-            fila_prec = [float(min(v, 1e5)) for v in hess_diag] + [float(min(hess_b, 1e5))]
-            pesos_json.append(fila_w)
-            prec_json.append(fila_prec)
-
-
-    salida_dir.mkdir(parents=True, exist_ok=True)
-    # Exportar pesos puros JSON primero para sellar su SHA-256 en `cabeza_laplace.json`
-    # (evita mezclar cabezas de espacios latentes incompatibles en Rust).
-    pesos_mundo_path = salida_dir / "pesos_mundo.json"
-    pesos_mundo = {
-        "conv_weight": modelo.conv.weight.detach().cpu().tolist(),
-        "conv_bias": modelo.conv.bias.detach().cpu().tolist(),
-        "enc1_weight": modelo.enc[0].weight.detach().cpu().tolist(),
-        "enc1_bias": modelo.enc[0].bias.detach().cpu().tolist(),
-        "enc2_weight": modelo.enc[2].weight.detach().cpu().tolist(),
-        "enc2_bias": modelo.enc[2].bias.detach().cpu().tolist(),
-        "pred1_weight": modelo.pred[0].weight.detach().cpu().tolist(),
-        "pred1_bias": modelo.pred[0].bias.detach().cpu().tolist(),
-        "pred2_weight": modelo.pred[2].weight.detach().cpu().tolist(),
-        "pred2_bias": modelo.pred[2].bias.detach().cpu().tolist(),
-    }
-    pesos_mundo_bytes = json.dumps(pesos_mundo).encode("utf-8")
-    pesos_mundo_path.write_bytes(pesos_mundo_bytes)
-    world_sha256 = hashlib.sha256(pesos_mundo_bytes).hexdigest()
-
-    cabeza_path = salida_dir / "cabeza_laplace.json"
-    cabeza_data = {
-        "pesos": pesos_json,
-        "precision_diag": prec_json,
-        "kappa_laplace": math.pi / 8.0,
-        "world_sha256": world_sha256,
-    }
-    cabeza_path.write_text(json.dumps(cabeza_data, indent=2), encoding="utf-8")
-
+    red = exportar_red(modelo, train_m, salida_dir)
     resumen = {
         "muestras_entrenamiento": len(train_m),
         "muestras_validacion": len(val_m),
         "grupos_entrenamiento": len(grupos),
         "grupos_validacion": len(grupos_val),
         "distribucion_clases_train": {REGIMENES[i]: int(conteos[i].item()) for i in range(NUM_REGIMENES)},
-        "acc_train": round(acc_tr, 4),
+        "acc_train": round(red["acc"], 4),
         "acc_val": round(acc_val, 4) if acc_val is not None else None,
         "entropia_val": round(ce_val, 4) if ce_val is not None else None,
-        "std_latente_media": round(std_latente, 4),
+        "std_latente_media": round(red["std_latente"], 4),
         "ultima_epoca": perdidas,
-        "cabeza_laplace": str(cabeza_path),
-        "pesos_mundo": str(pesos_mundo_path),
-        "world_sha256": world_sha256,
+        "cabeza_laplace": str(red["cabeza"]),
+        "pesos_mundo": str(red["mundo"]),
+        "world_sha256": red["sha256"],
     }
     (salida_dir / "resumen_jepa.json").write_text(json.dumps(resumen, indent=2), encoding="utf-8")
     return resumen
@@ -460,7 +496,7 @@ def main() -> int:
 
     usables = [f for f in archivos if not es_traza_excluida(f)]
     omitidos_tiny = len(archivos) - len(usables)
-    secuencias = [(familia(t["archivo"]), _secuencia(t)) for t in exportar_senales(usables)]
+    secuencias = [(t["encargo"], _secuencia(t)) for t in exportar_senales(usables)]
     muestras = construir_muestras(secuencias, delta=args.delta)
     resumen = entrenar_y_exportar(
         muestras,

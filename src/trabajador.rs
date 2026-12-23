@@ -499,6 +499,9 @@ impl Trabajador {
                 );
             }
             // adaptacion_film: JEPA aprende en qué se equivocó con este modelo.
+            if let Err(e) = crate::oop::efecto_jepa::medir(db, &t.id) {
+                eprintln!("No pude medir los avisos de JEPA: {e:#}");
+            }
             if let Err(e) = crate::oop::jepa::aprender_de_tarea(db, &t.id) {
                 eprintln!(
                     "harness-vivo: no pude adaptar JEPA al modelo: {}",
@@ -1149,6 +1152,7 @@ impl Trabajador {
                 // Reparar alias (`command` → `comando`, `path` → `ruta`…) ANTES de huella y pre-guardias
                 // para que una llamada con alias no esquive `cierre_oportuno`, `freno_lectura` ni `repeticion`.
                 let mut nota_alias: Option<String> = None;
+                let mut nota_pruebas: Option<&str> = None;
                 let argumentos = if extension.is_none()
                     && let Some((reparados, nota)) =
                         crate::footguns::reparar_alias(&nombre, &argumentos)
@@ -1719,6 +1723,10 @@ impl Trabajador {
                                     let _ = crate::diagnostico::registrar_anomalia(
                                         db, &t.sesion, &t.id, t.paso, cmd, a,
                                     );
+                                    if a.clase == crate::diagnostico::PRUEBAS_SIN_VER {
+                                        nota_pruebas =
+                                            Some(crate::diagnostico::NOTA_PRUEBAS_SIN_VER);
+                                    }
                                 }
                                 if let Some(bloqueo) = anomalias.iter().find(|a| a.bloquea_verde) {
                                     Err(anyhow::anyhow!(
@@ -1779,6 +1787,10 @@ impl Trabajador {
                             if let Some(nota) = nota_corte.take() {
                                 acotada.push_str(&format!("{MARCA_NOTA}{nota}"));
                                 intervenciones.push("corte_rescatado");
+                            }
+                            if let Some(nota) = nota_pruebas {
+                                acotada.push_str(&format!("{MARCA_NOTA}{nota}"));
+                                intervenciones.push("pruebas_sin_ver");
                             }
                             // K9c: comprobar `test result: ok` sobre la salida completa `s` ANTES de acotarla a 8 KiB,
                             // porque salidas largas de `cargo test` truncaban el resumen final.
@@ -2348,6 +2360,11 @@ async fn compilar_por_el_modelo_con_plazo(
     if plazo < Duration::from_secs(1) {
         return None;
     }
+    use crate::oop::errores_rustc::Chequeo;
+    if Chequeo::corresponde(&perfil.proyecto) {
+        let texto = Chequeo::correr(&perfil.proyecto, plazo).await?.texto();
+        return Some(nota_compilacion(&perfil.proyecto, Chequeo::COMANDO, &texto));
+    }
     let salida = match ejecutar_herramienta(
         db,
         perfil,
@@ -2411,6 +2428,12 @@ pub(crate) fn clasificar_error_compilacion(salida: &str) -> CausaCompilacion {
 
 fn nota_compilacion(proyecto: &Path, comando: &str, salida: &str) -> String {
     let limpia = salida.trim();
+    // `errores_rustc` ya acota los suyos, con sus detalles.
+    let max = if crate::mejoras::activa("errores_con_causa") {
+        3_000
+    } else {
+        1_800
+    };
     if crate::contexto::salida_no_compila(limpia) {
         match clasificar_error_compilacion(limpia) {
             CausaCompilacion::Entorno => format!(
@@ -2419,13 +2442,13 @@ fn nota_compilacion(proyecto: &Path, comando: &str, salida: &str) -> String {
                  No edites código fuente: revisa `Cargo.toml` (solo sirven las dependencias ya descargadas, \
                  `ls ~/.cargo/registry/cache/*/`; prueba `--no-default-features`) o las librerías de enlace \
                  (p. ej. `ORT_LIB_LOCATION` para onnxruntime).",
-                cortar(limpia, 1800)
+                cortar(limpia, max)
             ),
             CausaCompilacion::Codigo => {
                 let mut nota = format!(
                     "{MARCA_NOTA}Compilé el proyecto por ti (`{comando}`) y NO compila. Primeros errores:\n{}\n\
                      Corrige el primero en su línea con editar_archivo (o reescribe esa función entera) y compila.",
-                    cortar(limpia, 1800)
+                    cortar(limpia, max)
                 );
                 if let Some(contexto) = contexto_de_errores(proyecto, limpia) {
                     nota.push_str(&contexto);
@@ -3158,7 +3181,12 @@ pub struct CadenaDiagnosticos {
 impl CadenaDiagnosticos {
     pub fn estandar() -> Self {
         Self {
-            diagnosticos: vec![Box::new(DiagnosticoCargo), Box::new(DiagnosticoPython)],
+            // El primero que aplica es el que corre: `CargoConCausa` solo aplica con su interruptor encendido.
+            diagnosticos: vec![
+                Box::new(crate::oop::errores_rustc::CargoConCausa),
+                Box::new(DiagnosticoCargo),
+                Box::new(DiagnosticoPython),
+            ],
         }
     }
 
@@ -3274,6 +3302,30 @@ pub(crate) fn resumen_cargo_check(salida: &str, ok: bool) -> Option<String> {
             String::new()
         }
     ))
+}
+
+/// Al revés que [`resumen_cargo_check`] y [`nota_compilacion`]: cuántos errores del código contó el harness en la salida
+/// de un paso, porque compiló él. `None` si ahí no compiló nada, o si lo que falló no es del código.
+pub(crate) fn errores_que_conto_el_harness(salida: &str) -> Option<u32> {
+    const TRAS_EDITAR: &str = "[harness] cargo check tras esta edición: ";
+    let compilo_por_el_modelo = || {
+        let i = salida.rfind("Compilé el proyecto por ti")?;
+        let nota = &salida[i..];
+        if nota.contains("compila sin errores") {
+            return Some(0);
+        }
+        if nota.contains("un problema de ENTORNO") {
+            return None;
+        }
+        u32::try_from(crate::contexto::leer_comprobacion(nota).errores)
+            .ok()
+            .filter(|n| *n > 0)
+    };
+    match salida.rsplit_once(TRAS_EDITAR) {
+        Some((_, nota)) if nota.starts_with("compila sin errores") => Some(0),
+        Some((_, nota)) => nota.split_whitespace().next()?.parse().ok(),
+        None => compilo_por_el_modelo(),
+    }
 }
 
 /// PATH del aislamiento con `~/.cargo/bin` agregado al frente, **sin borrar** lo que ya traía: antes se reemplazaba por
@@ -5178,10 +5230,22 @@ mod pruebas_repeticion_consecutiva {
     fn un_pedido_cortado_por_el_plazo_de_la_tarea_no_es_una_falla_del_motor() {
         let causa = "error sending request for url (http://127.0.0.1:8090/v1/chat/completions): operation timed out";
         // Corrida del 19-12: el error llegó en el mismo segundo del límite.
-        assert!(super::plazo_agotado_en_motor(causa, 1_797_708_673, 1_797_708_673));
-        assert!(super::plazo_agotado_en_motor(causa, 1_797_708_672, 1_797_708_673));
+        assert!(super::plazo_agotado_en_motor(
+            causa,
+            1_797_708_673,
+            1_797_708_673
+        ));
+        assert!(super::plazo_agotado_en_motor(
+            causa,
+            1_797_708_672,
+            1_797_708_673
+        ));
         // Con tiempo de sobra, o sin ser un plazo, sigue siendo una falla del motor.
-        assert!(!super::plazo_agotado_en_motor(causa, 1_797_708_000, 1_797_708_673));
+        assert!(!super::plazo_agotado_en_motor(
+            causa,
+            1_797_708_000,
+            1_797_708_673
+        ));
         assert!(!super::plazo_agotado_en_motor(
             "error sending request: connection refused",
             1_797_708_673,
@@ -5204,12 +5268,17 @@ mod pruebas_repeticion_consecutiva {
                        "error": "No la corrí"}),
             )
         };
-        let primero = super::rechazo_comprobacion(std::slice::from_ref(&verde), "cargo test", "es la misma");
+        let primero =
+            super::rechazo_comprobacion(std::slice::from_ref(&verde), "cargo test", "es la misma");
         assert!(
             primero.starts_with("No la corrí: es la misma (resultado: 2 pruebas pasan, 0 fallan)."),
             "{primero}"
         );
-        let tercero = super::rechazo_comprobacion(&[rechazo(), rechazo(), verde], "cargo test", "es la misma");
+        let tercero = super::rechazo_comprobacion(
+            &[rechazo(), rechazo(), verde],
+            "cargo test",
+            "es la misma",
+        );
         assert!(
             tercero.starts_with("Rechazo n.º 3: no la corrí")
                 && tercero.contains("2 pruebas pasan"),
@@ -5231,7 +5300,10 @@ mod pruebas_repeticion_consecutiva {
             "python3 -m unittest discover -s tests -t .",
             "es la misma",
         );
-        assert!(de_la_suite.contains("(resultado: 3 pruebas pasan"), "{de_la_suite}");
+        assert!(
+            de_la_suite.contains("(resultado: 3 pruebas pasan"),
+            "{de_la_suite}"
+        );
         let resultado = super::resultado_de_comprobacion;
         assert_eq!(
             resultado("cargo build", "    Finished `dev` profile in 0.2s").as_deref(),

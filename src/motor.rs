@@ -644,6 +644,11 @@ impl MotorIntegrado {
                     cuerpo["tools"] = json!(herramientas_anthropic(&nativa.herramientas));
                 }
                 cuerpo["thinking"] = json!({"type":"adaptive"});
+                match razonamiento_del_pedido(nativa, e.razonamiento, e.presupuesto.min(4096)).0 {
+                    Razonar::Apagado => cuerpo["thinking"] = json!({"type":"disabled"}),
+                    Razonar::Nivel(n) => cuerpo["output_config"] = json!({"effort": n}),
+                    Razonar::PorDefecto => {}
+                }
                 if e.razonamiento > 0 && e.presupuesto > 0 {
                     cuerpo["reasoning_budget_tokens"] = json!(e.presupuesto);
                 }
@@ -682,19 +687,19 @@ impl MotorIntegrado {
                         plazo,
                     )
                     .await;
-                if let Ok(Some(r)) = resp_tools {
-                    if let Some(texto) = r["prompt"].as_str() {
-                        let pedido = self.http.post(format!("{base}/tokenize")).json(
-                            &json!({"model":modelo,"content":texto,"add_special":true,"parse_special":true}),
-                        );
-                        let Some(rt) = self.preconsulta(pedido, plazo).await? else {
-                            return Ok(None);
-                        };
-                        let tokens = rt["tokens"]
-                            .as_array()
-                            .context("conteo de entrada llama.cpp inválido")?;
-                        return Ok(Some(u32::try_from(tokens.len())?));
-                    }
+                if let Ok(Some(r)) = resp_tools
+                    && let Some(texto) = r["prompt"].as_str()
+                {
+                    let pedido = self.http.post(format!("{base}/tokenize")).json(
+                        &json!({"model":modelo,"content":texto,"add_special":true,"parse_special":true}),
+                    );
+                    let Some(rt) = self.preconsulta(pedido, plazo).await? else {
+                        return Ok(None);
+                    };
+                    let tokens = rt["tokens"]
+                        .as_array()
+                        .context("conteo de entrada llama.cpp inválido")?;
+                    return Ok(Some(u32::try_from(tokens.len())?));
                 }
                 // Si el backend no acepta `tools` en `/apply-template`, sumar estimación conservadora.
                 extra_herramientas_tokens = u32::try_from(tools_bytes / 3 + 64).unwrap_or(1024);
@@ -746,6 +751,39 @@ impl MotorIntegrado {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
+    /// Envía el pedido. Si el motor lo rechaza porque la conversación y la salida no caben juntas, lo repite con la
+    /// salida que sí cabe: volver a mandar el mismo daría el mismo rechazo en cada reintento, hasta perder la tarea.
+    async fn enviar_chat(
+        &self,
+        url: &str,
+        cuerpo: &mut Value,
+        plazo: Duration,
+    ) -> Result<reqwest::Response> {
+        let url = format!("{}/chat/completions", url.trim_end_matches('/'));
+        let mut ajustado = false;
+        loop {
+            let pedido = self.http.post(&url).timeout(plazo).json(cuerpo);
+            let resp = pedido.send().await?;
+            let Err(error) = resp.error_for_status_ref() else {
+                return Ok(resp);
+            };
+            let datos = leer_http_acotado(resp, MAX_MEDICION)
+                .await
+                .unwrap_or_default();
+            let motivo = motivo_del_rechazo(&datos);
+            if !ajustado && let Some(cabe) = salida_que_cabe(&motivo) {
+                cuerpo["max_tokens"] = json!(cabe);
+                ajustado = true;
+                continue;
+            }
+            let error = anyhow::Error::new(error);
+            return Err(match motivo.is_empty() {
+                true => error,
+                false => error.context(format!("el motor rechazó el pedido: {motivo}")),
+            });
+        }
+    }
+
     fn responder_con_limite<'a>(
         &'a self,
         s: Solicitud<'a>,
@@ -775,56 +813,9 @@ impl MotorIntegrado {
                             pedido.mensajes = mensajes_openai(s.prompt, nativa);
                             pedido.herramientas = Some(herramientas_openai(&nativa.herramientas));
                         }
-                        let env_esfuerzo = std::env::var("HARNESS_VIVO_ESFUERZO")
-                            .ok()
-                            .map(|v| v.trim().to_ascii_lowercase())
-                            .filter(|v| !v.is_empty());
-                        let esf_turno = nativa
-                            .esfuerzo_usuario
-                            .as_deref()
-                            .map(|v| v.trim().to_ascii_lowercase())
-                            .filter(|v| !v.is_empty());
-                        let esf_efectivo = esf_turno.or(env_esfuerzo);
-                        let esfuerzo_explicito = esf_efectivo.is_some();
                         if caps.tope_razonamiento_por_paso {
-                            match esf_efectivo.as_deref() {
-                                Some("none" | "off" | "minimal") => {
-                                    pedido.razonar = Razonar::Apagado;
-                                    pedido.tope_razonamiento = None;
-                                }
-                                Some("low") => {
-                                    pedido.razonar = Razonar::Nivel("low".into());
-                                    pedido.tope_razonamiento = Some(1024);
-                                }
-                                Some("medium") => {
-                                    pedido.razonar = Razonar::Nivel("medium".into());
-                                    pedido.tope_razonamiento = Some(2560);
-                                }
-                                Some("high" | "max" | "maximo" | "máximo" | "xhigh") => {
-                                    pedido.razonar = Razonar::Nivel("high".into());
-                                    pedido.tope_razonamiento = Some(4096);
-                                }
-                                Some(_) => {
-                                    if s.razonamiento == 0 && tope == 0 {
-                                        pedido.razonar = Razonar::Apagado;
-                                        pedido.tope_razonamiento = None;
-                                    } else {
-                                        pedido.tope_razonamiento =
-                                            tope_razonamiento_nativo(true, s.razonamiento, tope);
-                                    }
-                                }
-                                None => {
-                                    // Esfuerzo "low" constante durante toda la tarea (0 % invalidación KV en Qwen4);
-                                    // cinturón 1024/2560/3072 para evitar runaways sin guillotinar depuración.
-                                    pedido.razonar = Razonar::Nivel("low".into());
-                                    pedido.tope_razonamiento = tope_razonamiento_nativo(
-                                        esfuerzo_explicito,
-                                        s.razonamiento,
-                                        tope,
-                                    )
-                                    .map(|t| nativa.tope_adaptativo.map_or(t, |a| t.min(a)));
-                                }
-                            }
+                            (pedido.razonar, pedido.tope_razonamiento) =
+                                razonamiento_del_pedido(nativa, s.razonamiento, tope);
                         }
                         let mut cuerpo = pedido.cuerpo(modelo);
                         if let Some((temp, sem, pp)) = nativa.escape_bucle {
@@ -868,14 +859,7 @@ impl MotorIntegrado {
                     } else {
                         cuerpo.as_object_mut().unwrap().remove("stream_options");
                     }
-                    let resp = self
-                        .http
-                        .post(format!("{}/chat/completions", url.trim_end_matches('/')))
-                        .timeout(s.plazo)
-                        .json(&cuerpo)
-                        .send()
-                        .await?
-                        .error_for_status()?;
+                    let resp = self.enviar_chat(url, &mut cuerpo, s.plazo).await?;
                     let mut v: Value = if vigilar {
                         leer_sse(resp, MAX_RESPUESTA_SSE).await?
                     } else {
@@ -978,6 +962,27 @@ impl MotorIntegrado {
             }
         })
     }
+}
+
+/// Lo que el motor explica en el cuerpo de un error HTTP (`{"error":{"message":…}}`), en una línea.
+fn motivo_del_rechazo(datos: &[u8]) -> String {
+    let texto = String::from_utf8_lossy(datos);
+    let v: Value = serde_json::from_str(&texto).unwrap_or_default();
+    let motivo = v.pointer("/error/message").and_then(Value::as_str);
+    let motivo = motivo.unwrap_or(&texto);
+    cortar(
+        &motivo.split_whitespace().collect::<Vec<_>>().join(" "),
+        400,
+    )
+    .to_owned()
+}
+
+/// La salida que el motor dice que cabe cuando rechaza un pedido por la ventana (PolyStrata: «Send a smaller max_tokens
+/// (at most 3000 here)»). `None` si no alcanza ni para una respuesta corta.
+fn salida_que_cabe(motivo: &str) -> Option<u32> {
+    let (_, resto) = motivo.split_once("at most ")?;
+    let fin = resto.find(|c: char| !c.is_ascii_digit())?;
+    resto[..fin].parse().ok().filter(|n| *n >= 256)
 }
 
 fn entero(v: &Value, puntero: &str) -> Option<u32> {
@@ -1356,6 +1361,9 @@ fn mensajes_openai(prompt: &str, nativa: &ConversacionNativa) -> Vec<Value> {
     msgs
 }
 
+/// Los mismos mensajes que [`mensajes_openai`] en el formato de `count_tokens`. Lo que falte aquí se cuenta de menos: sin
+/// el razonamiento de los pasos anteriores faltaban hasta 2.309 tokens de 32K, el pedido no cabía y el motor lo rechazaba
+/// (22-12: dos de dos corridas largas perdidas al releer varios archivos juntos).
 fn mensajes_anthropic(prompt: &str, nativa: &ConversacionNativa) -> Vec<Value> {
     let mut msgs = vec![json!({"role": "user", "content": prompt})];
     let mut i = 0;
@@ -1368,8 +1376,19 @@ fn mensajes_anthropic(prompt: &str, nativa: &ConversacionNativa) -> Vec<Value> {
             }
         }
         let grupo = &nativa.pasos[i..fin];
-        let mut uses = Vec::with_capacity(grupo.len());
+        let mut uses = Vec::with_capacity(grupo.len() + 2);
         let mut results = Vec::with_capacity(grupo.len());
+        let primero = |campo: fn(&PasoHerramienta) -> Option<&str>| {
+            grupo
+                .iter()
+                .find_map(|p| campo(p).filter(|s| !s.is_empty()))
+        };
+        if let Some(r) = primero(|p| p.razonamiento.as_deref()) {
+            uses.push(json!({"type": "thinking", "thinking": r}));
+        }
+        if let Some(t) = primero(|p| p.texto_asistente.as_deref()) {
+            uses.push(json!({"type": "text", "text": t}));
+        }
         // Mismo aviso previo que en `mensajes_openai`, para que el conteo de tokens lo incluya. Anthropic alterna
         // `user` y `assistant`: va como texto en el mensaje `user` anterior.
         if let Some(av) = grupo
@@ -2356,6 +2375,37 @@ pub fn leer_motor(datos: &str) -> Result<MotorConfig> {
     }
 }
 
+/// Cuánto se le pide razonar al modelo y con qué tope. Vale para el pedido y para contar sus tokens: la plantilla del
+/// chat escribe el nivel dentro del prompt.
+fn razonamiento_del_pedido(
+    nativa: &ConversacionNativa,
+    razonamiento: u8,
+    tope: u32,
+) -> (Razonar, Option<u32>) {
+    let limpio = |v: &str| Some(v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty());
+    let esfuerzo = nativa.esfuerzo_usuario.as_deref().and_then(limpio);
+    let esfuerzo = esfuerzo.or_else(|| limpio(&std::env::var("HARNESS_VIVO_ESFUERZO").ok()?));
+    let nivel = |n: &str| Razonar::Nivel(n.into());
+    match esfuerzo.as_deref() {
+        Some("none" | "off" | "minimal") => (Razonar::Apagado, None),
+        Some("low") => (nivel("low"), Some(1024)),
+        Some("medium") => (nivel("medium"), Some(2560)),
+        Some("high" | "max" | "maximo" | "máximo" | "xhigh") => (nivel("high"), Some(4096)),
+        Some(_) if razonamiento == 0 && tope == 0 => (Razonar::Apagado, None),
+        Some(_) => (
+            Razonar::PorDefecto,
+            tope_razonamiento_nativo(true, razonamiento, tope),
+        ),
+        // Esfuerzo "low" constante durante toda la tarea (0 % invalidación KV en Qwen4);
+        // cinturón 1024/2560/3072 para evitar runaways sin guillotinar depuración.
+        None => (
+            nivel("low"),
+            tope_razonamiento_nativo(false, razonamiento, tope)
+                .map(|t| nativa.tope_adaptativo.map_or(t, |a| t.min(a))),
+        ),
+    }
+}
+
 /// Tope de `reasoning_budget_tokens` para el modo nativo. Sin esfuerzo explícito
 /// (`reasoning_effort = "low"`, igual que Pi) NO se manda tope alguno: mandar
 /// `reasoning_budget_tokens` guillotina turnos legítimos de depuración (11 guillotinas en
@@ -3011,6 +3061,215 @@ mod pruebas {
             pedido["tool_choice"]
         );
         assert!(matches!(decision, Decision::Continuar { .. }));
+        Ok(())
+    }
+
+    fn conversacion_con_razonamiento() -> ConversacionNativa {
+        let paso = |id: i64, lote: i64, nombre: &str, argumentos: Value, resultado: &str| {
+            PasoHerramienta {
+                id,
+                nombre: nombre.into(),
+                argumentos,
+                resultado: resultado.into(),
+                lote_id: Some(lote),
+                razonamiento: Some(
+                    "Primero miro el archivo y después corrijo el préstamo de `self`.".into(),
+                ),
+                texto_asistente: (lote == 1).then(|| "Reviso los dos archivos.".into()),
+                aviso_previo: (lote == 2).then(|| "Quedan 40 pasos.".into()),
+                orden_argumentos: Vec::new(),
+            }
+        };
+        let texto = "fn paso(&mut self) {\n    self.n += 1;\n}\n".repeat(40);
+        ConversacionNativa {
+            sistema: Some("Eres un agente que programa en Rust.".into()),
+            herramientas: vec![HerramientaNativa {
+                nombre: "leer_archivo".into(),
+                descripcion: "Lee un archivo del proyecto.".into(),
+                parametros: json!({"type": "object", "properties": {"ruta": {"type": "string"}}, "required": ["ruta"]}),
+            }],
+            pasos: vec![
+                paso(1, 1, "leer_archivo", json!({"ruta": "src/a.rs"}), &texto),
+                paso(2, 1, "leer_archivo", json!({"ruta": "src/b.rs"}), &texto),
+                paso(
+                    3,
+                    2,
+                    "bash",
+                    json!({"comando": "cargo test"}),
+                    "test result: ok. 3 passed",
+                ),
+            ],
+            aviso_final: Some("Sigue con el próximo requisito.".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn la_cuenta_de_tokens_lleva_lo_mismo_que_el_pedido() {
+        let nativa = conversacion_con_razonamiento();
+        let pedido = json!(mensajes_openai("objetivo", &nativa)).to_string();
+        let cuenta = json!(mensajes_anthropic("objetivo", &nativa)).to_string();
+        for texto in [
+            "Primero miro el archivo",
+            "Reviso los dos archivos",
+            "Quedan 40 pasos",
+            "Sigue con el próximo requisito",
+            "src/b.rs",
+        ] {
+            assert_eq!(
+                pedido.matches(texto).count(),
+                cuenta.matches(texto).count(),
+                "{texto}"
+            );
+        }
+        // Un lote es un solo mensaje, con su razonamiento una sola vez.
+        assert_eq!(cuenta.matches("Primero miro el archivo").count(), 2);
+    }
+
+    /// Contrato con PolyStrata: `count_tokens` da lo mismo que el motor informa al responder. No necesita GPU:
+    /// `python -m serve.server --engine mock --tokenizer <tokenizador del modelo> --port 8095` y
+    /// `MOTOR_DE_PRUEBA=http://127.0.0.1:8095/v1 cargo test -- --ignored contrato_de_cuenta`.
+    #[tokio::test]
+    #[ignore = "necesita el motor de prueba de PolyStrata"]
+    async fn contrato_de_cuenta_con_polystrata() -> Result<()> {
+        let motor = Motores.crear(&MotorConfig::Polystrata {
+            url: std::env::var("MOTOR_DE_PRUEBA")?,
+            modelo: std::env::var("MODELO_DE_PRUEBA").unwrap_or_else(|_| "prueba".into()),
+        })?;
+        let plazo = Duration::from_secs(20);
+        for esfuerzo in [None, Some("none"), Some("medium"), Some("high")] {
+            for con_pasos in [false, true] {
+                let mut nativa = conversacion_con_razonamiento();
+                nativa.esfuerzo_usuario = esfuerzo.map(str::to_owned);
+                if !con_pasos {
+                    nativa.pasos.clear();
+                }
+                let entrada = Entrada {
+                    prompt: "Corrige el proyecto.",
+                    razonamiento: 2,
+                    presupuesto: 1024,
+                };
+                let cuenta = motor.contar_herramientas(entrada, &nativa, plazo).await?;
+                let solicitud = Solicitud {
+                    prompt: "Corrige el proyecto.",
+                    proyecto: Path::new("/"),
+                    razonamiento: 2,
+                    presupuesto: 1024,
+                    plazo,
+                };
+                let r = motor
+                    .responder_con_herramientas(solicitud, Some(512), &nativa)
+                    .await?;
+                assert_eq!(
+                    cuenta, r.entrada,
+                    "esfuerzo {esfuerzo:?}, con pasos: {con_pasos}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Un motor de mentira que da estas respuestas, una por pedido, y devuelve los cuerpos que recibió.
+    async fn motor_de_mentira(
+        respuestas: Vec<(&'static str, Value)>,
+    ) -> Result<(Box<dyn Motor>, tokio::task::JoinHandle<Vec<Value>>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let servidor = tokio::spawn(async move {
+            let mut pedidos = Vec::new();
+            for (estado, cuerpo) in respuestas {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (mut recibido, mut buf) = (Vec::new(), vec![0u8; 65536]);
+                pedidos.push(loop {
+                    let n = sock.read(&mut buf).await.unwrap();
+                    recibido.extend_from_slice(&buf[..n]);
+                    let texto = String::from_utf8_lossy(&recibido).into_owned();
+                    if let Some((_, c)) = texto.split_once("\r\n\r\n")
+                        && let Ok(v) = serde_json::from_str::<Value>(c)
+                    {
+                        break v;
+                    }
+                });
+                let cuerpo = cuerpo.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {estado}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cuerpo}",
+                    cuerpo.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            pedidos
+        });
+        let motor = Motores.crear(&MotorConfig::Polystrata {
+            url: format!("http://{addr}/v1"),
+            modelo: format!("mentira-{}", addr.port()),
+        })?;
+        Ok((motor, servidor))
+    }
+
+    fn solicitud_corta(proyecto: &Path) -> Solicitud<'_> {
+        Solicitud {
+            prompt: "p",
+            proyecto,
+            razonamiento: 1,
+            presupuesto: 64,
+            plazo: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn si_la_salida_no_cabe_repite_con_la_que_cabe() -> Result<()> {
+        // Texto real de PolyStrata (server.py, `prepare`).
+        let rechazo = json!({"error": {"message": "request exceeds the context window: prompt (21000 tokens) + max tokens \
+            (12000) exceeds the context (32768); requests are never truncated. Send a smaller max_tokens (at most 11760 here), \
+            or add \"fit_max_tokens\": true to the model's strata-<model>.json to shorten it to the room left (#545)"}});
+        let bien = json!({"choices": [{"message": {"role": "assistant", "content": "listo"}, "finish_reason": "stop"}]});
+        let (motor, servidor) =
+            motor_de_mentira(vec![("400 Bad Request", rechazo.clone()), ("200 OK", bien)]).await?;
+        let nativa = ConversacionNativa::default();
+        motor
+            .responder_con_herramientas(solicitud_corta(Path::new("/")), Some(12_000), &nativa)
+            .await?;
+        let pedidos = servidor.await?;
+        assert_eq!(pedidos[0]["max_tokens"], 12_000);
+        assert_eq!(pedidos[1]["max_tokens"], 11_760);
+
+        // Se ajusta una sola vez, y si igual no pasa, el error dice por qué.
+        let (motor, servidor) = motor_de_mentira(vec![
+            ("400 Bad Request", rechazo.clone()),
+            ("400 Bad Request", rechazo),
+        ])
+        .await?;
+        let error = motor
+            .responder_con_herramientas(solicitud_corta(Path::new("/")), Some(12_000), &nativa)
+            .await
+            .unwrap_err();
+        assert_eq!(servidor.await?.len(), 2);
+        assert!(
+            error.to_string().contains("prompt (21000 tokens)"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn otro_rechazo_no_se_repite_y_dice_el_motivo() -> Result<()> {
+        let rechazo = json!({"error": {"message": "tools must be a list of tool objects"}});
+        let (motor, servidor) = motor_de_mentira(vec![("400 Bad Request", rechazo)]).await?;
+        let nativa = ConversacionNativa::default();
+        let error = motor
+            .responder_con_herramientas(solicitud_corta(Path::new("/")), Some(500), &nativa)
+            .await
+            .unwrap_err();
+        assert_eq!(servidor.await?.len(), 1);
+        assert_eq!(
+            error.to_string(),
+            "el motor rechazó el pedido: tools must be a list of tool objects"
+        );
+        // La causa HTTP sigue en la cadena: con ella se clasifican los errores del motor.
+        assert!(error.chain().any(|e| e.is::<reqwest::Error>()));
+        // Menos de 256 tokens no alcanzan para una respuesta: eso no se reintenta.
+        assert_eq!(salida_que_cabe("max_tokens (at most 90 here)"), None);
+        assert_eq!(salida_que_cabe("max_tokens (at most 900 here)"), Some(900));
         Ok(())
     }
 

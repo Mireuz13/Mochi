@@ -49,6 +49,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "antes de cerrar, el modelo sin la conversación compara el pedido con los archivos (`revision.rs`)",
     ),
     (
+        "revision_con_codigo",
+        "junto con las observaciones del revisor, entrega el código actual alrededor de las líneas que cita, para ahorrar las relecturas antes de corregir (~156 s por revisión en las corridas de Glimmer)",
+    ),
+    (
         "tramos",
         "el tope de pasos se corre mientras la tarea avanza y se adelanta si el tiempo se acaba",
     ),
@@ -213,6 +217,18 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "cuando nucleo_jepa ve parálisis de lectura o un atasco de compilación (p ≥ 0,65), una línea al final del turno le dice al modelo qué hacer; como mucho una cada 6 pasos. Apagarla deja todo lo demás de JEPA igual, para medirla sola",
     ),
     (
+        "jepa_ve_chequeos",
+        "JEPA cuenta también los errores que el harness encuentra al compilar tras una edición, y sabe que compiló si las pruebas corrieron: en 1.511 tareas repasadas la pérdida baja de 0,645 a 0,609, y los avisos de atasco aciertan más (79 % contra 77 %) y ven más (62 % contra 55 %)",
+    ),
+    (
+        "atencion_sensible",
+        "con atencion_jepa, avisa desde p ≥ 0,5 en vez de 0,65: en 403 tareas repasadas acierta parecido (77 % contra 80 % en atascos, 73 % contra 70 % en parálisis) y ve más (61 % contra 49 %, 41 % contra 18 %)",
+    ),
+    (
+        "atencion_con_control",
+        "sortea cada aviso de atencion_jepa entre darlo y guardarlo, mira si el problema previsto llegó en los 6 pasos siguientes y, por modelo, deja de dar los avisos que no lo evitan",
+    ),
+    (
         "razonamiento_cortado_fuera",
         "no devolver al modelo un razonamiento que el motor cortó sin que escribiera nada, ni uno copiado de un paso anterior",
     ),
@@ -231,6 +247,10 @@ pub const MEJORAS: &[(&str, &str)] = &[
     (
         "memoria_mdl",
         "compuerta MDL de experiencias: solo entra un recuerdo si n·log2(p̂/p0) − 0,25·log2(1+tokens) > 0 (p̂ Beta-Binomial, α0=2), máximo 2 y uno corto en exploración",
+    ),
+    (
+        "memoria_con_control",
+        "cada lección de experiencia que iba a entrar se sortea por tarea entre mostrarla y guardarla, y se compara cómo salen las tareas con ella y sin ella; la que no mejora nada deja de mostrarse casi siempre. Sin esto «ayudó en 87 de 104» no dice si la tarea habría salido bien igual (base local 2026-12-22: 86 % de las tareas se completan)",
     ),
     (
         "mundo_jepa",
@@ -261,8 +281,20 @@ pub const MEJORAS: &[(&str, &str)] = &[
         "donde no hay `python` pero sí `python3`, `python` y `pip` llaman a `python3` en los comandos del modelo. En las tareas largas del 18-12, 240 de 320 tareas perdieron su primer paso con «python: command not found»",
     ),
     (
+        "errores_con_causa",
+        "tras editar un .rs, cada error de cargo check va con las líneas que lo explican (dónde se usa `self` dentro del hilo, dónde se tomó el préstamo) y con el cambio que propone rustc; el formato corto solo da la línea del error. Con él, Glimmer dio 20 pasos alrededor de un `cannot move out of self` (22-12) y Qwen4 repitió siete veces el mismo chequeo por un `eprintln(` sin `!`",
+    ),
+    (
+        "margen_ventana_chica",
+        "con 32K de ventana, la conversación se recorta al pasar 20.068 tokens y no 14.068: el margen reservaba 10.000 tokens para la salida de una herramienta, que viene acotada a 8 KB (~2.700). En las seis corridas largas de Glimmer los recortes gastaron el 22 % del tiempo en releer; simulado sobre ellas, 27 recortes en vez de 45 y 11 pasos a la vista en vez de 7",
+    ),
+    (
         "escape_tras_repeticion",
         "si el paso anterior repitió una llamada que ya había dado exactamente el mismo resultado, el siguiente se muestrea con el escape de bucle más suave (temperatura 0,6) en vez de esperar al primer rechazo: con decodificación voraz el mismo contexto da la misma salida (Holtzman et al. 2020). En Pampa (20-12) «mundo» corrió 27 veces la misma llamada dos veces seguidas antes de que el rechazo del tercer intento subiera la temperatura",
+    ),
+    (
+        "escape_tras_corte",
+        "si los pasos anteriores se cortaron al tope de salida (`respuesta_cortada`), el siguiente usa la escalera de escape de bucle (temperatura 0,6/0,8/1,0 y penalización de presencia 0,4/0,8/1,2) sin tocar la caché KV: en LedgerPulse (22-12) Glimmer repitió 26 cortes en rachas de hasta 7 a T=0 (~1.500 s, 96 % de aceptación especulativa en bucle repetitivo)",
     ),
     (
         "jepa_aprende_en_tarea",
@@ -298,6 +330,7 @@ pub const MEJORAS: &[(&str, &str)] = &[
 /// a 35–51%; además `LoRA v7` HPD ya destiló el estado de control y `exportar-trayectorias --con-control`
 /// sigue computándolo intacto).
 pub const EXPERIMENTALES: &[&str] = &[
+    "jepa_ve_chequeos",
     "recordar_fallas",
     "documento_control",
     "experiencia",
@@ -311,6 +344,9 @@ pub const EXPERIMENTALES: &[&str] = &[
     "memoria_mdl",
     "laboratorio_efimero",
     "memoria_bf",
+    "memoria_con_control",
+    "atencion_sensible",
+    "atencion_con_control",
     "laya_aduana",
     "jepa_adaptador_v2",
     "conductas_vivas",
@@ -322,6 +358,10 @@ pub const EXPERIMENTALES: &[&str] = &[
     "rescatar_corte",
     "jepa_aprende_en_tarea",
     "escape_tras_repeticion",
+    "escape_tras_corte",
+    "errores_con_causa",
+    "margen_ventana_chica",
+    "revision_con_codigo",
 ];
 
 fn lista(variable: &str) -> Vec<String> {

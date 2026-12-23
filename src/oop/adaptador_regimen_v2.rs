@@ -12,9 +12,12 @@
 //!   este modelo, τ > 1 la afila cuando acierta mucho.
 //! * **FiLM con AdaGrad.** El sesgo por régimen que depende del último paso aprende solo lo que el prior no explica, con
 //!   un paso por coordenada que es grande al inicio y en rasgos poco vistos, y se achica solo.
-//! * **Mezcla de tres expertos** (la red, la red con el prior corregido, y la red con prior + temperatura + FiLM) con
-//!   Hedge de parte fija: cada experto pesa según su pérdida logarítmica en tareas que todavía no había visto, y un 2 %
-//!   vuelve al reparto parejo en cada tarea para poder cambiar de opinión. Sin datos los tres son la red: es la
+//! * **Frecuencia.** Cuánto ocurrió cada régimen con este modelo, sin mirar los pasos (la «climatología» de los
+//!   pronósticos), con la red como prior de una ventana de evidencia. Con un modelo que casi siempre avanza sano es
+//!   difícil de superar: en la base local (2026-12-22, 106 tareas) le ganaba a la mezcla sin ella por 5 %.
+//! * **Mezcla de cuatro expertos** (la red, la red con el prior corregido, la red con prior + temperatura + FiLM, y la
+//!   frecuencia) con Hedge de parte fija: cada experto pesa según su pérdida logarítmica en tareas que todavía no había visto, y un 2 %
+//!   vuelve al reparto parejo en cada tarea para poder cambiar de opinión. Sin datos los cuatro son la red: es la
 //!   identidad.
 //!
 //! El estado es un evento `adaptador_jepa_v2` de la tarea de la que aprendió, aparte del de la v1, para que apagar o
@@ -44,7 +47,7 @@ const SESGO_MAX: f64 = 2.0;
 const TEMPERATURA: (f64, f64) = (0.4, 2.5);
 /// Fracción del peso de cada experto que vuelve al reparto parejo en cada tarea.
 const RETORNO: f64 = 0.02;
-const EXPERTOS: usize = 3;
+const EXPERTOS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AdaptadorV2 {
@@ -61,9 +64,26 @@ pub struct AdaptadorV2 {
     pub sesgo: Vec<Vec<f64>>,
     /// Suma de gradientes al cuadrado de cada coordenada de `sesgo` (AdaGrad).
     pub sesgo_g2: Vec<Vec<f64>>,
-    /// Log-pesos de los expertos: red, red con prior, red con prior + temperatura + FiLM.
+    /// Cuánto ocurrió cada régimen en todas sus tareas, sin olvido. Un estado anterior a este campo parte de cero.
+    #[serde(default)]
+    pub frecuencia: [f64; NUM_REGIMENES],
+    /// Log-pesos de los expertos: red, red con prior, red con prior + temperatura + FiLM, frecuencia.
+    #[serde(deserialize_with = "leer_log_pesos")]
     pub log_pesos: [f64; EXPERTOS],
     pub tareas: u64,
+}
+
+/// Un estado guardado con menos expertos (hasta el 2026-12-22 eran tres) conserva sus pesos; el experto nuevo entra con
+/// el promedio de los demás.
+fn leer_log_pesos<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[f64; EXPERTOS], D::Error> {
+    let v = Vec::<f64>::deserialize(d)?;
+    if v.is_empty() || v.len() > EXPERTOS {
+        return Err(serde::de::Error::invalid_length(v.len(), &"de 1 a 4 pesos"));
+    }
+    let promedio = log_suma_exp(&v) - (v.len() as f64).ln();
+    Ok(std::array::from_fn(|k| {
+        v.get(k).copied().unwrap_or(promedio)
+    }))
 }
 
 fn log_suma_exp(v: &[f64]) -> f64 {
@@ -83,6 +103,7 @@ impl AdaptadorV2 {
             red: red.to_owned(),
             vistos: [0.0; NUM_REGIMENES],
             esperados: [0.0; NUM_REGIMENES],
+            frecuencia: [0.0; NUM_REGIMENES],
             temperatura: 1.0,
             temperatura_g2: 0.0,
             sesgo: ceros.clone(),
@@ -161,6 +182,11 @@ impl AdaptadorV2 {
             softmax(std::array::from_fn(|c| {
                 self.temperatura * ln_base[c] + prior[c] + film(c)
             })),
+            {
+                let red = softmax(ln_base);
+                let n: f64 = self.frecuencia.iter().sum();
+                std::array::from_fn(|c| (self.frecuencia[c] + red[c]) / (n + 1.0))
+            },
         ]
     }
 
@@ -207,6 +233,7 @@ impl AdaptadorV2 {
         }
         for o in &v {
             self.vistos[o.regimen.indice()] += EVIDENCIA;
+            self.frecuencia[o.regimen.indice()] += EVIDENCIA;
             for (e, b) in self.esperados.iter_mut().zip(&o.base) {
                 *e += EVIDENCIA * b;
             }
@@ -312,6 +339,48 @@ mod pruebas {
             p[3] > 0.9 && (p.iter().sum::<f64>() - 1.0).abs() < 1e-9,
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn con_regimenes_al_azar_no_pierde_contra_su_frecuencia() {
+        // La red cree ver algo en cada ventana, pero el régimen no depende de lo que ve: 9 de cada 10 van bien.
+        let red = |i: usize| std::array::from_fn(|c| if c == i % 4 { 0.7 } else { 0.1 });
+        let mut e = AdaptadorV2::nuevo("m", "r");
+        let (mut mezcla, mut n) = (0.0, 0.0);
+        for q in 0..60 {
+            let t: Vec<_> = (0..20)
+                .map(|i| VentanaObservada {
+                    ultimo: obs(0.5),
+                    base: red(i * 7 + q),
+                    regimen: if (i + q) % 10 == 0 {
+                        AtascadoCompilacion
+                    } else {
+                        AvanceSano
+                    },
+                })
+                .collect();
+            if q >= 20 {
+                mezcla += perdida(|o| e.mezclar(&o.base, &o.ultimo), &t);
+                n += 1.0;
+            }
+            e.aprender(&t);
+        }
+        let entropia = -(0.9f64 * 0.9f64.ln() + 0.1 * 0.1f64.ln());
+        assert!(mezcla / n < entropia + 0.02, "{} {entropia}", mezcla / n);
+        assert!(e.pesos()[3] > 0.5, "{:?}", e.pesos());
+    }
+
+    #[test]
+    fn un_estado_de_tres_expertos_se_conserva() {
+        let mut e = AdaptadorV2::nuevo("m", "r");
+        e.aprender(&tarea(AtascadoCompilacion));
+        let mut v = serde_json::to_value(&e).unwrap();
+        v["log_pesos"] = serde_json::json!([-2.0, -1.0, -0.7]);
+        v.as_object_mut().unwrap().remove("frecuencia");
+        let viejo: AdaptadorV2 = serde_json::from_value(v).unwrap();
+        assert!(viejo.valido() && viejo.tareas == 1 && viejo.sesgo == e.sesgo);
+        assert_eq!(viejo.log_pesos[..3], [-2.0, -1.0, -0.7]);
+        assert!((viejo.pesos()[3] - 0.25).abs() < 1e-9);
     }
 
     #[test]
